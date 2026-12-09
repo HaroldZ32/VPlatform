@@ -1,0 +1,57 @@
+# VPlatform — 面向 EDA 研发的微内核统一插件工作台
+
+> **当前状态**：Architecture & Plugin Convention Baseline（v1.1，架构蓝图、中立契约与插件扩展公约已定稿，即将进入 M0 底座搭建）  
+> **核心理念**：借鉴 **Cordis / DeepSeek Harness** 的 **“万物皆插件（Everything is a Plugin）”** 与 **“一切引擎皆对等插件（Zero Privileged Tools）”** 构想，以引擎中立微内核、零端口自包含微端与高版本私有运行时，统一承载 RTL 编码、静态签核、按需原理图、波形调试、上游硬件生成、下游自测仿真与沙盒闭环 AI 修复。
+
+---
+
+## 核心架构特性
+
+* **引擎中立的 Cordis 微内核 + Dockview 多屏布局**：内核与 `@vplatform/contracts` 保持 **100% 引擎与厂商中立**；通过 `inject` 依赖拓扑与 `ctx.effect()` LIFO 逆序卸载实现零泄漏热插拔；通过 `Dockview` 原生支持多标签、分屏、折叠侧栏与多显示器 Popout 浮窗；通过声明式 `Profile` 按研发场景按需装配。
+* **开箱即用自包含微端 + 全链路“真·零端口”**：内置薄 Chromium 纯渲染微端（0 Node.js 业务逻辑，支持 `VNC Crisp Mode`），前端内核与外部插件分别经 `app://workbench/` 与只读 `app://plugins/<id>/` 加载，通过 Chromium `MessagePort` → OS 匿名管道（`stdin/stdout` + 二进制 `fd 3/4`）→ 纯 Rust 宿主 `vplatform-host` → `0700` 私有 Unix Domain Socket 连接任意受管引擎侧车，**全机 0 个 TCP 监听端口**，彻底杜绝多人共享 VNC 服务器抢端口与越权风险，同时保留未来平滑切换至 Tauri V2 / SSH 远程模式的传输抽象。
+* **高版本 Linux 私有运行时闭包 + 双环境隔离**：随包提供现代 `ld-linux` / `glibc` / `libstdc++` / X11 与 CJK 字体闭包，实现 **CentOS 7.9（`glibc 2.17` / `kernel 3.10`）与现代 Rocky 9 / Ubuntu 24.04 单包免 root、免 FUSE 通跑**；内置与第三方现代原生插件侧车运行于 `PlatformBundledEnv`，而内置终端、商业 EDA 工具（VCS / Verdi / SpyGlass）与宿主 Python/JVM 工具链运行于净化还原的 `HostCleanEnv`，互不污染。
+* **一等离线外部插件扩展能力**：支持通过 `plugin.toml` + 标准 ESM（`web/index.mjs`）+ `importmap` 单例共享零重编扩展；支持 `$VP_ROOT/plugins/`、**企业共享只读 NFS 目录 `$VPLATFORM_PLUGIN_PATH`** 与 `~/.vplatform/plugins/` 三级离线发现，团队放一份插件包即可全组 VNC 自动生效。
+
+---
+
+## 双环插件生态矩阵（零特权公约）
+
+### 第一环：内置核心插件（母工程 Monorepo · 随基础包分发 · 可卸载可替换）
+
+| 插件包 | 承载能力 / 依托服务 | 核心职责 |
+| :--- | :--- | :--- |
+| **`plugin-workspace`** | `crates/vp-workspace` | 工业 `.f` / `-F` / `$VAR` 工程解析、多 Target 视图、`From filelist (N)` 外部 IP 组与生成/验证槽位 |
+| **`plugin-vedit`** | 多语言 `ctx.lsp` 路由 | 极薄 Monaco 多语言编辑器，实现抽象 `ctx.editor`（分屏、CJK 精确双坐标、Inlay Hints、Diff 预览） |
+| **`plugin-chipinsight`** | 中立 `ctx.diagnostics` / `ctx.waiver` | 百万级虚拟违例看板、Graph-RCA 根因折叠簇、对象级 Waiver 治理/晋升/审计与 SARIF 导出 |
+| **`plugin-schematic`** | 中立 `ctx.schematic` + `ctx.sourcemap` | `elkjs` (Worker) + Canvas2D/`rbush` 按需逻辑锥原理图，双向源码定位与跨层跳上游源 |
+| **`plugin-waveform`** | `crates/vp-wave`（`wellen` + WCP） | 复用 Surfer WCP 控制协议 + `wellen` 查值/LOD 视口流、私有 `.fsdb` 侧车槽与反例/失败自动定格 |
+| **`plugin-vcs`** | `crates/vp-vcs` | 异步 **Git + Subversion (SVN)** 工作区与历史面板（读写分离白名单闸门、凭据无落盘） |
+| **`plugin-search`** | `crates/vp-search` | RE2 线性复杂度全工程搜索与落盘前校验原子替换 |
+| **`plugin-terminal`** | `portable-pty`（`HostCleanEnv`） | `xterm.js` 内置终端，强制恢复宿主纯净环境运行商业 EDA 工具 |
+| **`plugin-ai-fixer`** | `crates/vp-fim` + 中立 `ctx.ai` | 消费中立根因簇与逻辑锥生成补丁，经注册的沙盒校验器验证后推送 Diff 审批 |
+| **`vp-plugin-vericore`** | 独立进程 `CI-VeriCore`（LGPL-2.1） | **默认随包 SV/Verilog 分析引擎插件**：通过标准 `plugin.toml` + `[[daemons]]` 接入公开契约，不侵入内核、随时可替换或与他家引擎并存 |
+
+### 第二环：独立外部扩展插件（独立仓库 · 离线即插即用 · NFS 共享投递）
+
+| 独立插件包 | 定位 | 核心闭环能力 |
+| :--- | :--- | :--- |
+| **`vp-ext-scala-hdl`** | 上游硬件生成器（SpinalHDL / Chisel） | 离线 `sbt` / `mill` / `scala-cli` 一键生成 RTL 自动刷新工程；注册 `ctx.sourcemap` 解析 `// @[...]` 与 `// @ ... l<N>` 实现违例/原理图一键跳 `.scala` 源码；L0 零 JVM 降级与可选 L1 `metals` |
+| **`vp-ext-cocotb`** | 下游设计自测（Python `cocotb 2.0`） | 直接复用 `TargetSnapshot` 免写 Makefile 跑 Verilator/VCS；`PlatformBundledEnv` 跑 `ruff` LSP、`HostCleanEnv` 跑仿真器 VPI；断言失败自动调 `ctx.waveform` 与 `ctx.schematic` 定格报错拍 |
+| *其他生态/企业私有插件* | 第三方或内部定制 | 如 `vp-ext-spyglass`、`vp-ext-verilator`、`vp-ext-fsdb`（Synopsys NPI 私有侧车）、`vp-ext-lsf` 等 |
+
+---
+
+## 架构与规划文档导航
+
+| 文档 | 内容说明 |
+| :--- | :--- |
+| **[00 · 总体系统架构蓝图](./docs/architecture/00-system-blueprint.md)** | 引擎中立微内核与双环生态、零端口自包含微端拓扑、高版本私有运行时与双环境隔离、Monorepo 目录及 5 条防退化门禁 |
+| **[01 · 核心契约与跨进程协议规范](./docs/architecture/01-contracts-and-protocols.md)** | 100% 引擎中立的 Contract 0–7（双通道传输、通用 `ctx.daemon`、`TargetSnapshot`、双坐标系与多语言 `ctx.lsp`、`ctx.sourcemap`、中立诊断/Waiver/原理图/WCP 波形、受管任务树与 AI 沙盒校验） |
+| **[02 · 插件扩展公约与外部插件规范](./docs/architecture/02-plugin-extension-spec.md)** | `plugin.toml` 标准清单 Schema、零端口离线 `app://plugins/` + NFS 共享发现与隔离机制、以及 `vp-plugin-vericore` / `vp-ext-scala-hdl` / `vp-ext-cocotb` 三大标杆接入样板 |
+| **[03 · 实施路线图、老 VEdit 提纯与门禁规范](./docs/architecture/03-roadmap-and-migration-plan.md)** | 老 `VEdit` 4 个纯 Rust crate 无损提纯方案、M0–M4 五阶段实施计划（含 M4 独立外部插件生态验证）与 7 条工程质量门禁 |
+
+---
+
+## 许可协议
+
+本项目自身代码采用 **MIT License**，详见 [LICENSE](./LICENSE)。外部独立进程引擎（如 `CI-VeriCore`）、独立扩展插件及随包第三方运行时组件各自保留其原许可协议，并通过 OS 进程边界严格隔离。
