@@ -1,0 +1,20 @@
+[package]
+name = "vplatform-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+libc.workspace = true
+semver.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+vp-protocol = { version = "0.1.0", path = "../vp-protocol" }
+
+[dev-dependencies]
+tempfile.workspace = true
