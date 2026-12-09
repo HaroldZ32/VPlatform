@@ -1,0 +1,13 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "web",
+    "outDir": "dist/types",
+    "noEmit": true
+  },
+  "references": [
+    { "path": "../../packages/contracts" },
+    { "path": "../../packages/kernel" }
+  ],
+  "include": ["web/**/*.ts"]
+}

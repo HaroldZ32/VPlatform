@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>VPlatform — EDA Micro-Kernel Workbench</title>
+    <script type="importmap">
+      {
+        "imports": {
+          "cordis": "./vendor/cordis.mjs",
+          "@vplatform/contracts": "./vendor/contracts.mjs"
+        }
+      }
+    </script>
+    <link rel="stylesheet" href="./dockview.css" />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div id="vp-app">
+      <div id="vp-workbench-root" class="dockview-theme-abyss"></div>
+      <footer id="vp-statusbar">
+        <span id="vp-status-ipc">IPC: initializing</span>
+        <span id="vp-status-plugins">Plugins: 0</span>
+        <button id="vp-vnc-toggle" type="button">VNC Crisp: OFF</button>
+      </footer>
+    </div>
+    <script type="module" src="./bootstrap.mjs"></script>
+  </body>
+</html>

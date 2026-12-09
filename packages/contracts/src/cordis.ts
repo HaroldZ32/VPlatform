@@ -1,0 +1,69 @@
+import 'cordis';
+import type {
+  ActiveInstanceContext,
+  AiHarnessService,
+  CommandService,
+  DaemonSupervisorService,
+  DiagnosticService,
+  EditorService,
+  HierarchyService,
+  HostTransport,
+  LayoutService,
+  LspRouterService,
+  PluginLoaderService,
+  SchematicService,
+  SourceMapService,
+  TargetSnapshot,
+  TaskService,
+  WaiverService,
+  WaveformService,
+  WorkspaceService,
+} from './types.js';
+
+declare module 'cordis' {
+  interface Context {
+    transport: HostTransport;
+    daemon: DaemonSupervisorService;
+    layout: LayoutService;
+    command: CommandService;
+    workspace: WorkspaceService;
+    lsp: LspRouterService;
+    sourcemap: SourceMapService;
+    hierarchy: HierarchyService;
+    editor: EditorService;
+    diagnostics: DiagnosticService;
+    waiver: WaiverService;
+    schematic: SchematicService;
+    waveform: WaveformService;
+    task: TaskService;
+    ai: AiHarnessService;
+    pluginLoader: PluginLoaderService;
+  }
+
+  interface Events {
+    'workspace/snapshotChanged'(snapshot: TargetSnapshot): void;
+    'analysis/revisionChanged'(ev: {
+      providerId: string;
+      revision: number;
+      snapshotId: string;
+      activeFindings: number;
+      waivedFindings: number;
+      affectedUris: string[];
+    }): void;
+    'hierarchy/activeInstanceChanged'(ctx: ActiveInstanceContext): void;
+    'editor/bufferDirty'(ev: {
+      uri: string;
+      languageId: string;
+      version: number;
+      isDirty: boolean;
+    }): void;
+    'waveform/cursorChanged'(ev: { timePs: bigint; timescale: string }): void;
+    'task/artifactProduced'(ev: {
+      taskId: string;
+      ownerPluginId: string;
+      kind: 'rtl-generated' | 'waveform-dumped' | 'test-report' | 'sarif-exported';
+      paths: string[];
+      metadata?: Record<string, unknown>;
+    }): void;
+  }
+}
