@@ -1,0 +1,25 @@
+# Build & toolchain outputs
+/target/
+**/dist/
+**/*.tsbuildinfo
+node_modules/
+
+# Packaging & release outputs (never commit release binaries into Git)
+/packaging/runtime/out/
+/build/
+*.vpext
+*.tar.zst
+*.tar.gz
+*.AppImage
+
+# Local scratch evidence & private planning docs
+/evidence/local-*/
+.internal/
+
+# OS & environment artifacts
+.env
+.env.*
+.DS_Store
+Thumbs.db
+*.swp
+*.swo

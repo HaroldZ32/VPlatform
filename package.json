@@ -1,0 +1,23 @@
+{
+  "name": "vplatform-monorepo",
+  "private": true,
+  "version": "0.1.0",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0",
+    "pnpm": ">=9.0.0"
+  },
+  "scripts": {
+    "typecheck": "pnpm -r typecheck",
+    "build": "pnpm -r build",
+    "test": "pnpm -r test",
+    "check:boundaries": "node scripts/check-boundaries.mjs --self-test && node scripts/check-boundaries.mjs",
+    "gates": "bash scripts/gates.sh --job all"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0"
+  }
+}

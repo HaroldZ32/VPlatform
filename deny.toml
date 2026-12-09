@@ -1,0 +1,42 @@
+# cargo-deny v2 configuration for VPlatform (MIT License)
+# Strictly permits only permissive licenses in linked Rust crates;
+# LGPL/GPL tools MUST run across OS process boundaries, never linked in-process.
+
+[graph]
+targets = ["x86_64-unknown-linux-gnu"]
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "BSL-1.0",
+    "CC0-1.0",
+]
+
+[advisories]
+version = 2
+unmaintained = "workspace"
+yanked = "warn"
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    { name = "openssl-sys" },
+    { name = "libsqlite3-sys" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

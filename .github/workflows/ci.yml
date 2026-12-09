@@ -1,0 +1,227 @@
+name: CI Gates
+
+on:
+  pull_request:
+    branches:
+      - dev
+      - main
+  push:
+    branches:
+      - dev
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "ci-${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  static-lint:
+    name: Static Lint, Docs & Commit Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.0
+          components: rustfmt
+
+      - name: Run static-lint gate
+        run: bash scripts/gates.sh --job static-lint
+
+  license-audit:
+    name: License & Advisory Audit (MIT Boundary)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.0
+
+      - name: Restore Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+
+      - name: Run license-audit gate
+        run: bash scripts/gates.sh --job license-audit
+
+  boundaries-and-ts:
+    name: Architecture Boundaries, Engine Neutrality & TS Suite
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12.16.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run boundaries gate (with negative-control self-test)
+        run: bash scripts/gates.sh --job boundaries
+
+      - name: Run TypeScript build & test gate
+        run: bash scripts/gates.sh --job ts-build-test
+
+  rust-clippy:
+    name: Rust Workspace Clippy (-D warnings)
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.0
+          components: clippy
+
+      - name: Install mold linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mold
+
+      - name: Restore Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run rust-clippy gate
+        run: bash scripts/gates.sh --job rust-clippy
+
+  rust-test-and-zero-port:
+    name: Rust Nextest, Zero-Port 5-FD E2E & LDD Closure
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.0
+
+      - name: Install mold linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mold
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12.16.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+
+      - name: Restore Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build TypeScript workspace
+        run: pnpm -r build
+
+      - name: Run rust-test gate
+        run: bash scripts/gates.sh --job rust-test
+
+      - name: Run zero-port-e2e gate
+        run: bash scripts/gates.sh --job zero-port-e2e
+
+      - name: Run ldd-closure gate
+        run: bash scripts/gates.sh --job ldd-closure
+
+  runtime-closure-smoke:
+    name: Portable High-Version Runtime Closure & Dual-Env Smoke
+    needs: [boundaries-and-ts, rust-test-and-zero-port]
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.0
+
+      - name: Install mold & zstd
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mold zstd
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12.16.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+
+      - name: Restore Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install workspace dependencies & build
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm -r build
+          cargo build --release --workspace
+
+      - name: Assemble & verify private runtime closure
+        run: bash scripts/gates.sh --job runtime-pack
+
+      - name: CentOS 7 container smoke (glibc 2.17 host running bundled modern runtime)
+        run: bash packaging/runtime/hostmatrix.sh --centos7-only
+
+      - name: Upload runtime verification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-runtime-evidence
+          path: |
+            packaging/runtime/out/SHA256SUMS
+            packaging/runtime/out/evidence/
+          if-no-files-found: warn
