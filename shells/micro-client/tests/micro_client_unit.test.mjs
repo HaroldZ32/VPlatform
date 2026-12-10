@@ -96,3 +96,27 @@ test('micro-client web build emits singleton importmap vendor bundles and dockvi
   assert.match(indexHtml, /"cordis": "\.\/vendor\/cordis\.mjs"/);
   assert.match(indexHtml, /"@vplatform\/contracts": "\.\/vendor\/contracts\.mjs"/);
 });
+
+test('micro-client shell build emits self-contained main.mjs and CJS preload.cjs with zero relative workspace imports', () => {
+  const shellDir = path.join(REPO_ROOT, 'shells/micro-client/dist/shell');
+  for (const rel of ['main.mjs', 'preload.cjs', 'package.json']) {
+    const full = path.join(shellDir, rel);
+    assert.ok(fs.existsSync(full), `Expected built shell asset: ${full}`);
+    assert.ok(fs.statSync(full).size > 0, `Built shell asset must be non-empty: ${full}`);
+  }
+  const mainJs = fs.readFileSync(path.join(shellDir, 'main.mjs'), 'utf8');
+  const importSpecifiers = Array.from(
+    mainJs.matchAll(/^\s*import\s+[^;]*?\s+from\s+["']([^"']+)["']/gm),
+    (m) => m[1],
+  );
+  assert.ok(importSpecifiers.length > 0);
+  for (const spec of importSpecifiers) {
+    assert.ok(
+      spec === 'electron' || spec.startsWith('node:'),
+      `Bundled standalone shell/main.mjs must only import 'electron' or 'node:*', found '${spec}'`,
+    );
+  }
+  const pkgJson = JSON.parse(fs.readFileSync(path.join(shellDir, 'package.json'), 'utf8'));
+  assert.equal(pkgJson.type, 'module');
+  assert.equal(pkgJson.main, './main.mjs');
+});

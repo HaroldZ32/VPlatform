@@ -16,9 +16,12 @@ const __dirname = path.dirname(__filename);
 const SHELL_ROOT = path.resolve(__dirname, '..');
 const OUT_WEB = path.join(SHELL_ROOT, 'dist', 'web');
 const OUT_VENDOR = path.join(OUT_WEB, 'vendor');
+const OUT_SHELL = path.join(SHELL_ROOT, 'dist', 'shell');
 
 fs.rmSync(OUT_WEB, { recursive: true, force: true });
+fs.rmSync(OUT_SHELL, { recursive: true, force: true });
 fs.mkdirSync(OUT_VENDOR, { recursive: true });
+fs.mkdirSync(OUT_SHELL, { recursive: true });
 
 // 1. Build singleton vendor ESM modules referenced by importmap.
 await esbuild.build({
@@ -65,4 +68,41 @@ if (!dockviewCss) {
 }
 fs.copyFileSync(dockviewCss, path.join(OUT_WEB, 'dockview.css'));
 
-console.log(`micro-client web bundle built -> ${OUT_WEB}`);
+// 4. Build self-contained Electron shell main & CJS preload bundles (`dist/shell/`)
+//    so standalone portable bundles have zero broken relative workspace imports.
+await esbuild.build({
+  entryPoints: [path.join(SHELL_ROOT, 'src', 'main.mjs')],
+  bundle: true,
+  format: 'esm',
+  platform: 'node',
+  target: 'node22',
+  external: ['electron'],
+  outfile: path.join(OUT_SHELL, 'main.mjs'),
+});
+
+await esbuild.build({
+  entryPoints: [path.join(SHELL_ROOT, 'src', 'preload.mjs')],
+  bundle: true,
+  format: 'cjs',
+  platform: 'node',
+  target: 'node22',
+  external: ['electron'],
+  outfile: path.join(OUT_SHELL, 'preload.cjs'),
+});
+
+fs.writeFileSync(
+  path.join(OUT_SHELL, 'package.json'),
+  `${JSON.stringify(
+    {
+      name: 'vplatform-micro-client-shell',
+      private: true,
+      type: 'module',
+      main: './main.mjs',
+    },
+    null,
+    2,
+  )}\n`,
+  'utf8',
+);
+
+console.log(`micro-client web & shell bundles built -> ${OUT_WEB}, ${OUT_SHELL}`);

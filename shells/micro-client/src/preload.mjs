@@ -28,6 +28,8 @@ ipcRenderer.on('vp:binary', (_ev, frame) => {
 contextBridge.exposeInMainWorld('vplatformBridge', {
   mode: 'micro-client-stdio',
   vncCrispDefault: process.env.VP_VNC_CRISP === '1' || Boolean(process.env.VNCDESKTOP),
+  initialWorkspace:
+    process.env.VP_INITIAL_WORKSPACE || process.env.VPLATFORM_INITIAL_WORKSPACE || undefined,
   request(method, params) {
     return ipcRenderer.invoke('vp:request', { method, params });
   },

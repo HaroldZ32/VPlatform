@@ -56,7 +56,7 @@ assert_no_runtime_leak() {
 }
 
 # ---------------- Proof 1: /proc/<pid>/maps private loader & libc isolation ----------------
-echo "==> [verify 1/4] Private dynamic loader & libc isolation (/proc/<pid>/maps)"
+echo "==> [verify 1/5] Private dynamic loader & libc isolation (/proc/<pid>/maps)"
 SC_OUT="$("${CANON_BUNDLE}/vplatform" --selfcheck)"
 {
     echo "host_glibc=$(ldd --version 2>&1 | awk 'NR==1')"
@@ -85,7 +85,7 @@ echo "PASS: loader=${SC_LOADER} libc=${SC_LIBC}" >> "${EVIDENCE_DIR}/01-proc-map
 echo "    PASS: loader & libc strictly isolated inside ${CANON_RUNTIME}/"
 
 # ---------------- Proof 2: Zero-TCP-Port invariant (selfcheck + headless RPC) ----------------
-echo "==> [verify 2/4] Zero-TCP-Port invariant (selfcheck + headless JSON-RPC host/ping)"
+echo "==> [verify 2/5] Zero-TCP-Port invariant (selfcheck + headless JSON-RPC host/ping)"
 if [[ "${SC_TCP}" != "0" ]]; then
     echo "error: expected tcp_listeners=0 in selfcheck, got '${SC_TCP}'" >&2
     exit 1
@@ -109,7 +109,7 @@ echo "PASS: tcp_listeners=0 verified in selfcheck and headless JSON-RPC" >> "${E
 echo "    PASS: tcp_listeners=0 confirmed in both selfcheck and headless RPC"
 
 # ---------------- Proof 3: HostCleanEnv scrubbing with sentinel host EDA paths ----------------
-echo "==> [verify 3/4] HostCleanEnv sentinel restoration & zero runtime leakage"
+echo "==> [verify 3/5] HostCleanEnv sentinel restoration & zero runtime leakage"
 SENTINEL_LD="/opt/eda/vcs/lib:/opt/eda/verdi/lib"
 SENTINEL_PATH="/opt/eda/vcs/bin:${PATH}"
 CLEAN_OUT="$(env -u VP_ENV_SNAPSHOT_TAKEN -u VP_RUNTIME_ROOT \
@@ -139,7 +139,7 @@ echo "PASS: HostCleanEnv restored sentinel verbatim with 0 private runtime leaka
 echo "    PASS: HostCleanEnv restored '${SENTINEL_LD}' cleanly (0 runtime leaks)"
 
 # ---------------- Proof 4: Negative control — leak detector must fail closed ----------------
-echo "==> [verify 4/4] Negative control (polluted LD_LIBRARY_PATH must be rejected)"
+echo "==> [verify 4/5] Negative control (polluted LD_LIBRARY_PATH must be rejected)"
 POLLUTED_LD="${CANON_RUNTIME}/lib:${SENTINEL_LD}"
 NEG_RC=0
 NEG_MSG="$(assert_no_runtime_leak "${POLLUTED_LD}" "${CANON_RUNTIME}" 2>&1)" || NEG_RC=$?
@@ -155,5 +155,106 @@ if [[ "${NEG_RC}" -eq 0 ]]; then
 fi
 echo "PASS: negative control rejected polluted runtime path (exit=${NEG_RC})" >> "${EVIDENCE_DIR}/04-negative-control.log"
 echo "    PASS: negative control rejected polluted LD_LIBRARY_PATH (exit=${NEG_RC})"
+
+# ---------------- Proof 5: Standalone shell bundle, 5-FD pipe inheritance & out-of-tree SDK .vpext ----------------
+echo "==> [verify 5/5] Standalone shell bundle, 5-FD launcher pipe inheritance & out-of-tree SDK .vpext"
+SDK_ARCHIVE="${OUT_ROOT}/vplatform-sdk-${VERSION}.tar.gz"
+if [[ ! -f "${SDK_ARCHIVE}" ]]; then
+    echo "error: SDK archive not found at ${SDK_ARCHIVE}" >&2
+    exit 1
+fi
+if [[ ! -f "${CANON_BUNDLE}/shell/main.mjs" || ! -f "${CANON_BUNDLE}/shell/preload.cjs" ]]; then
+    echo "error: standalone bundle missing self-contained shell/main.mjs or shell/preload.cjs" >&2
+    exit 1
+fi
+if grep -Eq "from ['\"].*packages/contracts" "${CANON_BUNDLE}/shell/main.mjs"; then
+    echo "error: standalone shell/main.mjs still contains broken relative packages/contracts import" >&2
+    exit 1
+fi
+
+SDK_TMP="${TMP_EXTRACT}/sdk-verify"
+mkdir -p "${SDK_TMP}/shared-plugins"
+tar -xzf "${SDK_ARCHIVE}" -C "${SDK_TMP}"
+SDK_BIN="${SDK_TMP}/vplatform-sdk-${VERSION}/bin/vp-plugin"
+"${SDK_BIN}" init vp-ext-verify --dir "${SDK_TMP}/src-vp-ext-verify" --sdk-path "${SDK_TMP}/vplatform-sdk-${VERSION}" >/dev/null
+node "${SDK_TMP}/src-vp-ext-verify/scripts/build.mjs" >/dev/null
+"${SDK_BIN}" validate "${SDK_TMP}/src-vp-ext-verify" >/dev/null
+"${SDK_BIN}" pack "${SDK_TMP}/src-vp-ext-verify" --out "${SDK_TMP}/vp-ext-verify.vpext" >/dev/null
+"${SDK_BIN}" unpack "${SDK_TMP}/vp-ext-verify.vpext" --dest "${SDK_TMP}/shared-plugins" >/dev/null
+
+SDK_SC_OUT="$(VPLATFORM_PLUGIN_PATH="${SDK_TMP}/shared-plugins" "${CANON_BUNDLE}/vplatform" --selfcheck)"
+SDK_PLUG_COUNT="$(extract_kv "${SDK_SC_OUT}" plugins_active)"
+if [[ -z "${SDK_PLUG_COUNT}" || "${SDK_PLUG_COUNT}" -lt 2 ]]; then
+    echo "error: expected plugins_active>=2 with unpacked .vpext via VPLATFORM_PLUGIN_PATH, got: ${SDK_SC_OUT}" >&2
+    exit 1
+fi
+
+# Verify 5-FD anonymous pipe inheritance (fd 3 & fd 4) directly through portable ./vplatform launcher,
+# including a real binary VPW1 waveform LOD frame flowing back over OS fd 4.
+cat > "${SDK_TMP}/tiny.vcd" <<'VCDEOF'
+$timescale 1ns $end
+$scope module tb $end
+$var wire 8 ! data [7:0] $end
+$upscope $end
+$enddefinitions $end
+#0
+b00001111 !
+#10
+b11110000 !
+VCDEOF
+
+FIVE_FD_OUT="$(node --input-type=module -e '
+import { ZeroPortHostBridge } from "./shells/micro-client/src/host_bridge.mjs";
+const bridge = new ZeroPortHostBridge({
+  hostBinary: process.argv[1],
+  vpRoot: process.argv[2],
+  extraEnv: { VPLATFORM_PLUGIN_PATH: process.argv[3] },
+});
+bridge.start();
+try {
+  const ping = await bridge.request("host/ping", {});
+  const plugins = await bridge.request("host/plugins.list", { refresh: true });
+  const ext = plugins.active.find((p) => p.id === "vp-ext-verify");
+  const opened = await bridge.request("host/wave.open", { path: process.argv[4] });
+  const frames = [];
+  let resolveEos;
+  const eosPromise = new Promise((resolve, reject) => {
+    resolveEos = resolve;
+    setTimeout(() => reject(new Error("timed out waiting for fd 4 VPW1 EOS frame")), 2000);
+  });
+  const off = bridge.onBinaryFrame((f) => {
+    if (f.streamId === 20101) {
+      frames.push(f);
+      if ((f.flags & 0x01) !== 0) resolveEos();
+    }
+  });
+  await Promise.all([
+    bridge.request("host/wave.queryViewportLod", {
+      session_id: opened.session_id,
+      stream_id: 20101,
+      paths: ["tb.data"],
+      start_time_ps: 0,
+      end_time_ps: 10000,
+      pixel_width: 64,
+    }),
+    eosPromise,
+  ]);
+  off();
+  const totalBytes = frames.reduce((acc, f) => acc + f.payload.byteLength, 0);
+  if (!ping.ok || ping.tcp_listeners !== 0 || !ext || totalBytes <= 32) {
+    throw new Error(`unexpected 5-fd launcher response: ping=${JSON.stringify(ping)} ext=${Boolean(ext)} fd4_bytes=${totalBytes}`);
+  }
+  console.log(`FIVE_FD_LAUNCHER_OK tcp_listeners=${ping.tcp_listeners} discovered=${ext.id} fd4_vpw1_bytes=${totalBytes}`);
+} finally {
+  await bridge.shutdown();
+}
+' "${CANON_BUNDLE}/vplatform" "${CANON_BUNDLE}" "${SDK_TMP}/shared-plugins" "${SDK_TMP}/tiny.vcd")"
+
+{
+    echo "sdk_archive=${SDK_ARCHIVE}"
+    echo "sdk_selfcheck=${SDK_SC_OUT}"
+    echo "five_fd_launcher=${FIVE_FD_OUT}"
+} > "${EVIDENCE_DIR}/05-sdk-and-launcher.log"
+echo "    PASS: ${FIVE_FD_OUT}"
 
 echo "==> Runtime verification PASSED (evidence saved to ${EVIDENCE_DIR})"

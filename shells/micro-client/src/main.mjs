@@ -48,14 +48,55 @@ protocol.registerSchemesAsPrivileged([
   },
 ]);
 
-const vpRoot = process.env.VP_ROOT || path.resolve(__dirname, '../../..');
+const vpRoot =
+  process.env.VP_ROOT || process.env.VPLATFORM_ROOT || path.resolve(__dirname, '../../..');
+const defaultWebRoot = fs.existsSync(path.resolve(__dirname, '../web/index.html'))
+  ? path.resolve(__dirname, '../web')
+  : path.resolve(__dirname, '../dist/web');
 const workbenchRoot =
-  process.env.VP_WEB_ROOT || path.resolve(__dirname, '../dist/web');
+  process.env.VP_WEB_ROOT || process.env.VPLATFORM_WEB_DIR || defaultWebRoot;
 const hostBinary =
-  process.env.VP_HOST_BIN || path.resolve(vpRoot, 'target/release/vplatform-host');
+  process.env.VP_HOST_BIN ||
+  process.env.VPLATFORM_HOST_BIN ||
+  (fs.existsSync(path.resolve(vpRoot, 'vplatform'))
+    ? path.resolve(vpRoot, 'vplatform')
+    : path.resolve(vpRoot, 'target/release/vplatform-host'));
+const preloadScript = fs.existsSync(path.join(__dirname, 'preload.cjs'))
+  ? path.join(__dirname, 'preload.cjs')
+  : path.join(__dirname, 'preload.mjs');
+
+if (!process.env.VP_INITIAL_WORKSPACE && !process.env.VPLATFORM_INITIAL_WORKSPACE) {
+  const argv = process.argv.slice(2);
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (!arg) continue;
+    if (arg === '--workspace' && argv[i + 1]) {
+      process.env.VP_INITIAL_WORKSPACE = path.resolve(argv[i + 1]);
+      break;
+    }
+    if (arg.startsWith('--workspace=')) {
+      process.env.VP_INITIAL_WORKSPACE = path.resolve(arg.slice('--workspace='.length));
+      break;
+    }
+    if (arg.startsWith('-')) continue;
+    const resolved = path.resolve(arg);
+    if (resolved === path.resolve(__dirname)) continue;
+    try {
+      if (fs.statSync(resolved).isDirectory()) {
+        process.env.VP_INITIAL_WORKSPACE = resolved;
+        break;
+      }
+    } catch {
+      // Ignore non-directory CLI arguments.
+    }
+  }
+}
 
 const pluginRoots = new Map();
 const bridge = new ZeroPortHostBridge({ hostBinary, vpRoot });
+bridge.onError((err) => {
+  console.error(`[vplatform-shell] host bridge error: ${err.message}`);
+});
 
 async function syncDiscoveredPluginRoots() {
   const report = await bridge.request('host/plugins.list', { refresh: true });
@@ -96,7 +137,7 @@ app.whenReady().then(async () => {
     title: 'VPlatform',
     backgroundColor: '#14171d',
     webPreferences: {
-      preload: path.join(__dirname, 'preload.mjs'),
+      preload: preloadScript,
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
@@ -109,9 +150,10 @@ app.whenReady().then(async () => {
     overrideBrowserWindowOptions: {
       backgroundColor: '#14171d',
       webPreferences: {
-        preload: path.join(__dirname, 'preload.mjs'),
+        preload: preloadScript,
         contextIsolation: true,
         nodeIntegration: false,
+        sandbox: false,
       },
     },
   }));
