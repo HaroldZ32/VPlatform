@@ -17,15 +17,18 @@ use vp_protocol::{
     BinaryFrame, ExecEnvMode, read_binary_frame, read_jsonrpc_frame, write_binary_frame,
     write_jsonrpc_frame,
 };
+use vp_workspace::{Env as WorkspaceEnv, WorkspaceSession};
 
 /// Core engine-neutral host state handling JSON-RPC requests over `stdin/stdout`.
 pub struct HostServer {
     vp_root: Option<PathBuf>,
     host_version: Version,
     env_snap: HostEnvSnapshot,
+    notify_sink: NotifySink,
     discovery: DiscoveryReport,
     supervisor: DaemonSupervisor,
     tasks: TaskRunner,
+    workspace: Option<WorkspaceSession>,
 }
 
 impl HostServer {
@@ -40,14 +43,16 @@ impl HostServer {
         let search_roots = default_search_roots(vp_root.as_deref());
         let discovery = discover_plugins(&search_roots, &host_version);
         let supervisor = DaemonSupervisor::new(env_snap.clone(), Arc::clone(&notify_sink));
-        let tasks = TaskRunner::new(env_snap.clone(), notify_sink, binary_sink);
+        let tasks = TaskRunner::new(env_snap.clone(), Arc::clone(&notify_sink), binary_sink);
         Self {
             vp_root,
             host_version,
             env_snap,
+            notify_sink,
             discovery,
             supervisor,
             tasks,
+            workspace: None,
         }
     }
 
@@ -156,6 +161,30 @@ impl HostServer {
                 let res = self.on_env_inspect_clean();
                 (reply_opt(id, res), false)
             }
+            "host/workspace.open" => {
+                let res = self.on_workspace_open(&params);
+                (reply_opt(id, res), false)
+            }
+            "host/workspace.getSnapshot" => {
+                let res = self.on_workspace_get_snapshot();
+                (reply_opt(id, res), false)
+            }
+            "host/workspace.switchTarget" => {
+                let res = self.on_workspace_switch_target(&params);
+                (reply_opt(id, res), false)
+            }
+            "host/workspace.reload" => {
+                let res = self.on_workspace_reload();
+                (reply_opt(id, res), false)
+            }
+            "host/workspace.updateVariables" => {
+                let res = self.on_workspace_update_variables(&params);
+                (reply_opt(id, res), false)
+            }
+            "host/workspace.listFiles" => {
+                let res = self.on_workspace_list_files(&params);
+                (reply_opt(id, res), false)
+            }
             "host/shutdown" => {
                 self.shutdown();
                 (reply_opt(id, Ok(json!({ "ok": true }))), true)
@@ -257,6 +286,124 @@ impl HostServer {
             "path": vars.get("PATH").cloned(),
             "vp_runtime_root": vars.get("VP_RUNTIME_ROOT").cloned(),
         }))
+    }
+
+    fn emit_workspace_snapshot(&self, snapshot: &vp_workspace::TargetSnapshot) {
+        if let Ok(params) = serde_json::to_value(snapshot) {
+            (self.notify_sink)(json!({
+                "jsonrpc": "2.0",
+                "method": "workspace/snapshotChanged",
+                "params": params,
+            }));
+        }
+    }
+
+    fn on_workspace_open(&mut self, params: &Value) -> Result<Value, (i32, String)> {
+        let root_dir = params
+            .get("root_dir")
+            .or_else(|| params.get("rootDir"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| (-32602, "missing 'root_dir' parameter".to_string()))?;
+        let target_name = params
+            .get("target_name")
+            .or_else(|| params.get("targetName"))
+            .and_then(Value::as_str);
+        let runtime_vars: BTreeMap<String, String> = params
+            .get("variables")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+
+        let path = Path::new(root_dir);
+        if !path.exists() {
+            return Err((-32040, format!("workspace path does not exist: {root_dir}")));
+        }
+
+        let session = WorkspaceSession::open(
+            path,
+            target_name,
+            runtime_vars,
+            WorkspaceEnv::from_process(),
+        );
+        let result = session.open_result();
+        self.emit_workspace_snapshot(&result.snapshot);
+        self.workspace = Some(session);
+
+        serde_json::to_value(&result)
+            .map_err(|e| (-32000, format!("failed to serialize workspace result: {e}")))
+    }
+
+    fn on_workspace_get_snapshot(&self) -> Result<Value, (i32, String)> {
+        match &self.workspace {
+            Some(session) => serde_json::to_value(session.open_result()).map_err(|e| {
+                (
+                    -32000,
+                    format!("failed to serialize workspace snapshot: {e}"),
+                )
+            }),
+            None => Ok(json!({ "snapshot": null, "targets": [] })),
+        }
+    }
+
+    fn on_workspace_switch_target(&mut self, params: &Value) -> Result<Value, (i32, String)> {
+        let target_name = params
+            .get("target_name")
+            .or_else(|| params.get("targetName"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| (-32602, "missing 'target_name' parameter".to_string()))?;
+        let session = self
+            .workspace
+            .as_mut()
+            .ok_or_else(|| (-32041, "no active workspace open".to_string()))?;
+        let result = session
+            .switch_target(target_name)
+            .map_err(|e| (-32042, e))?;
+        self.emit_workspace_snapshot(&result.snapshot);
+        serde_json::to_value(&result)
+            .map_err(|e| (-32000, format!("failed to serialize workspace result: {e}")))
+    }
+
+    fn on_workspace_reload(&mut self) -> Result<Value, (i32, String)> {
+        let session = self
+            .workspace
+            .as_mut()
+            .ok_or_else(|| (-32041, "no active workspace open".to_string()))?;
+        let result = session.reload();
+        self.emit_workspace_snapshot(&result.snapshot);
+        serde_json::to_value(&result)
+            .map_err(|e| (-32000, format!("failed to serialize workspace result: {e}")))
+    }
+
+    fn on_workspace_update_variables(&mut self, params: &Value) -> Result<Value, (i32, String)> {
+        let vars: BTreeMap<String, String> = params
+            .get("variables")
+            .ok_or_else(|| (-32602, "missing 'variables' parameter".to_string()))
+            .and_then(|v| {
+                serde_json::from_value(v.clone())
+                    .map_err(|e| (-32602, format!("invalid 'variables' map: {e}")))
+            })?;
+        let session = self
+            .workspace
+            .as_mut()
+            .ok_or_else(|| (-32041, "no active workspace open".to_string()))?;
+        let result = session.update_variables(vars);
+        self.emit_workspace_snapshot(&result.snapshot);
+        serde_json::to_value(&result)
+            .map_err(|e| (-32000, format!("failed to serialize workspace result: {e}")))
+    }
+
+    fn on_workspace_list_files(&self, params: &Value) -> Result<Value, (i32, String)> {
+        let max_depth = params
+            .get("max_depth")
+            .or_else(|| params.get("maxDepth"))
+            .and_then(Value::as_u64)
+            .map_or(8, |v| v as usize);
+        let session = self
+            .workspace
+            .as_ref()
+            .ok_or_else(|| (-32041, "no active workspace open".to_string()))?;
+        let listing = session.list_files(max_depth);
+        serde_json::to_value(&listing)
+            .map_err(|e| (-32000, format!("failed to serialize workspace files: {e}")))
     }
 }
 

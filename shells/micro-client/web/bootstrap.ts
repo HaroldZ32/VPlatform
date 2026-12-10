@@ -1,5 +1,6 @@
 import type { DiscoveredPluginRecord, HostTransport } from '@vplatform/contracts';
 import { InMemoryHostTransport, createWorkbenchKernel } from '@vplatform/kernel';
+import WorkspacePlugin from '@vplatform/plugin-workspace';
 
 interface PreloadBridge extends HostTransport {
   vncCrispDefault?: boolean;
@@ -26,6 +27,8 @@ async function main(): Promise<void> {
     container: rootEl,
     vncCrisp: initialCrisp,
   });
+
+  await ctx.use(WorkspacePlugin);
 
   const updateVncLabel = () => {
     if (vncBtn) {

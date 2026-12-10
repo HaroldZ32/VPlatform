@@ -27,9 +27,7 @@ const FORBIDDEN_KERNEL_DEPS = new Set(['monaco-editor', 'elkjs', 'xterm', '@xter
 // Build dynamically so this gate script never triggers raw grep checks on itself.
 const ENGINE_TERM = ['veri', 'core'].join('');
 
-const NEUTRAL_CODE_ROOTS = [
-  'crates/vp-protocol/src',
-  'crates/vplatform-host/src',
+const STATIC_NEUTRAL_CODE_ROOTS = [
   'packages/contracts/src',
   'packages/kernel/src',
   'shells/micro-client/src',
@@ -115,11 +113,17 @@ export function validateSnippet({ role, pkgName, filePath, content, manifestDeps
 
   if (role === 'plugin') {
     for (const dep of manifestDeps) {
+      if (dep === '@vplatform/kernel') {
+        errors.push(`${pkgName}: plugin must not depend on '@vplatform/kernel' (zero kernel privilege)`);
+      }
       if (dep.startsWith('@vplatform/plugin-') && dep !== pkgName) {
         errors.push(`${pkgName}: plugin must not depend on sibling plugin '${dep}'`);
       }
     }
     for (const imp of imports) {
+      if (imp === '@vplatform/kernel' || /(\.\.\/)+kernel(\/|$)/.test(imp)) {
+        errors.push(`${filePath}: plugin must not import '@vplatform/kernel' ('${imp}')`);
+      }
       if (imp.startsWith('@vplatform/plugin-') && imp !== pkgName) {
         errors.push(`${filePath}: plugin must not import sibling plugin '${imp}'`);
       }
@@ -209,6 +213,15 @@ function runSelfTest() {
       },
     },
     {
+      name: 'plugin importing kernel must fail (zero kernel privilege)',
+      input: {
+        role: 'plugin',
+        pkgName: '@vplatform/plugin-workspace',
+        filePath: 'packages/plugin-workspace/src/bad_priv.ts',
+        content: `import { createWorkbenchKernel } from '@vplatform/kernel';\nexport const k = createWorkbenchKernel;`,
+      },
+    },
+    {
       name: 'hardcoded engine identifier in neutral code must fail',
       input: {
         role: 'neutral',
@@ -292,7 +305,13 @@ function runAudit() {
     }
   }
 
-  for (const relRoot of NEUTRAL_CODE_ROOTS) {
+  const neutralRoots = [
+    ...STATIC_NEUTRAL_CODE_ROOTS,
+    ...crates.map((c) => `crates/${c}/src`),
+    ...packages.filter((p) => p.startsWith('plugin-')).map((p) => `packages/${p}/src`),
+  ];
+
+  for (const relRoot of neutralRoots) {
     const absRoot = path.join(REPO_ROOT, relRoot);
     for (const file of walkFiles(absRoot, ['.rs', '.ts', '.tsx', '.js', '.mjs'])) {
       const content = fs.readFileSync(file, 'utf8');
