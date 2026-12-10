@@ -38,7 +38,10 @@ import type {
   WaiverService,
   WaveformProvider,
   WaveformService,
+  WorkspaceFilesListing,
+  WorkspaceOpenResult,
   WorkspaceService,
+  WorkspaceTargetSummary,
 } from '@vplatform/contracts';
 
 /**
@@ -180,10 +183,25 @@ export class DaemonClientService extends Service implements DaemonSupervisorServ
 
 export class WorkspaceClientService extends Service implements WorkspaceService {
   private activeSnapshot: TargetSnapshot | undefined;
+  private targets: WorkspaceTargetSummary[] = [];
   private readonly statusProviders = new Map<string, () => Promise<ToolchainStatusItem[]>>();
 
   constructor(ctx: Context) {
     super(ctx, 'workspace');
+    const transport = ctx.get('transport');
+    if (transport) {
+      const off = transport.onNotification<TargetSnapshot>('workspace/snapshotChanged', (snap) => {
+        if (this.activeSnapshot?.snapshotId !== snap.snapshotId) {
+          this.activeSnapshot = snap;
+          this.ctx[Context.root].emit('workspace/snapshotChanged', snap);
+        }
+      });
+      ctx.effect(() => off);
+    }
+  }
+
+  private getTransport(): HostTransport | undefined {
+    return this.ctx.get('transport');
   }
 
   getActiveSnapshot(): TargetSnapshot | undefined {
@@ -192,10 +210,55 @@ export class WorkspaceClientService extends Service implements WorkspaceService 
 
   setActiveSnapshot(snapshot: TargetSnapshot): void {
     this.activeSnapshot = snapshot;
+    if (!this.targets.some((t) => t.name === snapshot.targetName)) {
+      this.targets = [
+        ...this.targets,
+        { name: snapshot.targetName, kind: snapshot.kind, topModule: snapshot.topModule },
+      ];
+    }
     this.ctx[Context.root].emit('workspace/snapshotChanged', snapshot);
   }
 
+  getTargets(): ReadonlyArray<WorkspaceTargetSummary> {
+    return this.targets;
+  }
+
+  async openWorkspace(
+    rootDir: string,
+    options?: { targetName?: string; variables?: Record<string, string> },
+  ): Promise<WorkspaceOpenResult> {
+    const transport = this.getTransport();
+    if (!transport) {
+      throw new Error('HostTransport unavailable when opening workspace');
+    }
+    const res = await transport.request<Record<string, unknown>, WorkspaceOpenResult>(
+      'host/workspace.open',
+      {
+        root_dir: rootDir,
+        target_name: options?.targetName,
+        variables: options?.variables ?? {},
+      },
+    );
+    this.targets = res.targets;
+    this.applySnapshot(res.snapshot);
+    return res;
+  }
+
   async switchTarget(targetName: string): Promise<TargetSnapshot> {
+    const transport = this.getTransport();
+    if (transport) {
+      try {
+        const res = await transport.request<{ target_name: string }, WorkspaceOpenResult>(
+          'host/workspace.switchTarget',
+          { target_name: targetName },
+        );
+        this.targets = res.targets;
+        this.applySnapshot(res.snapshot);
+        return res.snapshot;
+      } catch (err) {
+        if (!this.isMockMissingHandler(transport, err)) throw err;
+      }
+    }
     if (!this.activeSnapshot) {
       throw new Error(`No active workspace loaded when switching to target '${targetName}'`);
     }
@@ -205,6 +268,20 @@ export class WorkspaceClientService extends Service implements WorkspaceService 
   }
 
   async reload(): Promise<TargetSnapshot> {
+    const transport = this.getTransport();
+    if (transport) {
+      try {
+        const res = await transport.request<Record<string, never>, WorkspaceOpenResult>(
+          'host/workspace.reload',
+          {},
+        );
+        this.targets = res.targets;
+        this.applySnapshot(res.snapshot);
+        return res.snapshot;
+      } catch (err) {
+        if (!this.isMockMissingHandler(transport, err)) throw err;
+      }
+    }
     if (!this.activeSnapshot) {
       throw new Error('No active workspace loaded to reload');
     }
@@ -213,6 +290,20 @@ export class WorkspaceClientService extends Service implements WorkspaceService 
   }
 
   async updateVariables(vars: Record<string, string>): Promise<TargetSnapshot> {
+    const transport = this.getTransport();
+    if (transport) {
+      try {
+        const res = await transport.request<
+          { variables: Record<string, string> },
+          WorkspaceOpenResult
+        >('host/workspace.updateVariables', { variables: vars });
+        this.targets = res.targets;
+        this.applySnapshot(res.snapshot);
+        return res.snapshot;
+      } catch (err) {
+        if (!this.isMockMissingHandler(transport, err)) throw err;
+      }
+    }
     if (!this.activeSnapshot) {
       throw new Error('No active workspace loaded to update variables');
     }
@@ -222,6 +313,45 @@ export class WorkspaceClientService extends Service implements WorkspaceService 
     };
     this.setActiveSnapshot(updated);
     return updated;
+  }
+
+  async listFiles(maxDepth = 8): Promise<WorkspaceFilesListing> {
+    const transport = this.getTransport();
+    if (transport) {
+      try {
+        return await transport.request<{ max_depth: number }, WorkspaceFilesListing>(
+          'host/workspace.listFiles',
+          { max_depth: maxDepth },
+        );
+      } catch (err) {
+        if (!this.isMockMissingHandler(transport, err)) throw err;
+      }
+    }
+    if (!this.activeSnapshot) {
+      return { rootDir: '', tree: [], externalFiles: [], filelistCount: 0 };
+    }
+    return {
+      rootDir: this.activeSnapshot.rootDir,
+      tree: [],
+      externalFiles: [...this.activeSnapshot.externalFiles],
+      filelistCount: this.activeSnapshot.sourceFiles.length,
+    };
+  }
+
+  private applySnapshot(snapshot: TargetSnapshot): void {
+    const changed = this.activeSnapshot?.snapshotId !== snapshot.snapshotId;
+    this.activeSnapshot = snapshot;
+    if (changed) {
+      this.ctx[Context.root].emit('workspace/snapshotChanged', snapshot);
+    }
+  }
+
+  private isMockMissingHandler(transport: HostTransport, err: unknown): boolean {
+    return (
+      transport.mode === 'mock' &&
+      err instanceof Error &&
+      err.message.startsWith('No mock transport handler registered')
+    );
   }
 
   registerToolchainStatusProvider(

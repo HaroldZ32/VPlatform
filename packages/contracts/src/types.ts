@@ -129,12 +129,66 @@ export interface ToolchainStatusItem {
   readonly note: string;
 }
 
+export interface WorkspaceTargetSummary {
+  readonly name: string;
+  readonly kind: TargetKind;
+  readonly topModule?: string;
+}
+
+export interface WorkspaceFileNode {
+  readonly name: string;
+  readonly path: string;
+  readonly isDir: boolean;
+  readonly inFilelist: boolean;
+  readonly children?: WorkspaceFileNode[];
+}
+
+export interface WorkspaceFilesListing {
+  readonly rootDir: string;
+  readonly tree: WorkspaceFileNode[];
+  readonly externalFiles: string[];
+  readonly filelistCount: number;
+}
+
+export interface WorkspaceConfigWarning {
+  readonly code: string;
+  readonly message: string;
+  readonly file?: string;
+}
+
+export interface WorkspaceProvenanceEntry {
+  readonly key: string;
+  readonly source: 'default' | 'user' | 'project' | 'env';
+  readonly overridden_by?: 'default' | 'user' | 'project' | 'env';
+  readonly shadowed: ReadonlyArray<'default' | 'user' | 'project' | 'env'>;
+  readonly value:
+    | { readonly kind: 'text'; readonly text: string }
+    | { readonly kind: 'redacted'; readonly set: boolean }
+    | { readonly kind: 'list'; readonly len: number }
+    | { readonly kind: 'number'; readonly value: number }
+    | { readonly kind: 'bool'; readonly value: boolean };
+}
+
+export interface WorkspaceOpenResult {
+  readonly snapshot: TargetSnapshot;
+  readonly targets: WorkspaceTargetSummary[];
+  readonly rootSource: 'vplatform_toml' | 'git_dir' | 'filelist' | 'fallback';
+  readonly configWarnings: WorkspaceConfigWarning[];
+  readonly provenance: WorkspaceProvenanceEntry[];
+}
+
 export interface WorkspaceService {
   getActiveSnapshot(): TargetSnapshot | undefined;
   setActiveSnapshot(snapshot: TargetSnapshot): void;
+  getTargets(): ReadonlyArray<WorkspaceTargetSummary>;
+  openWorkspace(
+    rootDir: string,
+    options?: { targetName?: string; variables?: Record<string, string> },
+  ): Promise<WorkspaceOpenResult>;
   switchTarget(targetName: string): Promise<TargetSnapshot>;
   reload(): Promise<TargetSnapshot>;
   updateVariables(vars: Record<string, string>): Promise<TargetSnapshot>;
+  listFiles(maxDepth?: number): Promise<WorkspaceFilesListing>;
   registerToolchainStatusProvider(
     providerId: string,
     provider: () => Promise<ToolchainStatusItem[]>,
