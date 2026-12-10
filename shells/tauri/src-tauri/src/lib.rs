@@ -11,6 +11,7 @@ use std::io::{BufReader, BufWriter};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Mutex;
 use std::thread;
+use std::time::{Duration, Instant};
 use tauri::ipc::Channel;
 use vp_protocol::{
     BINARY_HEADER_BYTES, BinaryFrame, BinaryFrameHeader, MuxFrame, read_mux_frame,
@@ -45,12 +46,49 @@ fn default_host_bin() -> String {
 
 struct ActiveHost {
     child: Child,
-    stdin: BufWriter<ChildStdin>,
+    stdin: Option<BufWriter<ChildStdin>>,
 }
 
 #[derive(Default)]
 struct ShellState {
     active: Mutex<Option<ActiveHost>>,
+}
+
+/// Gracefully shuts down `vplatform-host` by closing its control `stdin` (after a best-effort
+/// `host/shutdown` request) and waiting up to 1.5s for `HostServer::shutdown()` to finish
+/// cascading `killpg` cleanup of child daemons and task process groups before falling back to kill.
+fn shutdown_active_host(mut active: ActiveHost) {
+    if let Some(mut stdin) = active.stdin.take() {
+        let req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "host/shutdown",
+            "params": {},
+        });
+        let _ = write_mux_control(&mut stdin, &req);
+        drop(stdin);
+    }
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    loop {
+        match active.child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            _ => break,
+        }
+    }
+    let _ = active.child.kill();
+    let _ = active.child.wait();
+}
+
+impl Drop for ShellState {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.active.lock()
+            && let Some(active) = guard.take()
+        {
+            shutdown_active_host(active);
+        }
+    }
 }
 
 fn posix_quote(s: &str) -> String {
@@ -142,17 +180,16 @@ fn vp_host_connect(
     let stdin = child.stdin.take().ok_or("host stdin unavailable")?;
     let stdout = child.stdout.take().ok_or("host stdout unavailable")?;
 
-    // Replace any previously active host session cleanly.
-    {
+    // Replace any previously active host session cleanly (graceful EOF teardown first).
+    let prev = {
         let mut guard = state.active.lock().map_err(|_| "shell state poisoned")?;
-        if let Some(mut prev) = guard.take() {
-            let _ = prev.child.kill();
-            let _ = prev.child.wait();
-        }
-        *guard = Some(ActiveHost {
+        guard.replace(ActiveHost {
             child,
-            stdin: BufWriter::new(stdin),
-        });
+            stdin: Some(BufWriter::new(stdin)),
+        })
+    };
+    if let Some(old) = prev {
+        shutdown_active_host(old);
     }
 
     thread::Builder::new()
@@ -191,7 +228,8 @@ fn vp_control_send(state: tauri::State<'_, ShellState>, json: String) -> Result<
         serde_json::from_str(&json).map_err(|e| format!("invalid JSON-RPC payload: {e}"))?;
     let mut guard = state.active.lock().map_err(|_| "shell state poisoned")?;
     let active = guard.as_mut().ok_or("host transport not connected")?;
-    write_mux_control(&mut active.stdin, &val).map_err(|e| format!("write control failed: {e}"))
+    let stdin = active.stdin.as_mut().ok_or("host stdin closed")?;
+    write_mux_control(stdin, &val).map_err(|e| format!("write control failed: {e}"))
 }
 
 #[tauri::command]
@@ -208,16 +246,18 @@ fn vp_binary_send(state: tauri::State<'_, ShellState>, bytes: Vec<u8>) -> Result
 
     let mut guard = state.active.lock().map_err(|_| "shell state poisoned")?;
     let active = guard.as_mut().ok_or("host transport not connected")?;
-    write_mux_binary(&mut active.stdin, &frame).map_err(|e| format!("write binary failed: {e}"))
+    let stdin = active.stdin.as_mut().ok_or("host stdin closed")?;
+    write_mux_binary(stdin, &frame).map_err(|e| format!("write binary failed: {e}"))
 }
 
 #[tauri::command]
 fn vp_host_disconnect(state: tauri::State<'_, ShellState>) -> Result<(), String> {
-    let mut guard = state.active.lock().map_err(|_| "shell state poisoned")?;
-    if let Some(mut active) = guard.take() {
-        drop(active.stdin);
-        let _ = active.child.kill();
-        let _ = active.child.wait();
+    let prev = {
+        let mut guard = state.active.lock().map_err(|_| "shell state poisoned")?;
+        guard.take()
+    };
+    if let Some(active) = prev {
+        shutdown_active_host(active);
     }
     Ok(())
 }

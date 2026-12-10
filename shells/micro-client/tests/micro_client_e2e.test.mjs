@@ -1736,6 +1736,24 @@ test('M3-T3 Remote SSH Multiplexed Stdio E2E: unmodified plugins (Workspace, VEd
   assert.throws(() => buildSshCommandArgs({ host: 'srv1', port: 99999 }), /Invalid SSH port/);
   assert.throws(() => buildSshCommandArgs({ host: 'srv1', identityFile: '-oBad' }), /Invalid SSH identityFile/);
 
+  // 1b. Spawn failure (e.g. missing ssh binary) rejects pending RPC cleanly without uncaught exception.
+  const missingTransport = new RemoteSshTunnelTransport({
+    command: '/nonexistent/vplatform-missing-ssh-binary',
+    args: [],
+  });
+  let observedSpawnErr = null;
+  missingTransport.onError((err) => {
+    observedSpawnErr = err;
+  });
+  missingTransport.start();
+  await assert.rejects(
+    () => missingTransport.request('host/ping', {}),
+    /Remote host spawn failed/,
+  );
+  assert.ok(observedSpawnErr, 'onError must receive spawn ENOENT error');
+  assert.equal(missingTransport.pid, null);
+  await missingTransport.shutdown();
+
   // 2. Run real `vplatform-host serve --stdio-mux` over RemoteSshTunnelTransport with UNMODIFIED plugins!
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vp-m3-t3-remote-ssh-e2e-'));
   try {

@@ -117,6 +117,8 @@ export class RemoteSshTunnelTransport {
   #pending = new Map();
   #notifHandlers = new Map();
   #binaryHandlers = new Map();
+  #errorHandlers = new Set();
+  #lastError = null;
   #rxBuf = Buffer.alloc(0);
 
   constructor(options) {
@@ -141,20 +143,45 @@ export class RemoteSshTunnelTransport {
     return this.#child?.pid ?? null;
   }
 
+  get lastError() {
+    return this.#lastError;
+  }
+
+  onError(handler) {
+    this.#errorHandlers.add(handler);
+    return () => this.#errorHandlers.delete(handler);
+  }
+
   start() {
     if (this.#child) return;
+    this.#lastError = null;
     const child = spawn(this.command, this.args, {
       stdio: ['pipe', 'pipe', 'inherit'],
       env: this.env,
     });
     this.#child = child;
     child.stdout.on('data', (chunk) => this.#onStdoutData(chunk));
+    child.on('error', (err) => {
+      this.#lastError = err;
+      if (this.#child === child) {
+        this.#child = null;
+      }
+      for (const [, waiter] of this.#pending) {
+        waiter.reject(new Error(`Remote host spawn failed: ${err.message}`));
+      }
+      this.#pending.clear();
+      for (const fn of this.#errorHandlers) {
+        fn(err);
+      }
+    });
     child.on('exit', (code, signal) => {
+      if (this.#child === child) {
+        this.#child = null;
+      }
       for (const [, waiter] of this.#pending) {
         waiter.reject(new Error(`Remote host exited (code=${code}, signal=${signal})`));
       }
       this.#pending.clear();
-      this.#child = null;
     });
   }
 
@@ -220,7 +247,10 @@ export class RemoteSshTunnelTransport {
   async shutdown() {
     const child = this.#child;
     if (!child) return;
-    const exitPromise = new Promise((resolve) => child.once('exit', () => resolve()));
+    const exitPromise = new Promise((resolve) => {
+      child.once('exit', () => resolve());
+      child.once('error', () => resolve());
+    });
     try {
       child.stdin.end();
     } catch {

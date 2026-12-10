@@ -11,7 +11,7 @@ import {
   BINARY_HEADER_BYTES,
   decodeBinaryFrameHeader,
   encodeBinaryFrame,
-} from '../../../packages/contracts/dist/binaryFrame.js';
+} from '@vplatform/contracts';
 
 export const TAURI_CHANNEL_TAG_CONTROL = 0x01;
 export const TAURI_CHANNEL_TAG_BINARY = 0x02;

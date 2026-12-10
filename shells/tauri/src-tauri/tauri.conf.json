@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "identifier": "org.vplatform.workbench",
   "build": {
-    "frontendDist": "../../micro-client/dist/web"
+    "frontendDist": "../dist/web"
   },
   "app": {
     "withGlobalTauri": true,

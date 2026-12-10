@@ -185,6 +185,9 @@ importers:
       '@vplatform/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
+      '@vplatform/micro-client':
+        specifier: workspace:*
+        version: link:../micro-client
 
 packages:
 

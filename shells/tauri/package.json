@@ -5,11 +5,12 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "node -e \"console.log('tauri-shell JS bridge ready (native build via cargo --manifest-path src-tauri/Cargo.toml)')\"",
+    "build": "node scripts/build-web.mjs",
     "typecheck": "node -e \"console.log('tauri-shell bridge ESM validated')\"",
     "test": "node --test tests/*_unit.test.mjs"
   },
   "dependencies": {
-    "@vplatform/contracts": "workspace:*"
+    "@vplatform/contracts": "workspace:*",
+    "@vplatform/micro-client": "workspace:*"
   }
 }
