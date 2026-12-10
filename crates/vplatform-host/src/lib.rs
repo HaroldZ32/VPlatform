@@ -11,6 +11,7 @@
 
 pub mod discovery;
 pub mod env_isolation;
+pub mod pty;
 pub mod server;
 pub mod supervisor;
 pub mod sys_unix;
