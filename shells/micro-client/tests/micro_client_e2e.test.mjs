@@ -1439,3 +1439,102 @@ test('M2-T3 Full-Stack Zero-Port E2E: plugin-ai-fixer sandbox patch verification
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('M3-T1 Zero-Port 5-FD E2E: host/wave.* indexes VCD via wellen and streams <32KB VPW1 LOD frame over OS fd 4', async () => {
+  const hostBin = path.join(REPO_ROOT, 'target/release/vplatform-host');
+  assert.ok(fs.existsSync(hostBin), `Expected release binary at ${hostBin}`);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vp-m3-t1-wave-e2e-'));
+  try {
+    const vcdFile = path.join(tmp, 'sim.vcd');
+    fs.writeFileSync(
+      vcdFile,
+      [
+        '$date Dec 10 2026 $end',
+        '$version VPlatform M3-T1 $end',
+        '$timescale 1ns $end',
+        '$scope module tb_top $end',
+        '$var wire 1 ! clk $end',
+        '$scope module dut $end',
+        '$var wire 8 " bus [7:0] $end',
+        '$upscope $end',
+        '$upscope $end',
+        '$enddefinitions $end',
+        '#0',
+        '0!',
+        'bxxxxxxxx "',
+        '#10',
+        '1!',
+        'b10100101 "',
+        '#20',
+        '0!',
+        'b1111zzzz "',
+        '',
+      ].join('\n'),
+    );
+
+    const bridge = new ZeroPortHostBridge({
+      hostBinary: hostBin,
+      env: { ...process.env, VPLATFORM_DISABLE_AUTO_DISCOVERY: '1' },
+    });
+    bridge.start();
+    try {
+      const opened = await bridge.request('host/wave.open', { path: vcdFile });
+      assert.equal(opened.format, 'vcd');
+      assert.equal(opened.backend_id, 'builtin-wellen');
+      assert.equal(opened.max_time_ps, 20000);
+
+      const vals = await bridge.request('host/wave.queryValuesAtTime', {
+        session_id: opened.session_id,
+        paths: ['soc.bus', 'soc.bus[7:4]'],
+        time_ps: '10000',
+        scope_map: { rtl_prefix: 'soc', wave_prefix: 'tb_top.dut' },
+        format: 'hex',
+      });
+      assert.equal(vals.values['soc.bus'], '0xA5');
+      assert.equal(vals.values['soc.bus[7:4]'], '0xA');
+
+      const receivedFrames = [];
+      const streamId = 20042;
+      const offBin = bridge.onBinaryFrame((frame) => {
+        if (frame.streamId === streamId) receivedFrames.push(frame);
+      });
+
+      const lodMeta = await bridge.request('host/wave.queryViewportLod', {
+        session_id: opened.session_id,
+        paths: ['tb_top.clk', 'soc.bus'],
+        start_time_ps: 0,
+        end_time_ps: 20000,
+        pixel_width: 200,
+        scope_map: { rtl_prefix: 'soc', wave_prefix: 'tb_top.dut' },
+        stream_id: streamId,
+      });
+      assert.equal(lodMeta.delivered_via_binary_pipe, true);
+      assert.ok(lodMeta.byte_len > 32 && lodMeta.byte_len <= 32768);
+
+      // Wait briefly for OS fd 4 binary pipe delivery to flush into Node stream listener.
+      const deadline = Date.now() + 2000;
+      while (receivedFrames.length === 0 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      offBin();
+      assert.equal(receivedFrames.length, 1, 'VPW1 LOD binary frame must arrive on OS fd 4');
+      assert.equal(receivedFrames[0].payload.length, lodMeta.byte_len);
+      assert.equal(
+        Buffer.from(receivedFrames[0].payload.subarray(0, 4)).toString('ascii'),
+        'VPW1',
+        'fd 4 binary payload must start with VPW1 magic',
+      );
+
+      const ping = await bridge.request('host/ping', {});
+      assert.equal(ping.tcp_listeners, 0);
+
+      const closed = await bridge.request('host/wave.close', { session_id: opened.session_id });
+      assert.equal(closed.closed, true);
+    } finally {
+      await bridge.shutdown();
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
