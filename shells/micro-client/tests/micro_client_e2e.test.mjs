@@ -3,8 +3,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createSourceSpan1Based } from '@vplatform/contracts';
 import { createWorkbenchKernel } from '@vplatform/kernel';
+import VEditEditorService from '@vplatform/plugin-vedit';
 import WorkspacePlugin from '@vplatform/plugin-workspace';
 import { ZeroPortHostBridge } from '../src/host_bridge.mjs';
 
@@ -185,6 +187,190 @@ defines = ["SIM_PASS=1"]
       await wsFiber.dispose();
       assert.equal(ctx.layout.listPanels().length, 0);
       assert.equal(ctx.command.listCommands().length, 0);
+
+      await ctx.fiber.dispose();
+    } finally {
+      await bridge.shutdown();
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('M1-T2 E2E (no engine plugin): plugin-vedit starts cleanly, handles CJK 0-offset jump & atomic save', async () => {
+  const hostBin = path.join(REPO_ROOT, 'target/release/vplatform-host');
+  assert.ok(fs.existsSync(hostBin), `Expected release binary at ${hostBin}`);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vp-m1-t2-no-engine-'));
+  try {
+    const emptyPluginsDir = path.join(tmp, 'empty_plugins');
+    fs.mkdirSync(emptyPluginsDir, { recursive: true });
+    const svPath = path.join(tmp, 'zh_alu.sv');
+    // "// 中文注释 wire sig_a;" -> "// "(3) + "中文注释"(12) + " wire "(6) = 21 UTF-8 bytes -> 1-based byte col 22
+    // UTF-16 code units before sig_a = 3 + 4 + 6 = 13 -> 0-based UTF-16 col 13
+    fs.writeFileSync(
+      svPath,
+      '// 中文注释 wire sig_a;\nmodule zh_alu(input logic a, output logic y);\n  assign y = a;\nendmodule\n',
+    );
+
+    const bridge = new ZeroPortHostBridge({
+      hostBinary: hostBin,
+      extraEnv: { VPLATFORM_PLUGIN_PATH: emptyPluginsDir },
+    });
+    bridge.start();
+    try {
+      const ctx = await createWorkbenchKernel({
+        transport: wrapBridgeAsHostTransport(bridge),
+      });
+      const wsFiber = ctx.use(WorkspacePlugin);
+      const edFiber = ctx.use(VEditEditorService);
+      await wsFiber;
+      await edFiber;
+
+      // No engine plugins discovered -> LSP server list is empty, zero errors!
+      assert.equal(ctx.lsp.listServers().length, 0);
+
+      await ctx.editor.openSpan(
+        createSourceSpan1Based({
+          file: svPath,
+          start_line: 1,
+          start_col: 22,
+          end_line: 1,
+          end_col: 26,
+        }),
+      );
+      const doc = ctx.editor.getOpenDocuments()[0];
+      assert.equal(doc.languageId, 'systemverilog');
+      assert.equal(doc.activeRange?.start.line, 0);
+      assert.equal(doc.activeRange?.start.character, 13);
+
+      // Edit and atomically save through zero-port host/fs.writeText.
+      const updatedText =
+        '// 中文注释已更新 wire sig_a;\nmodule zh_alu(input logic a, output logic y);\n  assign y = ~a;\nendmodule\n';
+      ctx.editor.updateBuffer(svPath, updatedText);
+      await ctx.editor.saveDocument(svPath);
+      assert.equal(fs.readFileSync(svPath, 'utf8'), updatedText);
+
+      const ping = await bridge.request('host/ping', {});
+      assert.equal(ping.tcp_listeners, 0);
+
+      await edFiber.dispose();
+      await wsFiber.dispose();
+      await ctx.fiber.dispose();
+    } finally {
+      await bridge.shutdown();
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('M1-T2 E2E (dynamic engine plugin via $VPLATFORM_PLUGIN_PATH): discovers, activates, and cleanly unmounts', async () => {
+  const hostBin = path.join(REPO_ROOT, 'target/release/vplatform-host');
+  const pluginsRoot = path.join(REPO_ROOT, 'plugins');
+  assert.ok(fs.existsSync(hostBin), `Expected release binary at ${hostBin}`);
+  assert.ok(fs.existsSync(pluginsRoot), `Expected plugins dir at ${pluginsRoot}`);
+
+  // Optional live binary override via env (never hardcode workstation paths or commit LGPL binaries).
+  const candidateBin = process.env.VPLATFORM_VERICORE_BIN;
+  const liveBinary = candidateBin && fs.existsSync(candidateBin) ? candidateBin : undefined;
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vp-m1-t2-dyn-plugin-'));
+  try {
+    const rtlDir = path.join(tmp, 'rtl');
+    fs.mkdirSync(rtlDir, { recursive: true });
+
+    // Generate a 100-module synthetic RTL project + Chinese-comment leaf module.
+    const flLines = [];
+    for (let i = 0; i < 99; i += 1) {
+      const f = path.join(rtlDir, `blk_${i}.sv`);
+      fs.writeFileSync(
+        f,
+        `module blk_${i}(input logic a, output logic y);\n  assign y = a;\nendmodule\n`,
+      );
+      flLines.push(`rtl/blk_${i}.sv`);
+    }
+    const targetSv = path.join(rtlDir, 'leaf_zh.sv');
+    fs.writeFileSync(
+      targetSv,
+      `// 中文注释测试行\nmodule leaf_zh(input logic clk, input logic d, output logic q);\n  always_comb begin\n    if (clk) q = d;\n  end\nendmodule\n`,
+    );
+    flLines.push('rtl/leaf_zh.sv');
+    fs.writeFileSync(path.join(tmp, 'soc.f'), `${flLines.join('\n')}\n`);
+
+    const bridge = new ZeroPortHostBridge({
+      hostBinary: hostBin,
+      extraEnv: {
+        VPLATFORM_PLUGIN_PATH: pluginsRoot,
+        ...(liveBinary ? { VPLATFORM_VERICORE_BIN: liveBinary } : {}),
+      },
+    });
+    bridge.start();
+
+    try {
+      const ctx = await createWorkbenchKernel({
+        transport: wrapBridgeAsHostTransport(bridge),
+        pluginResolver: async (rec) => {
+          const entryAbs = path.join(rec.root_dir, rec.manifest.web.entry);
+          const mod = await import(pathToFileURL(entryAbs).href);
+          return mod.default ?? mod;
+        },
+      });
+      await ctx.use(WorkspacePlugin);
+      await ctx.use(VEditEditorService);
+
+      const list = await bridge.request('host/plugins.list', { refresh: true });
+      ctx.pluginLoader.registerDiscovered(list.active);
+      assert.ok(list.active.length >= 1, 'Expected at least 1 discovered engine plugin');
+
+      // Lazy activate on SystemVerilog language event.
+      await ctx.pluginLoader.activateForEvent('onLanguage:systemverilog');
+      assert.ok(ctx.lsp.getActiveServer('systemverilog'), 'Expected active SV LSP server');
+      assert.ok(ctx.diagnostics.listProviders().length >= 1);
+      assert.ok(ctx.waiver.listProviders().length >= 1);
+
+      await ctx.command.executeCommand('workspace.open', tmp);
+
+      if (liveBinary) {
+        // Real 100-module live daemon E2E over Unix Domain Socket (0 TCP ports!).
+        let diags = { total: 0, items: [] };
+        for (let attempt = 0; attempt < 25; attempt += 1) {
+          diags = await ctx.diagnostics.queryDiagnostics({ offset: 0, limit: 100 });
+          const tree = await ctx.hierarchy.getTree();
+          if (tree.length >= 100) break;
+          await new Promise((r) => setTimeout(r, 80));
+        }
+        const tree = await ctx.hierarchy.getTree();
+        assert.ok(tree.length >= 100, `Expected 100 indexed RTL modules, got ${tree.length}`);
+
+        // Open Chinese-comment leaf module and measure single-module body edit + diagnostics refresh.
+        await ctx.editor.openFile(targetSv);
+        const t0 = performance.now();
+        ctx.editor.updateBuffer(
+          targetSv,
+          `// 中文注释测试行\nmodule leaf_zh(input logic clk, input logic d, output logic q);\n  always_comb begin\n    q = 1'b0;\n    if (clk) q = d;\n  end\nendmodule\n`,
+        );
+        // Query diagnostics synchronously after edit to verify incremental responsiveness.
+        await ctx.diagnostics.queryDiagnostics({ offset: 0, limit: 100 });
+        const editMs = performance.now() - t0;
+        assert.ok(editMs < 500, `Expected fast incremental single-module edit, took ${editMs.toFixed(1)}ms`);
+      } else {
+        // Clean CI without external LGPL binary: reports missing tool gracefully with 0 crashes.
+        const statuses = await ctx.workspace.getAllToolchainStatuses();
+        assert.ok(statuses.length >= 1);
+        assert.equal(statuses[0].available, false);
+      }
+
+      const ping = await bridge.request('host/ping', {});
+      assert.equal(ping.tcp_listeners, 0);
+
+      // Unmount discovered engine plugin -> all providers unwound cleanly!
+      for (const rec of list.active) {
+        await ctx.pluginLoader.unmountPlugin(rec.id);
+      }
+      assert.equal(ctx.lsp.getActiveServer('systemverilog'), undefined);
+      assert.equal(ctx.diagnostics.listProviders().length, 0);
+      assert.equal(ctx.waiver.listProviders().length, 0);
 
       await ctx.fiber.dispose();
     } finally {

@@ -1,5 +1,6 @@
 import type { DiscoveredPluginRecord, HostTransport } from '@vplatform/contracts';
 import { InMemoryHostTransport, createWorkbenchKernel } from '@vplatform/kernel';
+import VEditEditorService from '@vplatform/plugin-vedit';
 import WorkspacePlugin from '@vplatform/plugin-workspace';
 
 interface PreloadBridge extends HostTransport {
@@ -29,6 +30,7 @@ async function main(): Promise<void> {
   });
 
   await ctx.use(WorkspacePlugin);
+  await ctx.use(VEditEditorService);
 
   const updateVncLabel = () => {
     if (vncBtn) {

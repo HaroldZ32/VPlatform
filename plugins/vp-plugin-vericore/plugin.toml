@@ -1,0 +1,39 @@
+schema_version = 1
+
+[plugin]
+id = "vp-plugin-vericore"
+name = "CI-VeriCore RTL Engine"
+version = "0.1.0"
+license = "MIT"
+description = "Replaceable standard adapter plugin connecting CI-VeriCore (LGPL-2.1 OS subprocess) to VPlatform neutral contracts"
+kind = "bundled"
+
+[engines]
+vplatform = ">=0.1.0, <1.0.0"
+
+[activation]
+events = [
+  "onLanguage:systemverilog",
+  "onLanguage:verilog",
+  "onProfile:rtl-dev",
+  "onProfile:lint-signoff",
+]
+
+[services]
+provide = []
+consume = ["transport", "daemon", "workspace", "lsp", "hierarchy", "diagnostics", "waiver", "schematic", "ai"]
+
+[web]
+entry = "web/index.mjs"
+export_name = "default"
+
+[[daemons]]
+id = "daemon"
+command = "bin/vericore-cli"
+args = ["daemon", "--socket", "${VP_SOCKET}"]
+env_mode = "platform-bundled"
+transport = "unix-socket"
+framing = "jsonrpc-content-length"
+multiplexed = true
+lazy_start = true
+restart_policy = "on-crash"
