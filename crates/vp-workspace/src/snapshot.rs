@@ -198,7 +198,12 @@ fn fingerprint_asset(path: &str, kind: WatchedAssetKind) -> AssetFingerprint {
     }
 }
 
-fn collect_watched_fingerprints(snapshot: &TargetSnapshot) -> BTreeMap<String, AssetFingerprint> {
+fn collect_watched_fingerprints(
+    loaded: &LoadedWorkspaceConfig,
+    target_name: &str,
+    snapshot: &TargetSnapshot,
+    referenced_filelists: &[String],
+) -> BTreeMap<String, AssetFingerprint> {
     let mut tracked: Vec<(String, WatchedAssetKind)> = Vec::new();
     let cfg_path = Path::new(&snapshot.root_dir)
         .join(PROJECT_CONFIG_FILE)
@@ -216,6 +221,24 @@ fn collect_watched_fingerprints(snapshot: &TargetSnapshot) -> BTreeMap<String, A
     }
     for p in &snapshot.waiver_paths {
         tracked.push((p.clone(), WatchedAssetKind::Waiver));
+    }
+
+    // Track configured top-level filelists and all referenced nested `-f`/`-F` filelists even
+    // when currently missing on disk so creation or delete-then-recreate triggers hot-reload.
+    let root = &loaded.root_dir;
+    let target_cfg = loaded.config.targets.get(target_name);
+    for raw in loaded
+        .config
+        .project
+        .filelists
+        .iter()
+        .chain(target_cfg.into_iter().flat_map(|tc| tc.filelists.iter()))
+    {
+        let resolved = resolve_against(root, raw).to_string_lossy().into_owned();
+        tracked.push((resolved, WatchedAssetKind::Filelist));
+    }
+    for p in referenced_filelists {
+        tracked.push((p.clone(), WatchedAssetKind::Filelist));
     }
     for p in &snapshot.filelists {
         tracked.push((p.clone(), WatchedAssetKind::Filelist));
@@ -253,6 +276,7 @@ pub struct WorkspaceSession {
     active_target: String,
     runtime_variables: BTreeMap<String, String>,
     active_snapshot: TargetSnapshot,
+    referenced_filelists: Vec<String>,
     watched_fingerprints: BTreeMap<String, AssetFingerprint>,
 }
 
@@ -268,9 +292,14 @@ impl WorkspaceSession {
     ) -> Self {
         let loaded = load_workspace_config(start_dir, &env);
         let active_target = choose_target_name(&loaded, requested_target);
-        let active_snapshot =
-            build_target_snapshot(&loaded, &active_target, &runtime_variables, &env);
-        let watched_fingerprints = collect_watched_fingerprints(&active_snapshot);
+        let (active_snapshot, referenced_filelists) =
+            build_target_snapshot_with_refs(&loaded, &active_target, &runtime_variables, &env);
+        let watched_fingerprints = collect_watched_fingerprints(
+            &loaded,
+            &active_target,
+            &active_snapshot,
+            &referenced_filelists,
+        );
         Self {
             env,
             start_dir: start_dir.to_path_buf(),
@@ -278,6 +307,7 @@ impl WorkspaceSession {
             active_target,
             runtime_variables,
             active_snapshot,
+            referenced_filelists,
             watched_fingerprints,
         }
     }
@@ -313,13 +343,20 @@ impl WorkspaceSession {
             ));
         }
         self.active_target = target_name.to_string();
-        self.active_snapshot = build_target_snapshot(
+        let (snap, refs) = build_target_snapshot_with_refs(
             &self.loaded,
             &self.active_target,
             &self.runtime_variables,
             &self.env,
         );
-        self.watched_fingerprints = collect_watched_fingerprints(&self.active_snapshot);
+        self.active_snapshot = snap;
+        self.referenced_filelists = refs;
+        self.watched_fingerprints = collect_watched_fingerprints(
+            &self.loaded,
+            &self.active_target,
+            &self.active_snapshot,
+            &self.referenced_filelists,
+        );
         Ok(self.open_result())
     }
 
@@ -328,13 +365,20 @@ impl WorkspaceSession {
     pub fn reload(&mut self) -> WorkspaceOpenResult {
         self.loaded = load_workspace_config(&self.start_dir, &self.env);
         self.active_target = choose_target_name(&self.loaded, Some(&self.active_target));
-        self.active_snapshot = build_target_snapshot(
+        let (snap, refs) = build_target_snapshot_with_refs(
             &self.loaded,
             &self.active_target,
             &self.runtime_variables,
             &self.env,
         );
-        self.watched_fingerprints = collect_watched_fingerprints(&self.active_snapshot);
+        self.active_snapshot = snap;
+        self.referenced_filelists = refs;
+        self.watched_fingerprints = collect_watched_fingerprints(
+            &self.loaded,
+            &self.active_target,
+            &self.active_snapshot,
+            &self.referenced_filelists,
+        );
         self.open_result()
     }
 
@@ -349,20 +393,32 @@ impl WorkspaceSession {
                 self.runtime_variables.insert(k, v);
             }
         }
-        self.active_snapshot = build_target_snapshot(
+        let (snap, refs) = build_target_snapshot_with_refs(
             &self.loaded,
             &self.active_target,
             &self.runtime_variables,
             &self.env,
         );
-        self.watched_fingerprints = collect_watched_fingerprints(&self.active_snapshot);
+        self.active_snapshot = snap;
+        self.referenced_filelists = refs;
+        self.watched_fingerprints = collect_watched_fingerprints(
+            &self.loaded,
+            &self.active_target,
+            &self.active_snapshot,
+            &self.referenced_filelists,
+        );
         self.open_result()
     }
 
     /// Returns live metadata for all tracked `.libdb`, constraint, policy, waiver, filelist, and config files.
     #[must_use]
     pub fn watched_assets(&self) -> Vec<WatchedAssetStatus> {
-        let current = collect_watched_fingerprints(&self.active_snapshot);
+        let current = collect_watched_fingerprints(
+            &self.loaded,
+            &self.active_target,
+            &self.active_snapshot,
+            &self.referenced_filelists,
+        );
         fingerprints_to_statuses(&current)
     }
 
@@ -490,6 +546,15 @@ pub fn build_target_snapshot(
     runtime_variables: &BTreeMap<String, String>,
     env: &Env,
 ) -> TargetSnapshot {
+    build_target_snapshot_with_refs(loaded, target_name, runtime_variables, env).0
+}
+
+fn build_target_snapshot_with_refs(
+    loaded: &LoadedWorkspaceConfig,
+    target_name: &str,
+    runtime_variables: &BTreeMap<String, String>,
+    env: &Env,
+) -> (TargetSnapshot, Vec<String>) {
     let root = &loaded.root_dir;
     let proj = &loaded.config.project;
     let target_cfg: TargetConfig = loaded
@@ -603,6 +668,12 @@ pub fn build_target_snapshot(
         .cloned()
         .collect();
 
+    let referenced_filelists: Vec<String> = parsed
+        .referenced_filelists
+        .into_iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+
     let mut snapshot = TargetSnapshot {
         snapshot_id: String::new(),
         target_name: target_name.to_string(),
@@ -633,7 +704,8 @@ pub fn build_target_snapshot(
     let mut hash_input = serde_json::to_vec(&snapshot).unwrap_or_default();
     // Mix watched `.libdb`/constraint/policy/waiver/filelist fingerprints into `snapshot_id`
     // so in-place edits to constraints or libraries always advance the snapshot digest.
-    let asset_fps = collect_watched_fingerprints(&snapshot);
+    let asset_fps =
+        collect_watched_fingerprints(loaded, target_name, &snapshot, &referenced_filelists);
     for (path, fp) in &asset_fps {
         hash_input.extend_from_slice(path.as_bytes());
         hash_input.push(0);
@@ -648,7 +720,7 @@ pub fn build_target_snapshot(
         hash_input.push(0xff);
     }
     snapshot.snapshot_id = sha256_hex(&hash_input);
-    snapshot
+    (snapshot, referenced_filelists)
 }
 
 fn discover_top_level_filelists(root: &Path) -> Vec<PathBuf> {
@@ -996,5 +1068,39 @@ envMode = "host-clean"
         assert!(report2.changed_assets.iter().any(|c| {
             c.kind == WatchedAssetKind::Constraint && c.change == AssetChangeKind::Modified
         }));
+
+        // Regression: deleting a configured/nested filelist and recreating it later MUST still
+        // be detected by `poll_watched_assets` (missing filelists stay in the watched set).
+        let nested_fl = proj.join("rtl/lint.f");
+        let saved_fl_content = fs::read_to_string(&nested_fl).expect("read lint.f");
+        fs::remove_file(&nested_fl).expect("remove lint.f");
+        let report_del = session
+            .poll_watched_assets()
+            .expect("deleting nested filelist must trigger hot-reload");
+        assert!(report_del.changed_assets.iter().any(|c| {
+            c.kind == WatchedAssetKind::Filelist
+                && c.change == AssetChangeKind::Removed
+                && c.path.ends_with("lint.f")
+        }));
+        assert!(
+            session
+                .watched_assets()
+                .iter()
+                .any(|a| a.kind == WatchedAssetKind::Filelist
+                    && !a.exists
+                    && a.path.ends_with("lint.f")),
+            "missing referenced filelist must remain tracked in watched_assets"
+        );
+
+        fs::write(&nested_fl, saved_fl_content).expect("recreate lint.f");
+        let report_recreate = session
+            .poll_watched_assets()
+            .expect("recreating previously deleted filelist must trigger hot-reload");
+        assert!(report_recreate.changed_assets.iter().any(|c| {
+            c.kind == WatchedAssetKind::Filelist
+                && c.change == AssetChangeKind::Added
+                && c.path.ends_with("lint.f")
+        }));
+        assert_eq!(report_recreate.result.snapshot.source_files.len(), 3);
     }
 }

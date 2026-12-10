@@ -140,6 +140,7 @@ export function apply(ctx: Context, config: SchematicPluginConfig = {}): void {
   let revisionStale = false;
   let layoutGen = 0;
   let revisionRefreshGen = 0;
+  let preserveAnchorsOnNextReplace = false;
   let lastApplyPromise: Promise<SchematicLayoutResult | undefined> = Promise.resolve(undefined);
   let panelOpened = false;
   let mountedDom: MountedSchematicDom | undefined;
@@ -411,7 +412,13 @@ export function apply(ctx: Context, config: SchematicPluginConfig = {}): void {
 
   // Subscribe to neutral schematic, waveform live-value, and analysis revision events.
   ctx.on('schematic/graphChanged', (ev) => {
-    lastApplyPromise = applyGraph(ev.graph, ev.mode, ev.reason);
+    const preserveAnchors = preserveAnchorsOnNextReplace && ev.mode === 'replace';
+    preserveAnchorsOnNextReplace = false;
+    // Invalidate any in-flight revision refresh whenever the user navigates to a different graph.
+    if (ev.mode === 'replace' && !preserveAnchors) {
+      revisionRefreshGen += 1;
+    }
+    lastApplyPromise = applyGraph(ev.graph, ev.mode, ev.reason, { preserveAnchors });
   });
 
   ctx.on('schematic/graphCleared', () => {
@@ -460,21 +467,35 @@ export function apply(ctx: Context, config: SchematicPluginConfig = {}): void {
 
     void fetchPromise
       .then(async (refreshed) => {
+        const stillMatchesQuery =
+          activeConeQuery &&
+          activeConeQuery.kind === query.kind &&
+          activeConeQuery.providerId === query.providerId &&
+          (query.kind === 'diagnostic'
+            ? activeConeQuery.kind === 'diagnostic' &&
+              activeConeQuery.diagnosticId === query.diagnosticId
+            : activeConeQuery.kind === 'module' && activeConeQuery.moduleName === query.moduleName);
         if (
           disposed ||
           myRefreshGen !== revisionRefreshGen ||
+          !stillMatchesQuery ||
           !refreshed ||
           refreshed.revision < ev.revision
         ) {
           return;
         }
-        // Incrementally refresh cone while anchoring surviving nodes at 0-px drift.
-        lastApplyPromise = applyGraph(
-          refreshed,
-          'replace',
-          query.kind === 'diagnostic' ? 'diagnostic-cone' : 'module-block',
-          { preserveAnchors: true },
-        );
+        // Publish through `ctx.schematic.renderSubgraph` so `SchematicService.getActiveGraph()`
+        // and subsequent `traceFanIn`/`traceFanOut` merges operate on the refreshed snapshot while
+        // preserving exact 0-px anchors for surviving nodes.
+        preserveAnchorsOnNextReplace = true;
+        try {
+          ctx.schematic.renderSubgraph(refreshed, {
+            mode: 'replace',
+            reason: query.kind === 'diagnostic' ? 'diagnostic-cone' : 'module-block',
+          });
+        } finally {
+          preserveAnchorsOnNextReplace = false;
+        }
         await lastApplyPromise;
       })
       .catch(() => {
