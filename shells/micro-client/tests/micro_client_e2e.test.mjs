@@ -928,3 +928,272 @@ test('M2-T1 E2E: Schematic cone layout (<80ms), CombLoop, anchored fan-in, live 
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('M2-T2 E2E: Graph-RCA folding in ChipInsight + .libdb/constraint hot-reload incrementally refreshes diagnostics & anchored schematic cone (0 TCP ports)', async () => {
+  const hostBin = path.join(REPO_ROOT, 'target/release/vplatform-host');
+  assert.ok(fs.existsSync(hostBin), `Expected release binary at ${hostBin}`);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vp-m2-t2-rca-hotreload-'));
+  try {
+    fs.mkdirSync(path.join(tmp, 'rtl'), { recursive: true });
+    fs.mkdirSync(path.join(tmp, 'libs'), { recursive: true });
+    fs.mkdirSync(path.join(tmp, 'constraints'), { recursive: true });
+
+    const rtlFile = path.join(tmp, 'rtl', 'clk_bridge.sv');
+    const libFile = path.join(tmp, 'libs', 'stdcell.libdb');
+    const sgdcFile = path.join(tmp, 'constraints', 'clocks.sgdc');
+    fs.writeFileSync(rtlFile, 'module clk_bridge(input logic clk, input logic d, output logic q); endmodule\n');
+    fs.writeFileSync(libFile, 'SYNTH_LIBDB_REV1');
+    fs.writeFileSync(sgdcFile, '# missing clock declaration\n');
+    fs.writeFileSync(path.join(tmp, 'soc.f'), 'rtl/clk_bridge.sv\n');
+    fs.writeFileSync(
+      path.join(tmp, 'vplatform.toml'),
+      [
+        '[project]',
+        'name = "m2_t2_demo"',
+        'top_module = "clk_bridge"',
+        'filelists = ["soc.f"]',
+        'libdb_paths = ["libs/stdcell.libdb"]',
+        'constraint_paths = ["constraints/clocks.sgdc"]',
+      ].join('\n'),
+    );
+
+    const bridge = new ZeroPortHostBridge({ hostBinary: hostBin });
+    bridge.start();
+    try {
+      const ctx = await createWorkbenchKernel({
+        transport: wrapBridgeAsHostTransport(bridge),
+        vncCrisp: true,
+      });
+      const wsFiber = ctx.use(WorkspacePlugin, { openPanelsOnStart: false });
+      const ciFiber = ctx.use(ChipInsightPlugin, { openPanelsOnStart: false });
+      const schFiber = ctx.use(SchematicPlugin, {
+        scheduleFrame: (cb) => {
+          cb();
+          return () => {};
+        },
+      });
+      await Promise.all([wsFiber, ciFiber, schFiber]);
+
+      let revision = 1;
+      let clockDeclared = false;
+      const assetsReloadedEvents = [];
+      ctx.on('workspace/assetsReloaded', (ev) => assetsReloadedEvents.push(ev));
+
+      const currentFindings = () => {
+        if (clockDeclared) {
+          return [
+            {
+              id: 'diag-minor-1',
+              providerId: 'synth-rca-engine',
+              rule_id: 'STYLE-NAMING',
+              rule_name: 'Naming Style',
+              tier: 'L1',
+              severity: 'Info',
+              message: 'clock now constrained cleanly',
+              span: createSourceSpan1Based({
+                file: rtlFile,
+                start_line: 1,
+                start_col: 1,
+                end_line: 1,
+                end_col: 10,
+              }),
+              hier_path: 'clk_bridge',
+              ast_fingerprint: 'fp-minor-1',
+              ref_tags: [],
+              has_quick_fix: false,
+            },
+          ];
+        }
+        return [
+          {
+            id: 'diag-root-clk',
+            providerId: 'synth-rca-engine',
+            rule_id: 'CLK-UNCONSTRAINED',
+            rule_name: 'Unconstrained Clock',
+            tier: 'L3',
+            severity: 'Error',
+            message: 'Clock clk has no period constraint in clocks.sgdc',
+            span: createSourceSpan1Based({
+              file: rtlFile,
+              start_line: 1,
+              start_col: 20,
+              end_line: 1,
+              end_col: 35,
+            }),
+            hier_path: 'clk_bridge.clk',
+            cluster_id: 'RCA-CLK-01',
+            ast_fingerprint: 'fp-clk-root',
+            ref_tags: [],
+            has_quick_fix: false,
+          },
+          {
+            id: 'diag-derived-cdc-1',
+            providerId: 'synth-rca-engine',
+            rule_id: 'CDC-UNSYNC',
+            rule_name: 'Unsynced CDC Crossing',
+            tier: 'L3',
+            severity: 'Warning',
+            message: 'Derived crossing warning #1 on u_sync1',
+            span: createSourceSpan1Based({
+              file: rtlFile,
+              start_line: 1,
+              start_col: 36,
+              end_line: 1,
+              end_col: 45,
+            }),
+            hier_path: 'clk_bridge.u_sync1',
+            cluster_id: 'RCA-CLK-01',
+            ast_fingerprint: 'fp-cdc-1',
+            ref_tags: [],
+            has_quick_fix: false,
+          },
+          {
+            id: 'diag-derived-cdc-2',
+            providerId: 'synth-rca-engine',
+            rule_id: 'CDC-UNSYNC',
+            rule_name: 'Unsynced CDC Crossing',
+            tier: 'L3',
+            severity: 'Warning',
+            message: 'Derived crossing warning #2 on u_sync2',
+            span: createSourceSpan1Based({
+              file: rtlFile,
+              start_line: 1,
+              start_col: 46,
+              end_line: 1,
+              end_col: 55,
+            }),
+            hier_path: 'clk_bridge.u_sync2',
+            cluster_id: 'RCA-CLK-01',
+            ast_fingerprint: 'fp-cdc-2',
+            ref_tags: [],
+            has_quick_fix: false,
+          },
+        ];
+      };
+
+      ctx.diagnostics.registerProvider({
+        id: 'synth-rca-engine',
+        displayName: 'Synthetic RCA Engine',
+        getDiagnostics: async (q) => {
+          const items = currentFindings();
+          return { total: items.length, revision, items: items.slice(q.offset, q.offset + q.limit) };
+        },
+        getRootCauseClusters: async () =>
+          clockDeclared
+            ? []
+            : [
+                {
+                  providerId: 'synth-rca-engine',
+                  cluster_id: 'RCA-CLK-01',
+                  root_diagnostic_id: 'diag-root-clk',
+                  summary: 'Unconstrained clock drives 2 downstream CDC warnings',
+                  derived_count: 2,
+                  affected_hier_paths: ['clk_bridge.clk', 'clk_bridge.u_sync1', 'clk_bridge.u_sync2'],
+                },
+              ],
+      });
+
+      ctx.schematic.registerDataProvider({
+        id: 'synth-rca-engine',
+        getConeForDiagnostic: async (diagId) => ({
+          providerId: 'synth-rca-engine',
+          revision,
+          diagnostic_id: diagId,
+          rule_id: 'CLK-UNCONSTRAINED',
+          nodes: [
+            {
+              id: 'u_flop',
+              kind: 'seq_flop',
+              label: 'sync_ff',
+              hier_path: 'clk_bridge.u_sync1',
+              clockDomain: clockDeclared ? 'clk_100MHz' : 'unconstrained',
+              highlight: clockDeclared ? 'clock_domain' : 'root_cause',
+            },
+            ...(clockDeclared
+              ? []
+              : [{ id: 'u_bad_clk', kind: 'net_tie', label: 'missing_clk', hier_path: 'clk_bridge.clk' }]),
+          ],
+          edges: clockDeclared
+            ? []
+            : [{ id: 'e_clk', from: 'u_bad_clk', to: 'u_flop', signal: 'clk', width: 1 }],
+        }),
+      });
+
+      // Simulated engine reaction to workspace/snapshotChanged (re-reads constraints/clocks.sgdc).
+      ctx.on('workspace/snapshotChanged', (snap) => {
+        const sgdcContent = fs.readFileSync(sgdcFile, 'utf8');
+        const nextDeclared = sgdcContent.includes('clock -name clk');
+        if (nextDeclared !== clockDeclared) {
+          clockDeclared = nextDeclared;
+          revision += 1;
+          ctx.emit('analysis/revisionChanged', {
+            providerId: 'synth-rca-engine',
+            revision,
+            snapshotId: snap.snapshotId,
+            activeFindings: currentFindings().length,
+            waivedFindings: 0,
+            affectedUris: [`file://${rtlFile}`],
+          });
+        }
+      });
+
+      // 1. Open workspace -> check watched libdb & constraint assets.
+      await ctx.command.executeCommand('workspace.open', tmp);
+      const projVm = await ctx.command.executeCommand('workspace.getProjectViewModel');
+      assert.ok(projVm.watchedAssets.some((a) => a.kind === 'libdb' && a.exists));
+      assert.ok(projVm.watchedAssets.some((a) => a.kind === 'constraint' && a.exists));
+
+      // 2. Enable Graph-RCA folding -> 3 findings fold into 1 root-cause row (2 derived hidden).
+      let ciState = await ctx.command.executeCommand('chipinsight.setFilter', { groupByCluster: true });
+      assert.equal(ciState.findingsTotal, 1);
+      assert.equal(ciState.hiddenDerivedCount, 2);
+      assert.equal(ciState.visibleRows[0].item.id, 'diag-root-clk');
+
+      // 3. Open fault logic cone -> records initial coordinates of surviving node `u_flop`.
+      const coneBefore = await ctx.command.executeCommand(
+        'schematic.openCone',
+        'synth-rca-engine',
+        'diag-root-clk',
+      );
+      assert.equal(coneBefore.nodes.length, 2);
+      const flopBefore = coneBefore.nodes.find((n) => n.id === 'u_flop');
+
+      // 4. Edit constraints/clocks.sgdc on disk & hot-reload -> updates snapshotId, re-runs analysis,
+      // refreshes BOTH ChipInsight diagnostics AND anchored Schematic logic cone incrementally!
+      fs.writeFileSync(sgdcFile, 'clock -name clk -period 10\n');
+      const hotRes = await ctx.command.executeCommand('workspace.checkHotReload');
+      assert.equal(hotRes.reloaded, true);
+      assert.ok(
+        hotRes.changedAssets.some((c) => c.kind === 'constraint' && c.change === 'modified'),
+      );
+      assert.ok(assetsReloadedEvents.length >= 1);
+
+      await new Promise((r) => setTimeout(r, 40));
+
+      ciState = await ctx.command.executeCommand('chipinsight.getState');
+      assert.equal(ciState.findingsTotal, 1);
+      assert.equal(ciState.hiddenDerivedCount, 0);
+      assert.equal(ciState.visibleRows[0].item.id, 'diag-minor-1');
+
+      const schState = await ctx.command.executeCommand('schematic.getState');
+      assert.equal(schState.revisionStale, false, 'cone must incrementally refresh on revisionChanged');
+      assert.equal(schState.layout.revision, 2);
+      assert.equal(schState.layout.nodes.length, 1);
+      const flopAfter = schState.layout.nodes.find((n) => n.id === 'u_flop');
+      assert.equal(flopAfter.clockDomain, 'clk_100MHz');
+      assert.equal(flopAfter.x, flopBefore.x, 'surviving node X stays anchored during hot-reload refresh');
+      assert.equal(flopAfter.y, flopBefore.y, 'surviving node Y stays anchored during hot-reload refresh');
+
+      const ping = await bridge.request('host/ping', {});
+      assert.equal(ping.tcp_listeners, 0);
+
+      await Promise.all([wsFiber.dispose(), ciFiber.dispose(), schFiber.dispose()]);
+      await ctx.fiber.dispose();
+    } finally {
+      await bridge.shutdown();
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
