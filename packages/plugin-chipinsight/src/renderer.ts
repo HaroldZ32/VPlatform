@@ -11,6 +11,7 @@ export interface FindingsPanelRenderModel {
   readonly filter: DiagnosticFilterState;
   readonly providers: ReadonlyArray<{ readonly id: string; readonly displayName: string }>;
   readonly scrollTop?: number;
+  readonly viewportHeight?: number;
   readonly window: VirtualWindow;
   readonly visibleRows: ReadonlyArray<{
     readonly index: number;
@@ -24,6 +25,7 @@ export interface FindingsPanelRenderModel {
 export interface FindingsPanelCallbacks {
   onFilterChange(patch: Partial<DiagnosticFilterState>): void;
   onScroll(scrollTop: number): void;
+  onViewportResize?(height: number): void;
   onJumpToFinding(item: EvaluatedDiagnostic): void;
   onJumpUpstream(item: EvaluatedDiagnostic): void;
   onInspectCone(item: EvaluatedDiagnostic): void;
@@ -64,11 +66,33 @@ interface FindingsDomScaffold {
   readonly rowsLayer: HTMLElement;
   readonly emptyEl: HTMLElement;
   readonly rowPool: RecycledFindingRow[];
+  readonly resizeObserver?: { disconnect(): void };
   quickWaiveId?: string;
   callbacks: FindingsPanelCallbacks;
 }
 
 const findingsScaffolds = new WeakMap<HTMLElement, FindingsDomScaffold>();
+
+/**
+ * Returns the actual rendered inner scroll-viewport height when mounted in a browser/Micro-Client DOM.
+ */
+export function getFindingsViewportHeight(container: HTMLElement | undefined): number | undefined {
+  if (!container) return undefined;
+  const s = findingsScaffolds.get(container);
+  if (!s) return undefined;
+  const h = s.scrollEl.clientHeight;
+  return typeof h === 'number' && h > 0 ? h : undefined;
+}
+
+/**
+ * Disconnects any active ResizeObserver attached to a Findings panel scaffold on unmount.
+ */
+export function disposeFindingsScaffold(container: HTMLElement | undefined): void {
+  if (!container) return;
+  const s = findingsScaffolds.get(container);
+  s?.resizeObserver?.disconnect();
+  findingsScaffolds.delete(container);
+}
 
 function createRecycledRow(scaffold: FindingsDomScaffold): RecycledFindingRow {
   const root = document.createElement('div');
@@ -147,9 +171,15 @@ function ensureFindingsScaffold(
   container.innerHTML = '';
   const root = document.createElement('div');
   root.className = 'vp-ci-findings';
+  root.style.display = 'flex';
+  root.style.flexDirection = 'column';
+  root.style.height = '100%';
+  root.style.minHeight = '0';
+  root.style.overflow = 'hidden';
 
   const toolbar = document.createElement('div');
   toolbar.className = 'vp-ci-toolbar';
+  toolbar.style.flex = '0 0 auto';
 
   const summaryEl = document.createElement('span');
   summaryEl.className = 'vp-ci-summary';
@@ -204,9 +234,11 @@ function ensureFindingsScaffold(
 
   const clusterBar = document.createElement('div');
   clusterBar.className = 'vp-ci-clusters';
+  clusterBar.style.flex = '0 0 auto';
 
   const quickWaiveSlot = document.createElement('div');
   quickWaiveSlot.className = 'vp-ci-quick-waive-slot';
+  quickWaiveSlot.style.flex = '0 0 auto';
 
   const emptyEl = document.createElement('p');
   emptyEl.className = 'vp-ci-empty';
@@ -214,6 +246,9 @@ function ensureFindingsScaffold(
 
   const scrollEl = document.createElement('div');
   scrollEl.className = 'vp-ci-viewport';
+  scrollEl.style.flex = '1 1 0';
+  scrollEl.style.minHeight = '0';
+  scrollEl.style.maxHeight = '100%';
   scrollEl.style.overflowY = 'auto';
   scrollEl.style.position = 'relative';
 
@@ -233,6 +268,7 @@ function ensureFindingsScaffold(
   root.append(toolbar, clusterBar, quickWaiveSlot, emptyEl, scrollEl);
   container.append(root);
 
+  let resizeObserver: { disconnect(): void } | undefined;
   const scaffold: FindingsDomScaffold = {
     root,
     summaryEl,
@@ -249,8 +285,20 @@ function ensureFindingsScaffold(
     rowsLayer,
     emptyEl,
     rowPool: [],
+    get resizeObserver() {
+      return resizeObserver;
+    },
     callbacks,
   };
+
+  if (typeof ResizeObserver === 'function') {
+    const ro = new ResizeObserver(() => {
+      const h = scrollEl.clientHeight;
+      if (h > 0) scaffold.callbacks.onViewportResize?.(h);
+    });
+    ro.observe(scrollEl);
+    resizeObserver = ro;
+  }
 
   providerSelect.addEventListener('change', () => {
     const val = providerSelect.value;
@@ -418,6 +466,15 @@ export function renderFindingsPanel(
 
   s.emptyEl.style.display = 'none';
   s.scrollEl.style.display = '';
+  // When mounted in a height-constrained panel (e.g. Dockview `.vp-panel-host`), flex `1 1 0`
+  // keeps `scrollEl` strictly bounded to panel height. When mounted in an auto-height container
+  // (`clientHeight === 0`), apply explicit `viewportHeight` so `scrollEl` never expands to `spacerEl`.
+  const parentBounded = typeof container.clientHeight === 'number' && container.clientHeight > 0;
+  if (!parentBounded && typeof model.viewportHeight === 'number' && model.viewportHeight > 0) {
+    s.scrollEl.style.height = `${model.viewportHeight}px`;
+  } else if (parentBounded) {
+    s.scrollEl.style.height = '';
+  }
   s.spacerEl.style.height = `${win.totalHeightPx}px`;
   if (typeof model.scrollTop === 'number' && s.scrollEl.scrollTop !== model.scrollTop) {
     s.scrollEl.scrollTop = model.scrollTop;

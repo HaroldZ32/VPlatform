@@ -7,7 +7,10 @@ import ChipInsightPlugin, {
   buildHierarchyTree,
   buildSarif210Report,
   computeVirtualWindow,
+  disposeFindingsScaffold,
+  getFindingsViewportHeight,
   renderFindingsPanel,
+  triggerSarifBrowserDownload,
 } from '../dist/index.js';
 
 function makeFinding(idx, overrides = {}) {
@@ -47,11 +50,44 @@ class MockElement {
     this.scrollTop = 0;
     this.clientHeight = 560;
     this.dataset = {};
-    this.style = { display: '', height: '', transform: '', overflowY: '', position: '', top: '', left: '', right: '', paddingLeft: '' };
+    this.href = '';
+    this.download = '';
+    this.clicked = 0;
+    this.style = {
+      display: '',
+      flexDirection: '',
+      flex: '',
+      minHeight: '',
+      maxHeight: '',
+      overflow: '',
+      height: '',
+      transform: '',
+      overflowY: '',
+      position: '',
+      top: '',
+      left: '',
+      right: '',
+      paddingLeft: '',
+    };
     this.children = [];
     this.parentNode = null;
     this.listeners = new Map();
     this._value = '';
+  }
+  click() {
+    this.clicked += 1;
+    this.dispatchEvent('click');
+  }
+  appendChild(node) {
+    this.append(node);
+    return node;
+  }
+  remove() {
+    if (this.parentNode) {
+      const idx = this.parentNode.children.indexOf(this);
+      if (idx >= 0) this.parentNode.children.splice(idx, 1);
+      this.parentNode = null;
+    }
   }
   get value() {
     return this._value;
@@ -647,5 +683,304 @@ test('ChipInsightPlugin supports 0-provider startup, object-level waiver lifecyc
   await ciFiber.dispose();
   assert.equal(panels.size, 0);
   assert.equal(commands.size, 0);
+  await root.fiber.dispose();
+});
+
+test('Findings viewport constrains height in both flex and auto-height hosts and measures real clientHeight', () => {
+  const prevDoc = globalThis.document;
+  globalThis.document = { createElement: (tag) => new MockElement(tag) };
+  try {
+    const flexHost = new MockElement('div');
+    flexHost.clientHeight = 320;
+    const win = computeVirtualWindow({
+      totalCount: 10000,
+      scrollTop: 0,
+      viewportHeight: 260,
+      rowHeight: 28,
+    });
+    const dummyCallbacks = {
+      onFilterChange() {},
+      onScroll() {},
+      onJumpToFinding() {},
+      onJumpUpstream() {},
+      onInspectCone() {},
+      onRequestQuickWaive() {},
+      onSubmitQuickWaive() {},
+      onExportSarif() {},
+      onRefresh() {},
+    };
+    renderFindingsPanel(
+      flexHost,
+      {
+        filter: {
+          includeWaived: false,
+          ruleId: '',
+          hierPrefix: '',
+          clusterId: '',
+          severity: 'All',
+          groupByCluster: false,
+        },
+        providers: [],
+        viewportHeight: 260,
+        window: win,
+        visibleRows: [{ index: 0, item: makeFinding(0) }],
+        clusters: [],
+      },
+      dummyCallbacks,
+    );
+
+    const rootEl = findByClass(flexHost, 'vp-ci-findings');
+    const viewportEl = findByClass(flexHost, 'vp-ci-viewport');
+    assert.equal(rootEl?.style.display, 'flex');
+    assert.equal(rootEl?.style.height, '100%');
+    assert.equal(rootEl?.style.overflow, 'hidden');
+    assert.equal(viewportEl?.style.flex, '1 1 0');
+    assert.equal(viewportEl?.style.minHeight, '0');
+    assert.equal(viewportEl?.style.overflowY, 'auto');
+    viewportEl.clientHeight = 250;
+    assert.equal(getFindingsViewportHeight(flexHost), 250);
+    disposeFindingsScaffold(flexHost);
+
+    // Unbounded auto-height container (`clientHeight === 0`) receives explicit bounded viewportHeight.
+    const autoHost = new MockElement('div');
+    autoHost.clientHeight = 0;
+    renderFindingsPanel(
+      autoHost,
+      {
+        filter: {
+          includeWaived: false,
+          ruleId: '',
+          hierPrefix: '',
+          clusterId: '',
+          severity: 'All',
+          groupByCluster: false,
+        },
+        providers: [],
+        viewportHeight: 380,
+        window: win,
+        visibleRows: [{ index: 0, item: makeFinding(0) }],
+        clusters: [],
+      },
+      dummyCallbacks,
+    );
+    const autoViewport = findByClass(autoHost, 'vp-ci-viewport');
+    assert.equal(autoViewport?.style.height, '380px');
+    disposeFindingsScaffold(autoHost);
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});
+
+test('VirtualDiagnosticStore severity filter yields exact contiguous filtered rows across multi-page datasets', async () => {
+  const TOTAL = 1000;
+  // Only index 999 is an Error; 0..998 are Warnings.
+  const store = new VirtualDiagnosticStore(
+    async (q) => {
+      const start = Math.max(0, q.offset);
+      const end = Math.min(TOTAL, start + q.limit);
+      const items = [];
+      for (let i = start; i < end; i += 1) {
+        items.push(makeFinding(i, { severity: i === 999 ? 'Error' : 'Warning' }));
+      }
+      return { total: TOTAL, items };
+    },
+    { pageSize: 200, maxCachedPages: 5 },
+  );
+
+  store.setFilter({ severity: 'Error' });
+  await store.ensureRangeLoaded(0, 20);
+
+  assert.equal(store.getTotalCount(), 1, 'filtered total must reflect exact Error count (1), not 1000');
+  assert.equal(store.getRow(0)?.id, 'diag-999', 'Error at raw index 999 must appear at contiguous row 0');
+  const rows = store.getLoadedRowsInRange(0, 1);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].index, 0);
+  assert.equal(rows[0].item?.id, 'diag-999');
+});
+
+test('SARIF export does not truncate >50k findings, rejects incomplete providers, delegates native single provider, and UI download persists artifact', async () => {
+  // 1. Over 50,000 findings (55,000) synthesized without silent truncation.
+  const root = new Context();
+  const commands = new Map();
+  const diagProviders = new Map();
+  let mode = 'large-55k';
+
+  class SvcDiag extends Service {
+    constructor(ctx) {
+      super(ctx, 'diagnostics');
+    }
+    registerProvider(p) {
+      diagProviders.set(p.id, p);
+      return () => diagProviders.delete(p.id);
+    }
+    listProviders() {
+      return Array.from(diagProviders.values());
+    }
+    async queryDiagnostics(q) {
+      const p = diagProviders.values().next().value;
+      const r = await p.getDiagnostics(q);
+      return { total: r.total, items: r.items };
+    }
+    async getRootCauseClusters() {
+      return [];
+    }
+  }
+  class SvcWaiver extends Service {
+    constructor(ctx) {
+      super(ctx, 'waiver');
+    }
+    registerProvider() {
+      return () => {};
+    }
+    getProvider() {
+      return undefined;
+    }
+    listProviders() {
+      return [];
+    }
+  }
+  class SvcHier extends Service {
+    constructor(ctx) {
+      super(ctx, 'hierarchy');
+    }
+    registerProvider() {
+      return () => {};
+    }
+    async getTree() {
+      return [];
+    }
+    getActiveInstance() {
+      return undefined;
+    }
+    setActiveInstance() {}
+  }
+  class SvcLayout extends Service {
+    constructor(ctx) {
+      super(ctx, 'layout');
+    }
+    registerPanelComponent() {
+      return () => {};
+    }
+    openPanel() {
+      return () => {};
+    }
+    closePanel() {}
+    listPanels() {
+      return [];
+    }
+    setVncCrispMode() {}
+    isVncCrispMode() {
+      return false;
+    }
+    exportLayoutJson() {
+      return {};
+    }
+    restoreLayoutJson() {}
+  }
+  class SvcCmd extends Service {
+    constructor(ctx) {
+      super(ctx, 'command');
+    }
+    registerCommand(cmd) {
+      commands.set(cmd.id, cmd);
+      return () => commands.delete(cmd.id);
+    }
+    async executeCommand(id, ...args) {
+      return commands.get(id).handler(...args);
+    }
+    listCommands() {
+      return Array.from(commands.values());
+    }
+  }
+
+  await root.use(SvcDiag);
+  await root.use(SvcWaiver);
+  await root.use(SvcHier);
+  await root.use(SvcLayout);
+  await root.use(SvcCmd);
+
+  root.diagnostics.registerProvider({
+    id: 'bulk-engine',
+    displayName: 'Bulk Engine',
+    getDiagnostics: async (q) => {
+      if (mode === 'incomplete') {
+        const items = q.offset === 0 ? [makeFinding(0)] : [];
+        return { total: 500, revision: 1, items };
+      }
+      const total = 55_000;
+      const start = Math.max(0, q.offset);
+      const end = Math.min(total, start + q.limit);
+      const items = [];
+      for (let i = start; i < end; i += 1) {
+        items.push(makeFinding(i, { providerId: 'bulk-engine' }));
+      }
+      return { total, revision: 1, items };
+    },
+  });
+
+  const ciFiber = root.use(ChipInsightPlugin, { openPanelsOnStart: false });
+  await ciFiber;
+
+  const fullSarif = await root.command.executeCommand('chipinsight.exportSarif');
+  assert.equal(
+    fullSarif.runs[0].results.length,
+    55_000,
+    'SARIF export must include all 55,000 findings without silent 50k truncation',
+  );
+
+  // 2. Incomplete provider response throws instead of emitting a truncated SARIF report.
+  mode = 'incomplete';
+  await assert.rejects(
+    () => root.command.executeCommand('chipinsight.exportSarif'),
+    /Incomplete SARIF export/,
+  );
+
+  // 3. Single provider implementing native exportSarif is delegated to by default.
+  diagProviders.clear();
+  let nativeExportCalls = 0;
+  root.diagnostics.registerProvider({
+    id: 'native-engine',
+    displayName: 'Native Engine',
+    getDiagnostics: async () => ({ total: 0, revision: 1, items: [] }),
+    exportSarif: async (outPath) => {
+      nativeExportCalls += 1;
+      return { version: '2.1.0', native: true, outPath };
+    },
+  });
+  const nativeRes = await root.command.executeCommand('chipinsight.exportSarif');
+  assert.equal(nativeExportCalls, 1);
+  assert.equal(nativeRes.native, true);
+
+  // 4. Browser SARIF download triggers a real <a download> click and revokes Blob URL.
+  const prevDoc = globalThis.document;
+  const prevCreateObj = URL.createObjectURL;
+  const prevRevokeObj = URL.revokeObjectURL;
+  const createdAnchors = [];
+  const revokedUrls = [];
+  globalThis.document = {
+    body: new MockElement('body'),
+    createElement: (tag) => {
+      const el = new MockElement(tag);
+      if (tag === 'a') createdAnchors.push(el);
+      return el;
+    },
+  };
+  URL.createObjectURL = () => 'blob:vplatform-test-sarif';
+  URL.revokeObjectURL = (u) => revokedUrls.push(u);
+  try {
+    const ok = triggerSarifBrowserDownload(nativeRes, 'vplatform-findings.sarif');
+    assert.equal(ok, true);
+    assert.equal(createdAnchors.length, 1);
+    assert.equal(createdAnchors[0].download, 'vplatform-findings.sarif');
+    assert.equal(createdAnchors[0].href, 'blob:vplatform-test-sarif');
+    assert.equal(createdAnchors[0].clicked, 1);
+    assert.deepEqual(revokedUrls, ['blob:vplatform-test-sarif']);
+  } finally {
+    globalThis.document = prevDoc;
+    URL.createObjectURL = prevCreateObj;
+    URL.revokeObjectURL = prevRevokeObj;
+  }
+
+  await ciFiber.dispose();
   await root.fiber.dispose();
 });

@@ -108,7 +108,8 @@ export class VirtualDiagnosticStore {
   private filter: DiagnosticFilterState = { ...DEFAULT_DIAGNOSTIC_FILTER };
   private generation = 0;
   private serverTotal = 0;
-  private singlePageFiltered: EvaluatedDiagnostic[] | undefined;
+  private filteredItems: EvaluatedDiagnostic[] | undefined;
+  private filteredLoadPromise: Promise<void> | undefined;
 
   constructor(fetcher: DiagnosticPageFetcher, opts: VirtualDiagnosticStoreOptions = {}) {
     this.fetcher = fetcher;
@@ -125,8 +126,8 @@ export class VirtualDiagnosticStore {
   }
 
   getTotalCount(): number {
-    if (this.singlePageFiltered !== undefined) {
-      return this.singlePageFiltered.length;
+    if (this.filter.severity !== 'All') {
+      return this.filteredItems?.length ?? 0;
     }
     return this.serverTotal;
   }
@@ -149,7 +150,8 @@ export class VirtualDiagnosticStore {
     this.generation += 1;
     this.pageCache.clear();
     this.inFlight.clear();
-    this.singlePageFiltered = undefined;
+    this.filteredItems = undefined;
+    this.filteredLoadPromise = undefined;
   }
 
   private buildQuery(offset: number, limit: number): DiagnosticPageQuery {
@@ -197,17 +199,6 @@ export class VirtualDiagnosticStore {
         if (gen !== this.generation) return;
         this.serverTotal = Math.max(0, res.total);
         this.putPage(pageIdx, res.items);
-        if (
-          this.filter.severity !== 'All' &&
-          pageIdx === 0 &&
-          this.serverTotal <= this.pageSize
-        ) {
-          this.singlePageFiltered = res.items.filter(
-            (d) => d.severity === this.filter.severity,
-          );
-        } else if (this.filter.severity === 'All' || this.serverTotal > this.pageSize) {
-          this.singlePageFiltered = undefined;
-        }
       })
       .finally(() => {
         if (gen === this.generation) {
@@ -220,9 +211,60 @@ export class VirtualDiagnosticStore {
   }
 
   /**
+   * Builds a contiguous client-side filtered list whenever a severity filter is active
+   * (since neutral `DiagnosticPageQuery` does not require providers to filter by severity),
+   * guaranteeing exact filtered `total` and contiguous virtual row indices.
+   */
+  private ensureFilteredIndexLoaded(): Promise<void> {
+    if (this.filteredItems !== undefined) {
+      return Promise.resolve();
+    }
+    if (this.filteredLoadPromise) {
+      return this.filteredLoadPromise;
+    }
+
+    const gen = this.generation;
+    const targetSeverity = this.filter.severity;
+    const batchSize = Math.max(this.pageSize, 1000);
+    const promise = (async () => {
+      const matched: EvaluatedDiagnostic[] = [];
+      let offset = 0;
+      let total = 0;
+      while (true) {
+        const res = await this.fetcher(this.buildQuery(offset, batchSize));
+        if (gen !== this.generation) return;
+        total = Math.max(0, res.total);
+        for (const item of res.items) {
+          if (item.severity === targetSeverity) {
+            matched.push(item);
+          }
+        }
+        offset += res.items.length;
+        if (res.items.length === 0 || offset >= total) break;
+      }
+      if (gen === this.generation) {
+        this.serverTotal = total;
+        this.filteredItems = matched;
+      }
+    })().finally(() => {
+      if (gen === this.generation) {
+        this.filteredLoadPromise = undefined;
+      }
+    });
+
+    this.filteredLoadPromise = promise;
+    return promise;
+  }
+
+  /**
    * Loads page 0 (to learn `total`) and any pages overlapping `[startIndex, endIndex)`.
    */
   async ensureRangeLoaded(startIndex: number, endIndex: number): Promise<void> {
+    if (this.filter.severity !== 'All') {
+      await this.ensureFilteredIndexLoaded();
+      return;
+    }
+
     const start = Math.max(0, Math.floor(startIndex));
     const end = Math.max(start, Math.floor(endIndex));
 
@@ -245,41 +287,38 @@ export class VirtualDiagnosticStore {
 
   /**
    * O(1) lookup for a row index in the virtual table.
-   * Returns `undefined` if its page has not loaded yet or does not match a client-side severity filter.
+   * Returns `undefined` if its page has not loaded yet.
    */
   getRow(index: number): EvaluatedDiagnostic | undefined {
     if (index < 0) return undefined;
-    if (this.singlePageFiltered !== undefined) {
-      return this.singlePageFiltered[index];
+    if (this.filter.severity !== 'All') {
+      return this.filteredItems?.[index];
     }
     const pageIdx = Math.floor(index / this.pageSize);
     const page = this.pageCache.get(pageIdx);
     if (!page) return undefined;
-    const item = page[index - pageIdx * this.pageSize];
-    if (!item) return undefined;
-    if (this.filter.severity !== 'All' && item.severity !== this.filter.severity) {
-      return undefined;
-    }
-    return item;
+    return page[index - pageIdx * this.pageSize];
   }
 
   /**
-   * Returns visible rows in `[startIndex, endIndex)`.
-   * Uncached pages emit `{ index, item: undefined }` so the renderer can show a loading placeholder;
-   * loaded pages with an active client-side severity filter omit non-matching rows instead of
-   * falsely displaying them as loading.
+   * Returns contiguous visible rows in `[startIndex, endIndex)`.
+   * Uncached pages emit `{ index, item: undefined }` so the renderer can show a loading placeholder.
    */
   getLoadedRowsInRange(startIndex: number, endIndex: number): Array<{
     readonly index: number;
     readonly item: EvaluatedDiagnostic | undefined;
   }> {
     const out: Array<{ readonly index: number; readonly item: EvaluatedDiagnostic | undefined }> = [];
-    for (let idx = startIndex; idx < endIndex; idx += 1) {
-      if (this.singlePageFiltered !== undefined) {
-        const item = this.singlePageFiltered[idx];
-        if (item) out.push({ index: idx, item });
-        continue;
+    if (this.filter.severity !== 'All') {
+      if (this.filteredItems === undefined) return out;
+      const limit = Math.min(endIndex, this.filteredItems.length);
+      for (let idx = startIndex; idx < limit; idx += 1) {
+        out.push({ index: idx, item: this.filteredItems[idx] });
       }
+      return out;
+    }
+
+    for (let idx = startIndex; idx < endIndex; idx += 1) {
       const pageIdx = Math.floor(idx / this.pageSize);
       const page = this.pageCache.get(pageIdx);
       if (!page) {
@@ -288,9 +327,6 @@ export class VirtualDiagnosticStore {
       }
       const item = page[idx - pageIdx * this.pageSize];
       if (!item) continue;
-      if (this.filter.severity !== 'All' && item.severity !== this.filter.severity) {
-        continue;
-      }
       out.push({ index: idx, item });
     }
     return out;

@@ -11,6 +11,8 @@ import {
   type HierarchyTreeNodeView,
 } from './hierarchyModel.js';
 import {
+  disposeFindingsScaffold,
+  getFindingsViewportHeight,
   renderFindingsPanel,
   renderHierarchyPanel,
   renderWaiversPanel,
@@ -25,6 +27,8 @@ import {
 
 export { buildHierarchyTree, type HierarchyTreeNodeView } from './hierarchyModel.js';
 export {
+  disposeFindingsScaffold,
+  getFindingsViewportHeight,
   renderFindingsPanel,
   renderHierarchyPanel,
   renderWaiversPanel,
@@ -54,6 +58,47 @@ export interface ChipInsightPluginConfig {
   readonly pageSize?: number;
   /** Maximum pages retained in LRU cache (defaults to 25). */
   readonly maxCachedPages?: number;
+  /** Optional sink invoked when clicking the UI Export SARIF button (defaults to browser download or workspace file write). */
+  readonly onSarifExport?: (payload: {
+    readonly fileName: string;
+    readonly json: string;
+    readonly sarif: unknown;
+  }) => void | Promise<void>;
+}
+
+/**
+ * Triggers a browser/Micro-Client file download for a SARIF 2.1.0 report.
+ * Returns `true` if download was initiated, `false` when running in a headless environment.
+ */
+export function triggerSarifBrowserDownload(
+  sarif: unknown,
+  fileName = 'vplatform-findings.sarif',
+): boolean {
+  if (
+    typeof document === 'undefined' ||
+    typeof Blob === 'undefined' ||
+    typeof URL === 'undefined' ||
+    typeof URL.createObjectURL !== 'function'
+  ) {
+    return false;
+  }
+  const json = `${JSON.stringify(sarif, null, 2)}\n`;
+  const blob = new Blob([json], { type: 'application/sarif+json;charset=utf-8' });
+  const objectUrl = URL.createObjectURL(blob);
+  try {
+    const a = document.createElement('a');
+    a.href = objectUrl;
+    a.download = fileName;
+    a.style.display = 'none';
+    document.body?.appendChild?.(a);
+    a.click();
+    a.remove?.();
+    return true;
+  } finally {
+    if (typeof URL.revokeObjectURL === 'function') {
+      URL.revokeObjectURL(objectUrl);
+    }
+  }
 }
 
 export interface WaiverAuditSummary {
@@ -131,6 +176,7 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
 
   ctx.effect(() => () => {
     disposed = true;
+    disposeFindingsScaffold(findingsContainer);
     findingsContainer = undefined;
     hierarchyContainer = undefined;
     waiversContainer = undefined;
@@ -138,6 +184,8 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
   });
 
   const currentViewportHeight = (): number => {
+    const measuredInner = getFindingsViewportHeight(findingsContainer);
+    if (measuredInner !== undefined) return measuredInner;
     const h = findingsContainer?.clientHeight;
     return typeof h === 'number' && h > 80 ? Math.max(100, h - 80) : defaultViewportHeight;
   };
@@ -169,6 +217,7 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
           .listProviders()
           .map((p) => ({ id: p.id, displayName: p.displayName })),
         scrollTop,
+        viewportHeight: currentViewportHeight(),
         window: win,
         visibleRows: store.getLoadedRowsInRange(win.startIndex, win.endIndex),
         clusters,
@@ -181,6 +230,9 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
         },
         onScroll: (nextScrollTop) => {
           void handleScroll(nextScrollTop);
+        },
+        onViewportResize: () => {
+          void handleScroll(scrollTop);
         },
         onJumpToFinding: (item) => {
           void jumpToFinding(item, false);
@@ -200,7 +252,7 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
           void addWaiver(entry, providerId);
         },
         onExportSarif: () => {
-          void exportSarif();
+          void handleUiExportSarif();
         },
         onRefresh: () => {
           void refreshAll();
@@ -564,36 +616,50 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
     includeWaived?: boolean;
   }): Promise<Sarif210Log | unknown> => {
     const providers = ctx.diagnostics.listProviders();
+    const activeProviderIds = opts?.providerId
+      ? [opts.providerId]
+      : store.getFilter().providerIds;
+    const selectedProviders =
+      activeProviderIds && activeProviderIds.length > 0
+        ? providers.filter((p) => activeProviderIds.includes(p.id))
+        : providers;
 
-    // If a single provider is targeted (or only one exists) and exposes native exportSarif,
-    // prefer native SARIF (which may carry engine-specific codeFlows).
-    if (opts?.providerId) {
-      const target = providers.find((p) => p.id === opts.providerId);
-      if (target?.exportSarif) {
-        const nativeRes = await target.exportSarif(opts.outputPath);
-        statusMessage = opts.outputPath
+    // When a single matching provider exposes native exportSarif, prefer it (retains native codeFlows
+    // and avoids transferring massive finding sets across IPC).
+    if (selectedProviders.length === 1 && selectedProviders[0]!.exportSarif) {
+      const nativeRes = await selectedProviders[0]!.exportSarif(opts?.outputPath);
+      if (nativeRes !== undefined) {
+        statusMessage = opts?.outputPath
           ? `Exported SARIF -> ${opts.outputPath}`
-          : 'Exported SARIF';
+          : 'Exported SARIF (native provider)';
         rerenderFindings();
         return nativeRes;
       }
     }
 
-    // Engine-neutral multi-provider SARIF 2.1.0 synthesis (bounded page collection).
+    // Engine-neutral multi-provider SARIF 2.1.0 synthesis across ALL reported findings (never silently truncates).
     const collected: EvaluatedDiagnostic[] = [];
-    const batchSize = 1000;
-    const maxExportItems = 50000;
+    const batchSize = 2000;
     let offset = 0;
-    while (offset < maxExportItems) {
+    let expectedTotal: number | undefined;
+    while (true) {
       const page = await ctx.diagnostics.queryDiagnostics({
-        providerIds: opts?.providerId ? [opts.providerId] : store.getFilter().providerIds,
+        providerIds: activeProviderIds,
         include_waived: opts?.includeWaived ?? true,
         offset,
         limit: batchSize,
       });
+      expectedTotal = Math.max(0, page.total);
+      if (page.items.length === 0) break;
       collected.push(...page.items);
       offset += page.items.length;
-      if (page.items.length < batchSize || offset >= page.total) break;
+      if (offset >= expectedTotal) break;
+    }
+
+    if (expectedTotal !== undefined && collected.length < expectedTotal) {
+      throw new Error(
+        `Incomplete SARIF export: collected ${collected.length} of ${expectedTotal} reported finding(s)`,
+      );
     }
 
     const allWaivers: WaiverEntry[] = [];
@@ -615,19 +681,63 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
 
     if (opts?.outputPath) {
       const transport = ctx.get('transport');
-      if (transport) {
-        await transport.request('host/fs.writeText', {
-          path: opts.outputPath,
-          text: `${JSON.stringify(sarif, null, 2)}\n`,
-        });
+      if (!transport) {
+        throw new Error('Cannot write SARIF output file: host transport unavailable');
       }
+      await transport.request('host/fs.writeText', {
+        path: opts.outputPath,
+        text: `${JSON.stringify(sarif, null, 2)}\n`,
+      });
     }
 
     statusMessage = opts?.outputPath
       ? `Exported SARIF (${collected.length} finding(s)) -> ${opts.outputPath}`
-      : `Exported SARIF (${collected.length} finding(s))`;
+      : `Built SARIF (${collected.length} finding(s))`;
     rerenderFindings();
     return sarif;
+  };
+
+  const handleUiExportSarif = async (): Promise<void> => {
+    const fileName = 'vplatform-findings.sarif';
+    try {
+      if (config.onSarifExport) {
+        const sarif = await exportSarif();
+        const json = `${JSON.stringify(sarif, null, 2)}\n`;
+        await config.onSarifExport({ fileName, json, sarif });
+        statusMessage = `Exported SARIF -> ${fileName}`;
+        rerenderFindings();
+        return;
+      }
+
+      const canBrowserDownload =
+        typeof document !== 'undefined' &&
+        typeof Blob !== 'undefined' &&
+        typeof URL !== 'undefined' &&
+        typeof URL.createObjectURL === 'function';
+
+      if (canBrowserDownload) {
+        const sarif = await exportSarif();
+        if (triggerSarifBrowserDownload(sarif, fileName)) {
+          statusMessage = `Downloaded SARIF -> ${fileName}`;
+          rerenderFindings();
+          return;
+        }
+      }
+
+      const rootDir = ctx.get('workspace')?.getActiveSnapshot()?.rootDir;
+      const transport = ctx.get('transport');
+      if (rootDir && transport) {
+        const outPath = `${rootDir.replace(/\/+$/, '')}/${fileName}`;
+        await exportSarif({ outputPath: outPath });
+        return;
+      }
+
+      statusMessage = 'SARIF export requires browser download or an open workspace path';
+      rerenderFindings();
+    } catch (err) {
+      statusMessage = `SARIF export failed: ${err instanceof Error ? err.message : String(err)}`;
+      rerenderFindings();
+    }
   };
 
   const getStateSnapshot = (): ChipInsightStateSnapshot => {
@@ -806,6 +916,7 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
     findingsContainer = el;
     rerenderFindings();
     return () => {
+      disposeFindingsScaffold(el);
       if (findingsContainer === el) findingsContainer = undefined;
     };
   });
