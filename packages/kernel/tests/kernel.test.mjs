@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createSourceSpan1Based } from '@vplatform/contracts';
-import { InMemoryHostTransport, createWorkbenchKernel } from '../dist/index.js';
+import {
+  InMemoryHostTransport,
+  createWorkbenchKernel,
+  extractCordisPluginExport,
+} from '../dist/index.js';
 
 test('Cordis kernel mounts external plugin, wires all neutral services, and LIFO-disposes on unmount', async () => {
   const transport = new InMemoryHostTransport();
@@ -378,4 +382,27 @@ test('SchematicKernelService emits graphChanged, merges fan-in/out, guards stale
   ctx.schematic.clear();
   assert.equal(ctx.schematic.getActiveGraph(), undefined);
   await ctx.fiber.dispose();
+});
+
+test('extractCordisPluginExport accepts both function exports and Cordis { name, inject, apply } plugin objects', () => {
+  const rec = {
+    id: 'vp-ext-obj',
+    manifest: {
+      schema_version: 1,
+      plugin: { id: 'vp-ext-obj', name: 'Obj', version: '0.1.0', license: 'MIT' },
+      engines: { vplatform: '>=0.1.0, <1.0.0' },
+      web: { entry: 'web/index.mjs', export_name: 'default' },
+    },
+  };
+
+  const fnExport = () => {};
+  assert.equal(extractCordisPluginExport({ default: fnExport }, rec), fnExport);
+
+  const objExport = { name: 'vp-ext-obj', inject: ['workspace'], apply() {} };
+  assert.equal(extractCordisPluginExport({ default: objExport }, rec), objExport);
+
+  assert.throws(
+    () => extractCordisPluginExport({ default: { notApply: 123 } }, rec),
+    /does not export a Cordis plugin function or \{ apply \} object/,
+  );
 });

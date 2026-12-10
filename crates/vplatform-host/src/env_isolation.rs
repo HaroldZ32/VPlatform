@@ -18,9 +18,21 @@ use vp_protocol::ExecEnvMode;
 const SNAPSHOT_VARS: &[(&str, &str)] = &[
     ("PATH", "VP_ORIG_PATH"),
     ("LD_LIBRARY_PATH", "VP_ORIG_LD_LIBRARY_PATH"),
+    ("LD_PRELOAD", "VP_ORIG_LD_PRELOAD"),
     ("XDG_DATA_DIRS", "VP_ORIG_XDG_DATA_DIRS"),
     ("XDG_DATA_HOME", "VP_ORIG_XDG_DATA_HOME"),
     ("FONTCONFIG_FILE", "VP_ORIG_FONTCONFIG_FILE"),
+    ("GSETTINGS_SCHEMA_DIR", "VP_ORIG_GSETTINGS_SCHEMA_DIR"),
+    ("GSETTINGS_BACKEND", "VP_ORIG_GSETTINGS_BACKEND"),
+    ("GDK_BACKEND", "VP_ORIG_GDK_BACKEND"),
+];
+
+const INTERNAL_WRAPPER_VARS: &[&str] = &[
+    "VP_RUNTIME_ROOT",
+    "VP_ENV_SNAPSHOT_TAKEN",
+    "VP_EXEC_LOADER",
+    "VP_EXEC_LIBPATH",
+    "VP_EXEC_ELECTRON",
 ];
 
 /// Snapshot of host-clean environment variables and optional private runtime root.
@@ -102,9 +114,10 @@ impl HostEnvSnapshot {
             ExecEnvMode::HostClean => {
                 let mut cmd = Command::new(program);
                 cmd.args(args);
-                // Strip internal runtime wrapper variables so host tools never touch bundled glibc.
-                cmd.env_remove("VP_RUNTIME_ROOT");
-                cmd.env_remove("VP_ENV_SNAPSHOT_TAKEN");
+                // Strip internal runtime wrapper variables so host tools never touch bundled glibc or GUI shim.
+                for &var in INTERNAL_WRAPPER_VARS {
+                    cmd.env_remove(var);
+                }
                 for &(_, backup) in SNAPSHOT_VARS {
                     cmd.env_remove(backup);
                 }
@@ -160,6 +173,9 @@ mod tests {
         assert!(stdout.contains("LD_LIBRARY_PATH=/opt/eda/lib"));
         assert!(!stdout.contains("/opt/vplatform/runtime"));
         assert!(!stdout.contains("VP_RUNTIME_ROOT="));
+        assert!(!stdout.contains("VP_EXEC_LOADER="));
+        assert!(!stdout.contains("VP_EXEC_LIBPATH="));
+        assert!(!stdout.contains("VP_EXEC_ELECTRON="));
     }
 
     #[test]

@@ -208,28 +208,88 @@ cp -a "${WEB_DIST}/." "${BUNDLE_DIR}/web/"
 cp -a "${SHELL_DIST}/." "${BUNDLE_DIR}/shell/"
 touch "${BUNDLE_DIR}/plugins/.keep" "${BUNDLE_DIR}/tools/packs/.keep"
 
-# Optional: embed Electron runtime + transitive shared libs for turnkey offline GUI launch.
+# Optional: embed Electron runtime + isolated GUI syslib closure + execve shim for turnkey offline GUI launch.
+# Core `runtime/lib/` stays strictly pure (minimal C/C++ runtime only); Electron's GTK3/NSS/X11/XCB closure
+# lives isolated in `shell/electron/syslib/` and is never exposed to `vplatform-host` or `HostCleanEnv` tools.
 if [[ -n "${ELECTRON_DIR}" ]]; then
     if [[ ! -x "${ELECTRON_DIR}/electron" ]]; then
         echo "error: --with-electron directory missing executable 'electron': ${ELECTRON_DIR}" >&2
         exit 1
     fi
-    echo "==> Embedding Electron runtime from ${ELECTRON_DIR}..."
-    mkdir -p "${BUNDLE_DIR}/shell/electron"
+    if ! command -v gcc >/dev/null 2>&1 && ! command -v cc >/dev/null 2>&1; then
+        echo "error: C compiler ('gcc' or 'cc') is required to build libvp_exec_shim.so for --with-electron" >&2
+        exit 1
+    fi
+    echo "==> Embedding Electron runtime + isolated GUI closure from ${ELECTRON_DIR}..."
+    mkdir -p "${BUNDLE_DIR}/shell/electron/syslib"
     cp -a "${ELECTRON_DIR}/." "${BUNDLE_DIR}/shell/electron/"
-    while IFS= read -r line; do
-        if [[ "${line}" == *"=>"* ]]; then
-            soname="$(echo "${line}" | awk '{print $1}')"
-            resolved="$(echo "${line}" | awk '{print $3}')"
-            if [[ -n "${resolved}" && "${resolved}" != "not" && -r "${resolved}" ]]; then
-                # Skip shared libs already co-located inside shell/electron/.
-                if [[ -f "${BUNDLE_DIR}/shell/electron/${soname}" ]]; then
+
+    # Co-locate a 230KB copy of private ld-linux inside shell/electron/ so dirname(/proc/self/exe)
+    # resolves icudtl.dat, v8_context_snapshot.bin, and *.pak directly inside shell/electron/.
+    cp -L "${INTERP_PATH}" "${BUNDLE_DIR}/shell/electron/ld-linux-x86-64.so.2"
+    chmod 0755 "${BUNDLE_DIR}/shell/electron/ld-linux-x86-64.so.2"
+
+    CC_BIN="$(command -v gcc || command -v cc)"
+    "${CC_BIN}" -O2 -shared -fPIC -Wall -Wextra \
+        "${SCRIPT_DIR}/vp_exec_shim.c" \
+        -o "${BUNDLE_DIR}/shell/electron/libvp_exec_shim.so" -ldl
+    chmod 0755 "${BUNDLE_DIR}/shell/electron/libvp_exec_shim.so"
+
+    collect_electron_syslibs() {
+        local elf="$1"
+        local line soname resolved
+        while IFS= read -r line; do
+            if [[ "${line}" == *"=>"* ]]; then
+                soname="$(echo "${line}" | awk '{print $1}')"
+                resolved="$(echo "${line}" | awk '{print $3}')"
+                if [[ -z "${resolved}" || "${resolved}" == "not" || ! -r "${resolved}" ]]; then
                     continue
                 fi
-                bundle_so "${soname}" "${resolved}"
+                if [[ "${soname}" == linux-vdso* || "${soname}" == ld-linux* ]]; then
+                    continue
+                fi
+                if [[ -f "${BUNDLE_DIR}/runtime/lib/${soname}" || -f "${BUNDLE_DIR}/shell/electron/${soname}" || -f "${BUNDLE_DIR}/shell/electron/syslib/${soname}" ]]; then
+                    continue
+                fi
+                cp -L "${resolved}" "${BUNDLE_DIR}/shell/electron/syslib/${soname}"
+                chmod 0755 "${BUNDLE_DIR}/shell/electron/syslib/${soname}"
+            fi
+        done < <(LD_LIBRARY_PATH="${ELECTRON_DIR}" ldd "${elf}" 2>/dev/null || true)
+    }
+
+    collect_electron_syslibs "${ELECTRON_DIR}/electron"
+
+    # Bundle Chromium Ozone X11/XCB & NSS runtime dlopen'd libraries (absent from static ldd).
+    for extra_gui_so in \
+        libX11-xcb.so.1 libxcb-dri3.so.0 libxcb-glx.so.0 libxcb-present.so.0 \
+        libxcb-randr.so.0 libxcb-render.so.0 libxcb-shape.so.0 libxcb-shm.so.0 \
+        libxcb-sync.so.1 libxcb-xfixes.so.0 libxcb-xkb.so.1 libxshmfence.so.1 \
+        libXcursor.so.1 libXi.so.6 libXrender.so.1 libXtst.so.6 libXss.so.1 \
+        libsoftokn3.so libfreeblpriv3.so libnssckbi.so libnssdbm3.so libsqlite3.so.0; do
+        resolved_gui="$(ldconfig -p 2>/dev/null | awk -v lib="${extra_gui_so}" '$1 == lib && $0 ~ /x86-64/ {print $NF; exit}')"
+        if [[ -n "${resolved_gui}" && -r "${resolved_gui}" && ! -f "${BUNDLE_DIR}/runtime/lib/${extra_gui_so}" && ! -f "${BUNDLE_DIR}/shell/electron/syslib/${extra_gui_so}" ]]; then
+            cp -L "${resolved_gui}" "${BUNDLE_DIR}/shell/electron/syslib/${extra_gui_so}"
+            chmod 0755 "${BUNDLE_DIR}/shell/electron/syslib/${extra_gui_so}"
+            collect_electron_syslibs "${resolved_gui}"
+        fi
+    done
+
+    for nss_extra in /usr/lib/x86_64-linux-gnu/nss/libsoftokn3.so /usr/lib/x86_64-linux-gnu/nss/libfreeblpriv3.so /usr/lib/x86_64-linux-gnu/nss/libnssdbm3.so; do
+        if [[ -r "${nss_extra}" ]]; then
+            nss_base="$(basename -- "${nss_extra}")"
+            if [[ ! -f "${BUNDLE_DIR}/shell/electron/syslib/${nss_base}" ]]; then
+                cp -L "${nss_extra}" "${BUNDLE_DIR}/shell/electron/syslib/${nss_base}"
+                chmod 0755 "${BUNDLE_DIR}/shell/electron/syslib/${nss_base}"
+                collect_electron_syslibs "${nss_extra}"
             fi
         fi
-    done < <(LD_LIBRARY_PATH="${ELECTRON_DIR}" ldd "${ELECTRON_DIR}/electron" 2>/dev/null || true)
+    done
+
+    # Bundle compiled GLib/GTK3 GSettings schemas (~100KB) for minimal CentOS 7 hosts.
+    if [[ -r /usr/share/glib-2.0/schemas/gschemas.compiled ]]; then
+        mkdir -p "${BUNDLE_DIR}/shell/electron/schemas"
+        cp -L /usr/share/glib-2.0/schemas/gschemas.compiled "${BUNDLE_DIR}/shell/electron/schemas/gschemas.compiled"
+    fi
 fi
 
 if [[ -d "${REPO_ROOT}/plugins" ]]; then
@@ -276,9 +336,13 @@ VP_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 if [[ "${VP_ENV_SNAPSHOT_TAKEN:-0}" != "1" ]]; then
     export VP_ORIG_PATH="${PATH-}"
     export VP_ORIG_LD_LIBRARY_PATH="${LD_LIBRARY_PATH-}"
+    export VP_ORIG_LD_PRELOAD="${LD_PRELOAD-}"
     export VP_ORIG_XDG_DATA_DIRS="${XDG_DATA_DIRS-}"
     export VP_ORIG_XDG_DATA_HOME="${XDG_DATA_HOME-}"
     export VP_ORIG_FONTCONFIG_FILE="${FONTCONFIG_FILE-}"
+    export VP_ORIG_GSETTINGS_SCHEMA_DIR="${GSETTINGS_SCHEMA_DIR-}"
+    export VP_ORIG_GSETTINGS_BACKEND="${GSETTINGS_BACKEND-}"
+    export VP_ORIG_GDK_BACKEND="${GDK_BACKEND-}"
     export VP_ENV_SNAPSHOT_TAKEN="1"
 fi
 
@@ -351,8 +415,33 @@ if [[ -n "${ELECTRON_BIN}" && -x "${ELECTRON_BIN}" ]]; then
     export VPLATFORM_HOST_BIN="${VP_ROOT}/vplatform"
     export VPLATFORM_WEB_DIR="${VP_ROOT}/web"
     export VPLATFORM_ROOT="${VP_ROOT}"
+    if [[ -d "${ELECTRON_DIR}/schemas" ]]; then
+        export GSETTINGS_SCHEMA_DIR="${ELECTRON_DIR}/schemas"
+    fi
+    export GSETTINGS_BACKEND="${GSETTINGS_BACKEND:-memory}"
+    export GDK_BACKEND="${GDK_BACKEND:-x11}"
+
+    ELECTRON_LIBPATH="${VP_LIB_DIR}:${ELECTRON_DIR}"
+    if [[ -d "${ELECTRON_DIR}/syslib" ]]; then
+        ELECTRON_LIBPATH="${ELECTRON_LIBPATH}:${ELECTRON_DIR}/syslib"
+    fi
+
+    if [[ -x "${ELECTRON_DIR}/ld-linux-x86-64.so.2" && -r "${ELECTRON_DIR}/libvp_exec_shim.so" ]]; then
+        export VP_EXEC_LOADER="${ELECTRON_DIR}/ld-linux-x86-64.so.2"
+        export VP_EXEC_LIBPATH="${ELECTRON_LIBPATH}"
+        export VP_EXEC_ELECTRON="${ELECTRON_BIN}"
+        # Use bare SONAME in LD_PRELOAD so glibc resolves libvp_exec_shim.so via --library-path
+        # even when VP_ROOT contains whitespace (glibc splits LD_PRELOAD on whitespace).
+        exec env -u LD_LIBRARY_PATH \
+            LD_PRELOAD="libvp_exec_shim.so" \
+            "${VP_EXEC_LOADER}" --library-path "${VP_EXEC_LIBPATH}" \
+            "${VP_EXEC_ELECTRON}" \
+            --no-sandbox --no-zygote --disable-gpu --disable-dev-shm-usage --disable-crash-reporter \
+            "${VP_ROOT}/shell/main.mjs" "$@"
+    fi
+
     exec env -u LD_LIBRARY_PATH -u LD_PRELOAD \
-        "${VP_LOADER}" --library-path "${VP_LIB_DIR}:${ELECTRON_DIR}" \
+        "${VP_LOADER}" --library-path "${ELECTRON_LIBPATH}" \
         "${ELECTRON_BIN}" "${VP_ROOT}/shell/main.mjs" "$@"
 fi
 

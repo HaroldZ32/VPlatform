@@ -95,6 +95,8 @@ test('micro-client web build emits singleton importmap vendor bundles and dockvi
   assert.match(indexHtml, /<script type="importmap">/);
   assert.match(indexHtml, /"cordis": "\.\/vendor\/cordis\.mjs"/);
   assert.match(indexHtml, /"@vplatform\/contracts": "\.\/vendor\/contracts\.mjs"/);
+  assert.match(indexHtml, /script-src 'self' app: 'sha256-[A-Za-z0-9+/=]+'/);
+  assert.equal(indexHtml.includes('__IMPORTMAP_SHA256__'), false);
 });
 
 test('micro-client shell build emits self-contained main.mjs and CJS preload.cjs with zero relative workspace imports', () => {

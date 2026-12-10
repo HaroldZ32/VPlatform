@@ -8,6 +8,29 @@ import type {
 export type PluginModuleResolver = (record: DiscoveredPluginRecord) => Promise<unknown>;
 
 /**
+ * Extracts and validates the Cordis plugin export (either a function or `{ apply }` object)
+ * from a dynamically imported plugin ESM namespace.
+ */
+export function extractCordisPluginExport(
+  mod: Record<string, unknown>,
+  record: Pick<DiscoveredPluginRecord, 'id' | 'manifest'>,
+): unknown {
+  const entry = record.manifest.web?.entry ?? 'web/index.mjs';
+  const exportName = record.manifest.web?.export_name ?? 'default';
+  const exported = mod[exportName];
+  const isCordisPluginObject =
+    typeof exported === 'object' &&
+    exported !== null &&
+    typeof (exported as { apply?: unknown }).apply === 'function';
+  if (typeof exported !== 'function' && !isCordisPluginObject) {
+    throw new Error(
+      `Plugin '${record.id}' entry '${entry}' does not export a Cordis plugin function or { apply } object at '${exportName}'`,
+    );
+  }
+  return exported;
+}
+
+/**
  * Cordis-backed dynamic plugin loader supporting:
  * - Lazy activation via `plugin.toml` `activation.events`
  * - Isolated per-plugin Cordis Fiber mounting & LIFO hot-unmount
@@ -30,14 +53,7 @@ export class PluginLoaderKernelService extends Service implements PluginLoaderSe
         }
         const url = `app://plugins/${record.id}/${entry}`;
         const mod = (await import(/* @vite-ignore */ url)) as Record<string, unknown>;
-        const exportName = record.manifest.web?.export_name ?? 'default';
-        const fn = mod[exportName];
-        if (typeof fn !== 'function') {
-          throw new Error(
-            `Plugin '${record.id}' entry '${entry}' does not export function '${exportName}'`,
-          );
-        }
-        return fn;
+        return extractCordisPluginExport(mod, record);
       });
   }
 
