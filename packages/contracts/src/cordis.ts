@@ -3,6 +3,7 @@ import type {
   ActiveInstanceContext,
   AiHarnessService,
   CommandService,
+  ConeSubgraph,
   DaemonSupervisorService,
   DiagnosticService,
   EditorService,
@@ -11,6 +12,8 @@ import type {
   LayoutService,
   LspRouterService,
   PluginLoaderService,
+  SchematicChangeReason,
+  SchematicGraphChangeMode,
   SchematicService,
   SourceMapService,
   TargetSnapshot,
@@ -59,6 +62,16 @@ declare module 'cordis' {
     }): void;
     'lsp/serverRegistered'(ev: { id: string; languageIds: string[] }): void;
     'waveform/cursorChanged'(ev: { timePs: bigint; timescale: string }): void;
+    'schematic/graphChanged'(ev: {
+      graph: ConeSubgraph;
+      mode: SchematicGraphChangeMode;
+      reason: SchematicChangeReason;
+    }): void;
+    'schematic/graphCleared'(): void;
+    'schematic/liveValuesUpdated'(ev: {
+      timePs: bigint;
+      values: ReadonlyMap<string, string>;
+    }): void;
     'task/artifactProduced'(ev: {
       taskId: string;
       ownerPluginId: string;

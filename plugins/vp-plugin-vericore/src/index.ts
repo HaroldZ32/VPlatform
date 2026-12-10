@@ -491,6 +491,40 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
       );
       return mapConeSubgraph(cone as never, lastRevision, diagnosticId);
     },
+    traceFanIn: async (anchor, opts) => {
+      const d = await ensureDaemon();
+      if (!d || !extensions.has('vericore/analysis/getConeOfInfluence')) {
+        return { providerId: PROVIDER_ID, revision: lastRevision, nodes: [], edges: [] };
+      }
+      const cone = await d.request<Record<string, unknown>, Record<string, unknown>>(
+        'vericore/analysis/getConeOfInfluence',
+        {
+          hier_path: anchor.hier_path,
+          direction: 'fanin',
+          stop_at: opts.stopAt,
+          max_depth: opts.maxDepth,
+          max_nodes: 60,
+        },
+      );
+      return mapConeSubgraph(cone as never, lastRevision);
+    },
+    traceFanOut: async (anchor, opts) => {
+      const d = await ensureDaemon();
+      if (!d || !extensions.has('vericore/analysis/getConeOfInfluence')) {
+        return { providerId: PROVIDER_ID, revision: lastRevision, nodes: [], edges: [] };
+      }
+      const cone = await d.request<Record<string, unknown>, Record<string, unknown>>(
+        'vericore/analysis/getConeOfInfluence',
+        {
+          hier_path: anchor.hier_path,
+          direction: 'fanout',
+          stop_at: opts.stopAt,
+          max_depth: opts.maxDepth,
+          max_nodes: 60,
+        },
+      );
+      return mapConeSubgraph(cone as never, lastRevision);
+    },
   });
 
   // 7. PatchSandboxVerifier (non-destructive in-memory candidate patch check).

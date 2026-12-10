@@ -309,3 +309,73 @@ test('DiagnosticKernelService paginates accurately across multiple diagnostic pr
 
   await ctx.fiber.dispose();
 });
+
+test('SchematicKernelService emits graphChanged, merges fan-in/out, guards stale loads, and snapshots live values', async () => {
+  const ctx = await createWorkbenchKernel({ transport: new InMemoryHostTransport() });
+  const events = [];
+  ctx.on('schematic/graphChanged', (ev) => events.push(ev));
+  const liveUpdates = [];
+  ctx.on('schematic/liveValuesUpdated', (ev) => liveUpdates.push(ev));
+
+  let resolveSlow;
+  ctx.schematic.registerDataProvider({
+    id: 'synth-engine',
+    getConeForDiagnostic: async (diagId) => {
+      if (diagId === 'slow-diag') {
+        await new Promise((r) => {
+          resolveSlow = r;
+        });
+      }
+      return {
+        providerId: 'synth-engine',
+        revision: 1,
+        diagnostic_id: diagId,
+        nodes: [{ id: `n-${diagId}`, kind: 'comb_op', label: diagId, hier_path: `top.${diagId}` }],
+        edges: [],
+      };
+    },
+    traceFanIn: async (anchor) => ({
+      providerId: 'synth-engine',
+      revision: 2,
+      nodes: [
+        { id: 'n-driver', kind: 'seq_flop', label: 'driver_q', hier_path: 'top.driver_q' },
+        { id: 'n-fast-diag', kind: 'comb_op', label: 'fast-diag', hier_path: anchor.hier_path },
+      ],
+      edges: [
+        { id: 'e-driver', from: 'n-driver', to: 'n-fast-diag', signal: 'driver_q', width: 8 },
+      ],
+    }),
+  });
+
+  // Launch slow request first, then overtake with fast request; stale slow request must be ignored.
+  const slowP = ctx.schematic.openConeForDiagnostic('synth-engine', 'slow-diag');
+  const fastRes = await ctx.schematic.openConeForDiagnostic('synth-engine', 'fast-diag');
+  resolveSlow();
+  const slowRes = await slowP;
+
+  assert.equal(slowRes, undefined, 'stale diagnostic cone load must be discarded');
+  assert.equal(fastRes?.diagnostic_id, 'fast-diag');
+  assert.equal(ctx.schematic.getActiveGraph()?.nodes.length, 1);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].mode, 'replace');
+  assert.equal(events[0].reason, 'diagnostic-cone');
+
+  // Fan-in merges into activeGraph without losing existing nodes.
+  const merged = await ctx.schematic.traceFanIn({ hier_path: 'top.fast-diag', module_name: 'top' });
+  assert.equal(merged?.nodes.length, 2);
+  assert.equal(merged?.edges.length, 1);
+  assert.equal(events[1].mode, 'merge');
+  assert.equal(events[1].reason, 'fan-in');
+
+  // Live waveform annotations snapshot values defensively.
+  const inputMap = new Map([['top.driver_q', "8'hA5"]]);
+  ctx.schematic.annotateLiveValues(12500n, inputMap);
+  inputMap.set('top.driver_q', "8'h00");
+  assert.equal(ctx.schematic.getLastAnnotations()?.values.get('top.driver_q'), "8'hA5");
+  assert.equal(liveUpdates.length, 1);
+  assert.equal(liveUpdates[0].timePs, 12500n);
+
+  ctx.schematic.clear();
+  assert.equal(ctx.schematic.getActiveGraph(), undefined);
+  await ctx.fiber.dispose();
+});
