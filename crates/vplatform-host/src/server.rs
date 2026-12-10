@@ -479,18 +479,31 @@ impl HostServer {
                 format!("parent directory does not exist: '{}'", parent.display()),
             ));
         }
+        let existing_perms = std::fs::metadata(&path).ok().map(|m| m.permissions());
         // Atomic write via sibling temp file + rename so crashes never truncate source files.
         let file_name = path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("buffer");
         let tmp_path = parent.join(format!(".{file_name}.vplatform-tmp-{}", std::process::id()));
-        std::fs::write(&tmp_path, text.as_bytes()).map_err(|e| {
+        write_temp_file(&tmp_path, text.as_bytes(), existing_perms.is_some()).map_err(|e| {
             (
                 -32047,
                 format!("failed to write temp file '{}': {e}", tmp_path.display()),
             )
         })?;
+        if let Some(perms) = existing_perms
+            && let Err(err) = std::fs::set_permissions(&tmp_path, perms)
+        {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err((
+                -32047,
+                format!(
+                    "failed to preserve file permissions on '{}': {err}",
+                    tmp_path.display()
+                ),
+            ));
+        }
         if let Err(err) = std::fs::rename(&tmp_path, &path) {
             let _ = std::fs::remove_file(&tmp_path);
             return Err((
@@ -717,4 +730,22 @@ fn rpc_error(id: Value, code: i32, message: &str) -> Value {
             "message": message,
         }
     })
+}
+
+fn write_temp_file(path: &Path, bytes: &[u8], restrictive_initial_mode: bool) -> io::Result<()> {
+    #[cfg(unix)]
+    if restrictive_initial_mode {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(bytes)?;
+        return f.flush();
+    }
+    let _ = restrictive_initial_mode;
+    std::fs::write(path, bytes)
 }

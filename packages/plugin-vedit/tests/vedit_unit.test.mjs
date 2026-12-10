@@ -2,7 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Context, Service } from 'cordis';
 import { createLspRange0Based, createSourceSpan1Based } from '@vplatform/contracts';
-import VEditEditorService, { detectLanguageId } from '../dist/index.js';
+import VEditEditorService, {
+  detectLanguageId,
+  renderFallbackEditorPanel,
+} from '../dist/index.js';
 
 function createMockKernelForEditor(filesMap) {
   const root = new Context();
@@ -326,5 +329,231 @@ test('VEdit enforces CJK UTF-8 -> UTF-16 0-offset jump, 50ms large-file debounce
   await editorFiber.dispose();
   assert.equal(env.panels.size, 0);
   assert.equal(env.commands.size, 0);
+  await env.root.fiber.dispose();
+});
+
+test('renderFallbackEditorPanel preserves textarea DOM identity and avoids resetting value during typing', () => {
+  class MockElement {
+    constructor(tagName) {
+      this.tagName = tagName.toUpperCase();
+      this.className = '';
+      this.textContent = '';
+      this.spellcheck = true;
+      this.style = { display: '' };
+      this.children = [];
+      this.parentNode = null;
+      this.listeners = new Map();
+      this._value = '';
+      this.valueSetterCount = 0;
+    }
+    get value() {
+      return this._value;
+    }
+    set value(v) {
+      this.valueSetterCount += 1;
+      this._value = String(v);
+    }
+    get innerHTML() {
+      return '';
+    }
+    set innerHTML(val) {
+      if (val === '') {
+        for (const ch of this.children) ch.parentNode = null;
+        this.children.length = 0;
+      }
+    }
+    append(...nodes) {
+      for (const n of nodes) {
+        n.parentNode = this;
+        this.children.push(n);
+      }
+    }
+    addEventListener(type, fn) {
+      let arr = this.listeners.get(type);
+      if (!arr) {
+        arr = [];
+        this.listeners.set(type, arr);
+      }
+      arr.push(fn);
+    }
+    dispatchEvent(type) {
+      for (const fn of this.listeners.get(type) ?? []) fn();
+    }
+  }
+
+  function findByTag(node, tag) {
+    if (node.tagName === tag) return node;
+    for (const ch of node.children) {
+      const found = findByTag(ch, tag);
+      if (found) return found;
+    }
+    return undefined;
+  }
+
+  const prevDocument = globalThis.document;
+  globalThis.document = {
+    createElement: (tag) => new MockElement(tag),
+  };
+
+  try {
+    const container = new MockElement('div');
+    let currentText = 'module a; endmodule';
+    const docA = {
+      uri: 'file:///proj/a.sv',
+      path: '/proj/a.sv',
+      languageId: 'systemverilog',
+      version: 1,
+      isDirty: false,
+      lineCount: 1,
+    };
+    const docB = {
+      uri: 'file:///proj/b.sv',
+      path: '/proj/b.sv',
+      languageId: 'systemverilog',
+      version: 1,
+      isDirty: false,
+      lineCount: 1,
+    };
+
+    const callbacks = {
+      onSelectDoc() {},
+      onEditDoc(_uri, text) {
+        currentText = text;
+        renderFallbackEditorPanel(
+          container,
+          {
+            activeDoc: { ...docA, version: 2, isDirty: true },
+            activeText: currentText,
+            openDocs: [{ ...docA, version: 2, isDirty: true }, docB],
+            diagnostics: [],
+            decorations: [],
+          },
+          callbacks,
+        );
+      },
+      onSaveDoc() {},
+      onCloseDoc() {},
+      onJumpUpstream() {},
+    };
+
+    renderFallbackEditorPanel(
+      container,
+      {
+        activeDoc: docA,
+        activeText: currentText,
+        openDocs: [docA, docB],
+        diagnostics: [],
+        decorations: [],
+      },
+      callbacks,
+    );
+
+    const textareaBefore = findByTag(container, 'TEXTAREA');
+    assert.ok(textareaBefore, 'fallback editor must mount a textarea');
+    assert.equal(textareaBefore.value, 'module a; endmodule');
+    const setsAfterInitial = textareaBefore.valueSetterCount;
+
+    // Simulate user typing into the textarea (mutates _value directly like browser input, then fires input).
+    textareaBefore._value = 'module a; // 中文输入\nendmodule';
+    textareaBefore.dispatchEvent('input');
+
+    const textareaAfter = findByTag(container, 'TEXTAREA');
+    assert.equal(
+      textareaAfter,
+      textareaBefore,
+      'typing rerender must preserve the exact same textarea DOM node',
+    );
+    assert.equal(
+      textareaAfter.valueSetterCount,
+      setsAfterInitial,
+      'rerender matching current textarea.value must not reassign value (preserves cursor & IME)',
+    );
+
+    // Switching tabs updates textarea.value in place while still preserving the same textarea node.
+    renderFallbackEditorPanel(
+      container,
+      {
+        activeDoc: docB,
+        activeText: 'module b; endmodule',
+        openDocs: [docA, docB],
+        diagnostics: [],
+        decorations: [],
+      },
+      callbacks,
+    );
+    assert.equal(findByTag(container, 'TEXTAREA'), textareaBefore);
+    assert.equal(textareaBefore.value, 'module b; endmodule');
+  } finally {
+    globalThis.document = prevDocument;
+  }
+});
+
+test('saveDocument keeps document dirty and reports written snapshot if buffer changes mid-save', async () => {
+  const files = new Map([['/proj/race.sv', 'module race; // v0\nendmodule\n']]);
+  const env = createMockKernelForEditor(files);
+  await env.init();
+
+  const pendingWrites = [];
+  const writtenSnapshots = [];
+  const dirtyEvents = [];
+  env.root.on('editor/bufferDirty', (ev) => dirtyEvents.push(ev));
+
+  const didSaves = [];
+  env.root.lsp.registerLanguageServer({
+    id: 'mock-sv-save',
+    languageIds: ['systemverilog'],
+    request: async () => undefined,
+    notify: (method, params) => {
+      if (method === 'textDocument/didSave') didSaves.push(params);
+    },
+  });
+
+  const editorFiber = env.root.use(VEditEditorService, {
+    openPanelOnStart: false,
+    fsIo: {
+      readText: async (p) => {
+        const clean = p.replace(/^file:\/\//, '');
+        return { path: clean, uri: `file://${clean}`, text: files.get(clean) };
+      },
+      writeText: (p, text) =>
+        new Promise((resolve) => {
+          const clean = p.replace(/^file:\/\//, '');
+          pendingWrites.push(() => {
+            files.set(clean, text);
+            writtenSnapshots.push(text);
+            resolve({ path: clean, uri: `file://${clean}` });
+          });
+        }),
+    },
+  });
+  await editorFiber;
+
+  await env.root.editor.openFile('/proj/race.sv');
+  env.root.editor.updateBuffer('/proj/race.sv', 'module race; // v1\nendmodule\n');
+
+  // Start async save of v1, then immediately edit buffer to v2 before write completes.
+  const save1Promise = env.root.editor.saveDocument('/proj/race.sv');
+  assert.equal(pendingWrites.length, 1);
+  env.root.editor.updateBuffer('/proj/race.sv', 'module race; // v2\nendmodule\n');
+
+  // Complete the in-flight write of v1.
+  pendingWrites.shift()();
+  const stateAfterSave1 = await save1Promise;
+
+  assert.deepEqual(writtenSnapshots, ['module race; // v1\nendmodule\n']);
+  assert.equal(stateAfterSave1.isDirty, true, 'newer in-memory edit v2 must stay dirty after v1 save completes');
+  assert.equal(env.root.editor.getOpenDocuments()[0].isDirty, true);
+  assert.equal(didSaves.length, 1);
+  assert.equal(didSaves[0].text, 'module race; // v1\nendmodule\n');
+  assert.equal(dirtyEvents.at(-1)?.isDirty, true);
+
+  // Saving again writes v2 and clears dirty flag.
+  const save2Promise = env.root.editor.saveDocument('/proj/race.sv');
+  pendingWrites.shift()();
+  const stateAfterSave2 = await save2Promise;
+  assert.equal(stateAfterSave2.isDirty, false);
+  assert.equal(files.get('/proj/race.sv'), 'module race; // v2\nendmodule\n');
+
+  await editorFiber.dispose();
   await env.root.fiber.dispose();
 });

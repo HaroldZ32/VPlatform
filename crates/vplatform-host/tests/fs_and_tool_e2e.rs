@@ -67,7 +67,12 @@ fn host_fs_atomic_roundtrip_and_tool_resolve_precedence() {
     assert_eq!(read_res["result"]["text"], initial);
     assert_eq!(read_res["result"]["lineCount"], 4);
 
-    // 2. Atomic write updated content and re-read via file:// URI.
+    // 2. Atomic write updated content and re-read via file:// URI, preserving executable/private modes.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&sv_file, fs::Permissions::from_mode(0o750)).expect("chmod 0750");
+    }
     let updated = "// 中文注释：已修改\nmodule alu(input logic a, output logic y);\n  assign y = ~a;\nendmodule\n";
     let write_res = send_req(
         &mut writer,
@@ -80,6 +85,15 @@ fn host_fs_atomic_roundtrip_and_tool_resolve_precedence() {
         }),
     );
     assert_eq!(write_res["result"]["ok"], true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&sv_file).expect("stat").permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o750,
+            "atomic save must preserve existing Unix file permissions"
+        );
+    }
 
     let read2 = send_req(
         &mut writer,

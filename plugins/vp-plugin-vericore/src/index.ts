@@ -494,6 +494,21 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
   });
 
   // 7. PatchSandboxVerifier (non-destructive in-memory candidate patch check).
+  const errorIdentityCounts = (items: ReadonlyArray<RawVeriCoreEvaluatedFinding>): Map<string, number> => {
+    const counts = new Map<string, number>();
+    for (const item of items) {
+      if (item.waived_by) continue;
+      if ((item.finding.severity ?? '').toLowerCase() !== 'error') continue;
+      const f = item.finding;
+      const fp = f.ast_fingerprint?.trim() ?? '';
+      const key = fp
+        ? `${f.rule_id}|${f.hier_path ?? ''}|${fp}|${f.span.file}|${f.message}`
+        : `${f.rule_id}|${f.hier_path ?? ''}|${f.span.file}:${f.span.start_line}:${f.span.start_col}|${f.message}`;
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    return counts;
+  };
+
   ctx.ai.registerPatchSandboxVerifier({
     id: PROVIDER_ID,
     displayName: 'CI-VeriCore Sandbox',
@@ -514,51 +529,64 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
         Record<string, unknown>,
         { items?: RawVeriCoreEvaluatedFinding[]; revision?: number }
       >('vericore/analysis/getDiagnostics', { include_waived: false, offset: 0, limit: 2000 });
-      const beforeErrors = (before.items ?? []).filter(
-        (i) => (i.finding.severity ?? '').toLowerCase() === 'error',
-      ).length;
+      const beforeErrorCounts = errorIdentityCounts(before.items ?? []);
 
-      let originalText: string | undefined;
-      try {
-        const readRes = await ctx.transport.request<{ path: string }, { text: string }>(
-          'host/fs.readText',
-          { path: uri },
-        );
-        originalText = readRes.text;
-      } catch {
-        // Proceed without disk restore if file is unsaved.
+      // Capture the live open editor buffer FIRST (preserving unsaved edits); fall back to disk.
+      let originalText: string | undefined = ctx.get('editor')?.getDocumentText(uri);
+      if (originalText === undefined) {
+        try {
+          const readRes = await ctx.transport.request<{ path: string }, { text: string }>(
+            'host/fs.readText',
+            { path: uri },
+          );
+          originalText = readRes.text;
+        } catch {
+          // Proceed without restore if file is neither open nor on disk.
+        }
       }
 
+      let after: { items?: RawVeriCoreEvaluatedFinding[]; revision?: number };
+      const patchVersion = Date.now();
       d.notify('textDocument/didChange', {
-        textDocument: { uri, version: Date.now() },
+        textDocument: { uri, version: patchVersion },
         contentChanges: [{ text: proposedText }],
       });
-
-      const after = await d.request<
-        Record<string, unknown>,
-        { items?: RawVeriCoreEvaluatedFinding[]; revision?: number }
-      >('vericore/analysis/getDiagnostics', { include_waived: false, offset: 0, limit: 2000 });
-
-      if (originalText !== undefined) {
-        d.notify('textDocument/didChange', {
-          textDocument: { uri, version: Date.now() + 1 },
-          contentChanges: [{ text: originalText }],
-        });
+      try {
+        after = await d.request<
+          Record<string, unknown>,
+          { items?: RawVeriCoreEvaluatedFinding[]; revision?: number }
+        >('vericore/analysis/getDiagnostics', { include_waived: false, offset: 0, limit: 2000 });
+      } finally {
+        if (originalText !== undefined) {
+          d.notify('textDocument/didChange', {
+            textDocument: { uri, version: patchVersion + 1 },
+            contentChanges: [{ text: originalText }],
+          });
+        }
       }
 
       const afterItems = after.items ?? [];
-      const afterErrors = afterItems.filter(
-        (i) => (i.finding.severity ?? '').toLowerCase() === 'error',
-      ).length;
-      const remainingRules = new Set(afterItems.map((i) => i.finding.rule_id));
+      const afterErrorCounts = errorIdentityCounts(afterItems);
+      let newErrorCount = 0;
+      for (const [key, afterCount] of afterErrorCounts) {
+        const prevCount = beforeErrorCounts.get(key) ?? 0;
+        if (afterCount > prevCount) {
+          newErrorCount += afterCount - prevCount;
+        }
+      }
+
+      const remainingRules = new Set(
+        afterItems.filter((i) => !i.waived_by).map((i) => i.finding.rule_id),
+      );
       const resolvedRuleIds = (targetRuleIds ?? []).filter((r) => !remainingRules.has(r));
-      const newErrorCount = Math.max(0, afterErrors - beforeErrors);
 
       return {
         verifierId: PROVIDER_ID,
         verifierName: 'CI-VeriCore Sandbox',
         revision: after.revision ?? lastRevision,
-        passed: newErrorCount === 0 && (targetRuleIds ? resolvedRuleIds.length === targetRuleIds.length : true),
+        passed:
+          newErrorCount === 0 &&
+          (targetRuleIds ? resolvedRuleIds.length === targetRuleIds.length : true),
         resolvedRuleIds,
         newErrorCount,
       };

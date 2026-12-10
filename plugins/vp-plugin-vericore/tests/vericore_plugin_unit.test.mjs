@@ -3,11 +3,17 @@ import test from 'node:test';
 import { Context, Service } from 'cordis';
 import VeriCorePlugin from '../web/index.mjs';
 
-function buildMinimalKernel({ toolAvailable = true } = {}) {
+function buildMinimalKernel({
+  toolAvailable = true,
+  editorBuffers = undefined,
+  onGetDiagnostics = undefined,
+} = {}) {
   const root = new Context();
   const daemonCalls = [];
+  const transportCalls = [];
   const notifHandlers = new Map();
   let stopped = false;
+  let diagCallCount = 0;
 
   const lspServers = new Map();
   const diagProviders = new Map();
@@ -44,6 +50,7 @@ function buildMinimalKernel({ toolAvailable = true } = {}) {
       this.mode = 'mock';
     }
     async request(method, params) {
+      transportCalls.push({ method, params });
       if (method === 'host/tool.resolve') {
         if (!toolAvailable) {
           return { available: false, source: 'missing', resolved_path: null, note: 'not installed' };
@@ -106,6 +113,10 @@ function buildMinimalKernel({ toolAvailable = true } = {}) {
             return { ok: true, active_findings: 0, waived_findings: 1 };
           }
           if (method === 'vericore/analysis/getDiagnostics') {
+            diagCallCount += 1;
+            if (onGetDiagnostics) {
+              return onGetDiagnostics(diagCallCount, params);
+            }
             return {
               total: 1,
               revision: 2,
@@ -330,9 +341,19 @@ function buildMinimalKernel({ toolAvailable = true } = {}) {
     }
   }
 
+  class MockEditor extends Service {
+    constructor(ctx) {
+      super(ctx, 'editor');
+    }
+    getDocumentText(uri) {
+      return editorBuffers?.get(uri);
+    }
+  }
+
   return {
     root,
     daemonCalls,
+    transportCalls,
     lspServers,
     diagProviders,
     waiverProviders,
@@ -350,6 +371,9 @@ function buildMinimalKernel({ toolAvailable = true } = {}) {
       await root.use(MockWaiver);
       await root.use(MockSchematic);
       await root.use(MockAi);
+      if (editorBuffers) {
+        await root.use(MockEditor);
+      }
     },
   };
 }
@@ -369,6 +393,120 @@ test('vp-plugin-vericore degrades cleanly with 0 errors when vericore-cli binary
   const diagPage = await env.root.diagnostics.queryDiagnostics({ offset: 0, limit: 10 });
   assert.equal(diagPage.total, 0);
   assert.equal(env.daemonCalls.length, 0);
+
+  await fiber.dispose();
+  await env.root.fiber.dispose();
+});
+
+test('verifyPatch restores live unsaved editor buffer (even on error) and detects error-for-error regressions', async () => {
+  const uri = 'file:///proj/soc/rtl/alu.sv';
+  const liveUnsavedText = 'module alu; // UNSAVED LIVE EDIT\nendmodule\n';
+  const candidateText = 'module alu; // CANDIDATE PATCH\nendmodule\n';
+
+  const mkFinding = (ruleId, fp, line, msg) => ({
+    finding: {
+      rule_id: ruleId,
+      rule_name: ruleId,
+      tier: 'L1',
+      severity: 'Error',
+      message: msg,
+      span: {
+        file: '/proj/soc/rtl/alu.sv',
+        start_line: line,
+        start_col: 1,
+        end_line: line,
+        end_col: 10,
+      },
+      hier_path: 'soc_top.u_alu',
+      ast_fingerprint: fp,
+    },
+    waived_by: null,
+  });
+
+  // Scenario 1: Patch fixes VC-ERR-A (1 error) but introduces brand-new VC-ERR-B (still 1 total error)
+  // -> must report newErrorCount === 1 and passed === false, AND restore liveUnsavedText (not stale disk).
+  let mode = 'swap-error';
+  const env = buildMinimalKernel({
+    toolAvailable: true,
+    editorBuffers: new Map([[uri, liveUnsavedText]]),
+    onGetDiagnostics: (callIdx) => {
+      if (mode === 'swap-error') {
+        if (callIdx === 1) {
+          return { total: 1, revision: 10, items: [mkFinding('VC-ERR-A', 'fp-a', 5, 'undriven a')] };
+        }
+        return { total: 1, revision: 11, items: [mkFinding('VC-ERR-B', 'fp-b', 5, 'width mismatch b')] };
+      }
+      if (mode === 'line-shift-ok') {
+        if (callIdx === 3) {
+          return {
+            total: 2,
+            revision: 12,
+            items: [
+              mkFinding('VC-ERR-A', 'fp-a', 5, 'undriven a'),
+              mkFinding('VC-ERR-C', 'fp-c', 20, 'unrelated pre-existing error'),
+            ],
+          };
+        }
+        return {
+          total: 1,
+          revision: 13,
+          items: [mkFinding('VC-ERR-C', 'fp-c', 21, 'unrelated pre-existing error')],
+        };
+      }
+      if (mode === 'throw-after') {
+        if (callIdx === 5) {
+          return { total: 1, revision: 14, items: [mkFinding('VC-ERR-A', 'fp-a', 5, 'undriven a')] };
+        }
+        throw new Error('daemon busy during verify');
+      }
+      return { total: 0, revision: 15, items: [] };
+    },
+  });
+  await env.init();
+  const fiber = env.root.use(VeriCorePlugin);
+  await fiber;
+  await new Promise((r) => setImmediate(r));
+
+  env.daemonCalls.length = 0;
+  env.transportCalls.length = 0;
+  const swapRes = await env.root.ai.verifyCandidatePatch('systemverilog', uri, candidateText, [
+    'VC-ERR-A',
+  ]);
+  assert.deepEqual(swapRes.resolvedRuleIds, ['VC-ERR-A']);
+  assert.equal(swapRes.newErrorCount, 1, 'replacing Error A with Error B must count as 1 new error');
+  assert.equal(swapRes.passed, false, 'patch introducing a new error must fail verification');
+  assert.equal(
+    env.transportCalls.some((c) => c.method === 'host/fs.readText'),
+    false,
+    'open editor buffer must be preferred over stale disk host/fs.readText',
+  );
+  const didChanges1 = env.daemonCalls.filter(
+    (c) => c.op === 'notify' && c.method === 'textDocument/didChange',
+  );
+  assert.equal(didChanges1.length, 2);
+  assert.equal(didChanges1[0].params.contentChanges[0].text, candidateText);
+  assert.equal(didChanges1[1].params.contentChanges[0].text, liveUnsavedText);
+
+  // Scenario 2: Fixing target VC-ERR-A while unrelated pre-existing Error C shifts by 1 line passes.
+  mode = 'line-shift-ok';
+  const shiftRes = await env.root.ai.verifyCandidatePatch('systemverilog', uri, candidateText, [
+    'VC-ERR-A',
+  ]);
+  assert.equal(shiftRes.newErrorCount, 0);
+  assert.equal(shiftRes.passed, true);
+
+  // Scenario 3: Post-patch getDiagnostics throws -> restore didChange STILL executes in finally.
+  mode = 'throw-after';
+  env.daemonCalls.length = 0;
+  await assert.rejects(
+    () => env.root.ai.verifyCandidatePatch('systemverilog', uri, candidateText, ['VC-ERR-A']),
+    /daemon busy during verify/,
+  );
+  const didChanges3 = env.daemonCalls.filter(
+    (c) => c.op === 'notify' && c.method === 'textDocument/didChange',
+  );
+  assert.equal(didChanges3.length, 2, 'finally block must restore buffer even when post-patch query throws');
+  assert.equal(didChanges3[1].params.contentChanges[0].text, liveUnsavedText);
 
   await fiber.dispose();
   await env.root.fiber.dispose();
@@ -422,5 +560,119 @@ test('vp-plugin-vericore bridges LSP, diagnostics, waiver, hierarchy, schematic,
   assert.equal(env.aiVerifiers.size, 0);
   assert.equal(env.isStopped(), true);
 
+  await env.root.fiber.dispose();
+});
+
+test('verifyPatch restores live unsaved editor buffer (even on error) and detects error-for-error regressions', async () => {
+  const uri = 'file:///proj/soc/rtl/alu.sv';
+  const liveUnsavedText = 'module alu; // UNSAVED LIVE EDIT\nendmodule\n';
+  const candidateText = 'module alu; // CANDIDATE PATCH\nendmodule\n';
+
+  const mkFinding = (ruleId, fp, line, msg) => ({
+    finding: {
+      rule_id: ruleId,
+      rule_name: ruleId,
+      tier: 'L1',
+      severity: 'Error',
+      message: msg,
+      span: {
+        file: '/proj/soc/rtl/alu.sv',
+        start_line: line,
+        start_col: 1,
+        end_line: line,
+        end_col: 10,
+      },
+      hier_path: 'soc_top.u_alu',
+      ast_fingerprint: fp,
+    },
+    waived_by: null,
+  });
+
+  // Scenario 1: Patch fixes VC-ERR-A (1 error) but introduces brand-new VC-ERR-B (still 1 total error)
+  // -> must report newErrorCount === 1 and passed === false, AND restore liveUnsavedText (not stale disk).
+  let mode = 'swap-error';
+  const env = buildMinimalKernel({
+    toolAvailable: true,
+    editorBuffers: new Map([[uri, liveUnsavedText]]),
+    onGetDiagnostics: (callIdx) => {
+      if (mode === 'swap-error') {
+        if (callIdx === 1) {
+          return { total: 1, revision: 10, items: [mkFinding('VC-ERR-A', 'fp-a', 5, 'undriven a')] };
+        }
+        return { total: 1, revision: 11, items: [mkFinding('VC-ERR-B', 'fp-b', 5, 'width mismatch b')] };
+      }
+      if (mode === 'line-shift-ok') {
+        if (callIdx === 3) {
+          return {
+            total: 2,
+            revision: 12,
+            items: [
+              mkFinding('VC-ERR-A', 'fp-a', 5, 'undriven a'),
+              mkFinding('VC-ERR-C', 'fp-c', 20, 'unrelated pre-existing error'),
+            ],
+          };
+        }
+        return {
+          total: 1,
+          revision: 13,
+          items: [mkFinding('VC-ERR-C', 'fp-c', 21, 'unrelated pre-existing error')],
+        };
+      }
+      if (mode === 'throw-after') {
+        if (callIdx === 5) {
+          return { total: 1, revision: 14, items: [mkFinding('VC-ERR-A', 'fp-a', 5, 'undriven a')] };
+        }
+        throw new Error('daemon busy during verify');
+      }
+      return { total: 0, revision: 15, items: [] };
+    },
+  });
+  await env.init();
+  const fiber = env.root.use(VeriCorePlugin);
+  await fiber;
+  await new Promise((r) => setImmediate(r));
+
+  env.daemonCalls.length = 0;
+  env.transportCalls.length = 0;
+  const swapRes = await env.root.ai.verifyCandidatePatch('systemverilog', uri, candidateText, [
+    'VC-ERR-A',
+  ]);
+  assert.deepEqual(swapRes.resolvedRuleIds, ['VC-ERR-A']);
+  assert.equal(swapRes.newErrorCount, 1, 'replacing Error A with Error B must count as 1 new error');
+  assert.equal(swapRes.passed, false, 'patch introducing a new error must fail verification');
+  assert.equal(
+    env.transportCalls.some((c) => c.method === 'host/fs.readText'),
+    false,
+    'open editor buffer must be preferred over stale disk host/fs.readText',
+  );
+  const didChanges1 = env.daemonCalls.filter(
+    (c) => c.op === 'notify' && c.method === 'textDocument/didChange',
+  );
+  assert.equal(didChanges1.length, 2);
+  assert.equal(didChanges1[0].params.contentChanges[0].text, candidateText);
+  assert.equal(didChanges1[1].params.contentChanges[0].text, liveUnsavedText);
+
+  // Scenario 2: Fixing target VC-ERR-A while unrelated pre-existing Error C shifts by 1 line passes.
+  mode = 'line-shift-ok';
+  const shiftRes = await env.root.ai.verifyCandidatePatch('systemverilog', uri, candidateText, [
+    'VC-ERR-A',
+  ]);
+  assert.equal(shiftRes.newErrorCount, 0);
+  assert.equal(shiftRes.passed, true);
+
+  // Scenario 3: Post-patch getDiagnostics throws -> restore didChange STILL executes in finally.
+  mode = 'throw-after';
+  env.daemonCalls.length = 0;
+  await assert.rejects(
+    () => env.root.ai.verifyCandidatePatch('systemverilog', uri, candidateText, ['VC-ERR-A']),
+    /daemon busy during verify/,
+  );
+  const didChanges3 = env.daemonCalls.filter(
+    (c) => c.op === 'notify' && c.method === 'textDocument/didChange',
+  );
+  assert.equal(didChanges3.length, 2, 'finally block must restore buffer even when post-patch query throws');
+  assert.equal(didChanges3[1].params.contentChanges[0].text, liveUnsavedText);
+
+  await fiber.dispose();
   await env.root.fiber.dispose();
 });

@@ -56,6 +56,7 @@ interface InternalDoc {
   languageId: string;
   text: string;
   savedText: string;
+  lastSavedVersion: number;
   lines: string[];
   version: number;
   activeRange?: LspRange0Based;
@@ -266,6 +267,7 @@ export class VEditEditorService extends Service implements EditorService {
       languageId,
       text: loaded.text,
       savedText: loaded.text,
+      lastSavedVersion: 1,
       lines: splitLines(loaded.text),
       version: 1,
       pendingLspSync: false,
@@ -362,13 +364,22 @@ export class VEditEditorService extends Service implements EditorService {
     // Always flush any debounced didChange BEFORE saving so LSP sees latest buffer version.
     this.flushPendingDidChange(doc);
 
-    await this.getFsIo().writeText(doc.path, doc.text);
-    doc.savedText = doc.text;
+    // Snapshot the exact text and version being written so concurrent edits during async I/O stay dirty.
+    const textWritten = doc.text;
+    const versionWritten = doc.version;
+    await this.getFsIo().writeText(doc.path, textWritten);
+    if (this.disposed || this.docs.get(uri) !== doc) {
+      return this.toState(doc);
+    }
+    if (versionWritten >= doc.lastSavedVersion) {
+      doc.lastSavedVersion = versionWritten;
+      doc.savedText = textWritten;
+    }
 
     const lsp = this.ctx.get('lsp');
     lsp?.notify(doc.languageId, 'textDocument/didSave', {
       textDocument: { uri: doc.uri },
-      text: doc.text,
+      text: textWritten,
     });
 
     const state = this.toState(doc);
@@ -376,7 +387,7 @@ export class VEditEditorService extends Service implements EditorService {
       uri: doc.uri,
       languageId: doc.languageId,
       version: doc.version,
-      isDirty: false,
+      isDirty: state.isDirty,
     });
     this.rerender();
     return state;
