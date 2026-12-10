@@ -1,0 +1,136 @@
+name: Release
+
+# Triggered on annotated SemVer tags (`v*`) on `main`, or manual `workflow_dispatch`
+# (with `dry_run: true` for pre-tag rehearsal on `release/<ver>` branches).
+# Runs all workspace gates fail-closed, assembles reproducible FUSE-free portable
+# Linux runtime + external plugin SDK tarballs + SHA256SUMS, executes clean-room
+# dual-host container verification (CentOS 7.9 + Ubuntu 24.04), and publishes the
+# GitHub Release with attached artifacts.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build and verify release artifacts without publishing a GitHub Release"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: "release-${{ github.ref }}"
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    name: Gate, Package, Verify & Publish Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - name: Checkout full history (SOURCE_DATE_EPOCH reproducibility)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify SemVer tag matches Cargo.toml & package.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo_ver="$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)"
+          pkg_ver="$(node -e "import fs from 'node:fs'; console.log(JSON.parse(fs.readFileSync('./package.json', 'utf8')).version)")"
+          echo "Cargo.toml version=${cargo_ver}"
+          echo "package.json version=${pkg_ver}"
+          if [[ "${cargo_ver}" != "${pkg_ver}" ]]; then
+            echo "error: version mismatch between Cargo.toml (${cargo_ver}) and package.json (${pkg_ver})" >&2
+            exit 1
+          fi
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            tag_ver="${GITHUB_REF_NAME#v}"
+            if [[ "${tag_ver}" != "${cargo_ver}" ]]; then
+              echo "error: tag ${GITHUB_REF_NAME} does not match manifest version ${cargo_ver}" >&2
+              exit 1
+            fi
+          fi
+          echo "RELEASE_VERSION=${cargo_ver}" >> "$GITHUB_ENV"
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.0
+          components: rustfmt, clippy
+
+      - name: Install system build tools (mold, zstd)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mold zstd
+
+      - name: Install cargo-deny and cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny,cargo-nextest
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12.16.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+
+      - name: Restore Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install JS workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run full release gate suite (fail-closed)
+        run: bash scripts/gates.sh --job all
+
+      - name: Run dual-host container acceptance matrix (CentOS 7.9 + Ubuntu 24.04)
+        run: bash packaging/runtime/hostmatrix.sh
+
+      - name: Collect release artifacts & SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-dist
+          cp "packaging/runtime/out/vplatform-${RELEASE_VERSION}-linux-x86_64.tar.zst" release-dist/
+          cp "packaging/runtime/out/vplatform-sdk-${RELEASE_VERSION}.tar.gz" release-dist/
+          cp "packaging/runtime/out/SHA256SUMS" release-dist/
+          ( cd release-dist && sha256sum -c SHA256SUMS )
+          ls -lh release-dist/
+
+      - name: Upload release verification evidence artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: "release-evidence-${{ env.RELEASE_VERSION }}"
+          path: |
+            packaging/runtime/out/evidence/
+            release-dist/SHA256SUMS
+          if-no-files-found: warn
+
+      - name: Publish GitHub Release
+        if: ${{ github.ref_type == 'tag' && inputs.dry_run != true }}
+        uses: softprops/action-gh-release@v2
+        with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: |
+            release-dist/vplatform-*-linux-x86_64.tar.zst
+            release-dist/vplatform-sdk-*.tar.gz
+            release-dist/SHA256SUMS
+          fail_on_unmatched_files: true
+          generate_release_notes: true

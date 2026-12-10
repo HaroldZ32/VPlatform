@@ -1,0 +1,669 @@
+import { Context, Service } from 'cordis';
+import type {
+  ActiveInstanceContext,
+  AiHarnessService,
+  CommandRegistration,
+  CommandService,
+  ConeSubgraph,
+  DaemonHandle,
+  DaemonLaunchSpec,
+  DaemonSupervisorService,
+  DiagnosticPageQuery,
+  DiagnosticProvider,
+  DiagnosticService,
+  Dispose,
+  EvaluatedDiagnostic,
+  HierarchyNodeSummary,
+  HierarchyProvider,
+  HierarchyService,
+  HostTransport,
+  LspRouterService,
+  LspServerRegistration,
+  PatchSandboxVerifier,
+  PatchVerificationBadge,
+  RootCauseCluster,
+  SchematicDataProvider,
+  SchematicService,
+  SourceMapProvider,
+  SourceMapService,
+  SourceSpan1Based,
+  TargetSnapshot,
+  TaskCompletion,
+  TaskService,
+  TaskSpawnSpec,
+  ToolchainStatusItem,
+  TraceJumpSpec,
+  UpstreamSourceMapping,
+  WaiverProvider,
+  WaiverService,
+  WaveformProvider,
+  WaveformService,
+  WorkspaceService,
+} from '@vplatform/contracts';
+
+/**
+ * Registers a cleanup function onto the calling plugin's Cordis Fiber context (LIFO auto-disposal)
+ * AND returns a manual `Dispose` function.
+ */
+function trackEffect(ctx: Context, cleanup: () => void): Dispose {
+  let disposed = false;
+  const runOnce = () => {
+    if (disposed) return;
+    disposed = true;
+    cleanup();
+  };
+  const cancelEffect = ctx.effect(() => runOnce);
+  return () => {
+    runOnce();
+    cancelEffect();
+  };
+}
+
+// ---------------- Contract 0: Transport & Daemon ----------------
+
+export class TransportService extends Service implements HostTransport {
+  readonly mode: HostTransport['mode'];
+  private readonly inner: HostTransport;
+
+  constructor(ctx: Context, inner: HostTransport) {
+    super(ctx, 'transport');
+    this.inner = inner;
+    this.mode = inner.mode;
+  }
+
+  request<TParams, TResult>(method: string, params: TParams): Promise<TResult> {
+    return this.inner.request(method, params);
+  }
+
+  notify<TParams>(method: string, params: TParams): void {
+    this.inner.notify(method, params);
+  }
+
+  onNotification<TParams>(method: string, handler: (params: TParams) => void): Dispose {
+    const off = this.inner.onNotification(method, handler);
+    return trackEffect(this.ctx, off);
+  }
+
+  openBinaryStream(
+    streamId: number,
+    onChunk: (payload: Uint8Array, flags: number) => void,
+  ): { write(data: Uint8Array, flags?: number): void; close(): void } {
+    const handle = this.inner.openBinaryStream(streamId, onChunk);
+    const untrack = trackEffect(this.ctx, () => handle.close());
+    return {
+      write: (data, flags) => handle.write(data, flags),
+      close: () => untrack(),
+    };
+  }
+}
+
+export class DaemonClientService extends Service implements DaemonSupervisorService {
+  constructor(ctx: Context) {
+    super(ctx, 'daemon');
+  }
+
+  private getTransport(): HostTransport {
+    const transport = this.ctx.get('transport');
+    if (!transport) {
+      throw new Error('transport service unavailable');
+    }
+    return transport;
+  }
+
+  async ensureStarted(spec: DaemonLaunchSpec): Promise<DaemonHandle> {
+    const transport = this.getTransport();
+    const started = await transport.request<
+      Record<string, unknown>,
+      { daemon_id: string; pid: number; socket_path?: string }
+    >('host/daemon.ensureStarted', {
+      daemon_id: spec.daemonId,
+      plugin_id: spec.pluginId,
+      command: spec.command,
+      args: spec.args,
+      cwd: spec.cwd,
+      env_mode: spec.envMode,
+      extra_env: spec.extraEnv,
+      transport: spec.transport,
+      framing: spec.framing,
+    });
+
+    const callerCtx = this.ctx;
+    return {
+      daemonId: started.daemon_id,
+      pid: started.pid,
+      socketPath: started.socket_path,
+      request: <TParams, TResult>(method: string, params: TParams) =>
+        transport.request<unknown, TResult>('host/daemon.request', {
+          daemon_id: started.daemon_id,
+          method,
+          params,
+        }),
+      notify: <TParams>(method: string, params: TParams) => {
+        void transport.request('host/daemon.notify', {
+          daemon_id: started.daemon_id,
+          method,
+          params,
+        });
+      },
+      onNotification: <TParams>(method: string, handler: (params: TParams) => void): Dispose => {
+        const off = transport.onNotification<{
+          daemon_id: string;
+          method: string;
+          params: TParams;
+        }>('host/daemon.notification', (ev) => {
+          if (ev.daemon_id === started.daemon_id && ev.method === method) {
+            handler(ev.params);
+          }
+        });
+        return trackEffect(callerCtx, off);
+      },
+      stop: async () => {
+        await transport.request('host/daemon.stop', { daemon_id: started.daemon_id });
+      },
+    };
+  }
+
+  async getStatus(daemonId: string): Promise<'stopped' | 'starting' | 'running' | 'degraded'> {
+    const res = await this.getTransport().request<
+      { daemon_id: string },
+      { status: 'stopped' | 'starting' | 'running' | 'degraded' }
+    >('host/daemon.status', { daemon_id: daemonId });
+    return res.status;
+  }
+
+  async stop(daemonId: string): Promise<void> {
+    await this.getTransport().request('host/daemon.stop', { daemon_id: daemonId });
+  }
+}
+
+// ---------------- Contract 1: Workspace ----------------
+
+export class WorkspaceClientService extends Service implements WorkspaceService {
+  private activeSnapshot: TargetSnapshot | undefined;
+  private readonly statusProviders = new Map<string, () => Promise<ToolchainStatusItem[]>>();
+
+  constructor(ctx: Context) {
+    super(ctx, 'workspace');
+  }
+
+  getActiveSnapshot(): TargetSnapshot | undefined {
+    return this.activeSnapshot;
+  }
+
+  setActiveSnapshot(snapshot: TargetSnapshot): void {
+    this.activeSnapshot = snapshot;
+    this.ctx[Context.root].emit('workspace/snapshotChanged', snapshot);
+  }
+
+  async switchTarget(targetName: string): Promise<TargetSnapshot> {
+    if (!this.activeSnapshot) {
+      throw new Error(`No active workspace loaded when switching to target '${targetName}'`);
+    }
+    const updated: TargetSnapshot = { ...this.activeSnapshot, targetName };
+    this.setActiveSnapshot(updated);
+    return updated;
+  }
+
+  async reload(): Promise<TargetSnapshot> {
+    if (!this.activeSnapshot) {
+      throw new Error('No active workspace loaded to reload');
+    }
+    this.ctx[Context.root].emit('workspace/snapshotChanged', this.activeSnapshot);
+    return this.activeSnapshot;
+  }
+
+  async updateVariables(vars: Record<string, string>): Promise<TargetSnapshot> {
+    if (!this.activeSnapshot) {
+      throw new Error('No active workspace loaded to update variables');
+    }
+    const updated: TargetSnapshot = {
+      ...this.activeSnapshot,
+      variables: { ...this.activeSnapshot.variables, ...vars },
+    };
+    this.setActiveSnapshot(updated);
+    return updated;
+  }
+
+  registerToolchainStatusProvider(
+    providerId: string,
+    provider: () => Promise<ToolchainStatusItem[]>,
+  ): Dispose {
+    this.statusProviders.set(providerId, provider);
+    return trackEffect(this.ctx, () => {
+      if (this.statusProviders.get(providerId) === provider) {
+        this.statusProviders.delete(providerId);
+      }
+    });
+  }
+
+  async getAllToolchainStatuses(): Promise<ToolchainStatusItem[]> {
+    const results: ToolchainStatusItem[] = [];
+    for (const provider of this.statusProviders.values()) {
+      results.push(...(await provider()));
+    }
+    return results;
+  }
+}
+
+// ---------------- Contract 2: Multi-LSP, SourceMap & Hierarchy ----------------
+
+export class LspRouterKernelService extends Service implements LspRouterService {
+  private readonly servers = new Map<string, LspServerRegistration>();
+
+  constructor(ctx: Context) {
+    super(ctx, 'lsp');
+  }
+
+  registerLanguageServer(reg: LspServerRegistration): Dispose {
+    this.servers.set(reg.id, reg);
+    return trackEffect(this.ctx, () => {
+      if (this.servers.get(reg.id) === reg) {
+        this.servers.delete(reg.id);
+      }
+    });
+  }
+
+  getActiveServer(languageId: string): LspServerRegistration | undefined {
+    let best: LspServerRegistration | undefined;
+    for (const reg of this.servers.values()) {
+      if (!reg.languageIds.includes(languageId)) continue;
+      if (!best || (reg.priority ?? 0) > (best.priority ?? 0)) {
+        best = reg;
+      }
+    }
+    return best;
+  }
+
+  listServers(): ReadonlyArray<LspServerRegistration> {
+    return Array.from(this.servers.values());
+  }
+
+  async request<TParams, TResult>(
+    languageId: string,
+    method: string,
+    params: TParams,
+  ): Promise<TResult | undefined> {
+    const server = this.getActiveServer(languageId);
+    if (!server) return undefined;
+    return server.request<TParams, TResult>(method, params);
+  }
+
+  notify<TParams>(languageId: string, method: string, params: TParams): void {
+    const server = this.getActiveServer(languageId);
+    if (!server) return;
+    server.notify(method, params);
+  }
+}
+
+export class SourceMapKernelService extends Service implements SourceMapService {
+  private readonly providers = new Map<string, SourceMapProvider>();
+
+  constructor(ctx: Context) {
+    super(ctx, 'sourcemap');
+  }
+
+  registerProvider(provider: SourceMapProvider): Dispose {
+    this.providers.set(provider.id, provider);
+    return trackEffect(this.ctx, () => {
+      if (this.providers.get(provider.id) === provider) {
+        this.providers.delete(provider.id);
+      }
+    });
+  }
+
+  async resolveUpstream(generated: SourceSpan1Based): Promise<UpstreamSourceMapping | undefined> {
+    for (const p of this.providers.values()) {
+      if (!p.supportsGeneratedFile(generated.file)) continue;
+      const mapped = await p.mapToUpstream(generated);
+      if (mapped) return mapped;
+    }
+    return undefined;
+  }
+
+  async resolveGenerated(upstream: SourceSpan1Based): Promise<UpstreamSourceMapping[]> {
+    const out: UpstreamSourceMapping[] = [];
+    for (const p of this.providers.values()) {
+      if (p.mapToGenerated) {
+        out.push(...(await p.mapToGenerated(upstream)));
+      }
+    }
+    return out;
+  }
+}
+
+export class HierarchyKernelService extends Service implements HierarchyService {
+  private readonly providers = new Map<string, HierarchyProvider>();
+  private activeInstance: ActiveInstanceContext | undefined;
+
+  constructor(ctx: Context) {
+    super(ctx, 'hierarchy');
+  }
+
+  registerProvider(provider: HierarchyProvider): Dispose {
+    this.providers.set(provider.id, provider);
+    return trackEffect(this.ctx, () => {
+      if (this.providers.get(provider.id) === provider) {
+        this.providers.delete(provider.id);
+      }
+    });
+  }
+
+  async getTree(rootFilter?: string): Promise<HierarchyNodeSummary[]> {
+    const sorted = Array.from(this.providers.values()).sort(
+      (a, b) => (b.priority ?? 0) - (a.priority ?? 0),
+    );
+    const primary = sorted[0];
+    if (!primary) return [];
+    return primary.getTree(rootFilter);
+  }
+
+  getActiveInstance(): ActiveInstanceContext | undefined {
+    return this.activeInstance;
+  }
+
+  setActiveInstance(instanceCtx: ActiveInstanceContext): void {
+    this.activeInstance = instanceCtx;
+    this.ctx[Context.root].emit('hierarchy/activeInstanceChanged', instanceCtx);
+  }
+}
+
+// ---------------- Contract 3: Diagnostics & Waiver ----------------
+
+export class DiagnosticKernelService extends Service implements DiagnosticService {
+  private readonly providers = new Map<string, DiagnosticProvider>();
+
+  constructor(ctx: Context) {
+    super(ctx, 'diagnostics');
+  }
+
+  registerProvider(provider: DiagnosticProvider): Dispose {
+    this.providers.set(provider.id, provider);
+    return trackEffect(this.ctx, () => {
+      if (this.providers.get(provider.id) === provider) {
+        this.providers.delete(provider.id);
+      }
+    });
+  }
+
+  listProviders(): ReadonlyArray<DiagnosticProvider> {
+    return Array.from(this.providers.values());
+  }
+
+  async queryDiagnostics(
+    query: DiagnosticPageQuery,
+  ): Promise<{ total: number; items: EvaluatedDiagnostic[] }> {
+    const selected = Array.from(this.providers.values()).filter(
+      (p) => !query.providerIds || query.providerIds.includes(p.id),
+    );
+    let total = 0;
+    const items: EvaluatedDiagnostic[] = [];
+    for (const p of selected) {
+      const page = await p.getDiagnostics(query);
+      total += page.total;
+      items.push(...page.items);
+    }
+    return { total, items };
+  }
+
+  async getRootCauseClusters(): Promise<RootCauseCluster[]> {
+    const out: RootCauseCluster[] = [];
+    for (const p of this.providers.values()) {
+      if (p.getRootCauseClusters) {
+        out.push(...(await p.getRootCauseClusters()));
+      }
+    }
+    return out;
+  }
+}
+
+export class WaiverKernelService extends Service implements WaiverService {
+  private readonly providers = new Map<string, WaiverProvider>();
+
+  constructor(ctx: Context) {
+    super(ctx, 'waiver');
+  }
+
+  registerProvider(provider: WaiverProvider): Dispose {
+    this.providers.set(provider.id, provider);
+    return trackEffect(this.ctx, () => {
+      if (this.providers.get(provider.id) === provider) {
+        this.providers.delete(provider.id);
+      }
+    });
+  }
+
+  getProvider(id?: string): WaiverProvider | undefined {
+    if (id) return this.providers.get(id);
+    return this.providers.values().next().value;
+  }
+
+  listProviders(): ReadonlyArray<WaiverProvider> {
+    return Array.from(this.providers.values());
+  }
+}
+
+// ---------------- Contract 4 & 5: Schematic & Waveform ----------------
+
+export class SchematicKernelService extends Service implements SchematicService {
+  private readonly providers = new Map<string, SchematicDataProvider>();
+  private lastAnnotations: { timePs: bigint; values: ReadonlyMap<string, string> } | undefined;
+
+  constructor(ctx: Context) {
+    super(ctx, 'schematic');
+  }
+
+  registerDataProvider(provider: SchematicDataProvider): Dispose {
+    this.providers.set(provider.id, provider);
+    return trackEffect(this.ctx, () => {
+      if (this.providers.get(provider.id) === provider) {
+        this.providers.delete(provider.id);
+      }
+    });
+  }
+
+  listDataProviders(): ReadonlyArray<SchematicDataProvider> {
+    return Array.from(this.providers.values());
+  }
+
+  async openConeForDiagnostic(
+    providerId: string,
+    diagnosticId: string,
+  ): Promise<ConeSubgraph | undefined> {
+    const p = this.providers.get(providerId);
+    if (!p?.getConeForDiagnostic) return undefined;
+    return p.getConeForDiagnostic(diagnosticId);
+  }
+
+  async openModuleBlock(moduleName: string): Promise<ConeSubgraph | undefined> {
+    for (const p of this.providers.values()) {
+      if (p.getModuleBlockGraph) {
+        return p.getModuleBlockGraph(moduleName);
+      }
+    }
+    return undefined;
+  }
+
+  annotateLiveValues(timePs: bigint, valuesByHierPath: ReadonlyMap<string, string>): void {
+    this.lastAnnotations = { timePs, values: valuesByHierPath };
+  }
+
+  getLastAnnotations(): { timePs: bigint; values: ReadonlyMap<string, string> } | undefined {
+    return this.lastAnnotations;
+  }
+}
+
+export class WaveformKernelService extends Service implements WaveformService {
+  private readonly providers = new Map<string, WaveformProvider>();
+
+  constructor(ctx: Context) {
+    super(ctx, 'waveform');
+  }
+
+  registerProvider(provider: WaveformProvider): Dispose {
+    this.providers.set(provider.id, provider);
+    return trackEffect(this.ctx, () => {
+      if (this.providers.get(provider.id) === provider) {
+        this.providers.delete(provider.id);
+      }
+    });
+  }
+
+  getProvider(): WaveformProvider | undefined {
+    return this.providers.values().next().value;
+  }
+
+  async openCounterexampleOrFailureTrace(spec: TraceJumpSpec): Promise<void> {
+    const provider = this.getProvider();
+    if (!provider) {
+      throw new Error('No waveform provider registered to open trace');
+    }
+    await provider.openCounterexampleOrFailureTrace(spec);
+  }
+}
+
+// ---------------- Contract 6 & 7: Tasks, AI Verifier & Commands ----------------
+
+export class TaskClientService extends Service implements TaskService {
+  constructor(ctx: Context) {
+    super(ctx, 'task');
+  }
+
+  private getTransport(): HostTransport {
+    const transport = this.ctx.get('transport');
+    if (!transport) {
+      throw new Error('transport service unavailable');
+    }
+    return transport;
+  }
+
+  async spawnTask(
+    spec: TaskSpawnSpec,
+    onChunk?: (chunk: Uint8Array) => void,
+  ): Promise<{ taskId: string; pid: number; streamId: number; done: Promise<TaskCompletion> }> {
+    const transport = this.getTransport();
+    const res = await transport.request<
+      Record<string, unknown>,
+      { task_id: string; pid: number; stream_id: number }
+    >('host/task.spawn', {
+      task_id: spec.taskId,
+      label: spec.label,
+      owner_plugin_id: spec.ownerPluginId,
+      command: spec.command,
+      args: spec.args ?? [],
+      cwd: spec.cwd,
+      env_mode: spec.envMode ?? 'host-clean',
+      extra_env: spec.extraEnv ?? {},
+      kill_process_group: spec.killProcessGroup ?? true,
+      timeout_sec: spec.timeoutSec,
+    });
+
+    const streamHandle = onChunk
+      ? transport.openBinaryStream(res.stream_id, (payload) => {
+          if (payload.byteLength > 0) onChunk(payload);
+        })
+      : undefined;
+
+    const done = new Promise<TaskCompletion>((resolve) => {
+      const off = transport.onNotification<{
+        task_id: string;
+        state: TaskCompletion['state'];
+        exit_code: number | null;
+        duration_ms: number;
+        output_truncated: boolean;
+      }>('host/task.finished', (ev) => {
+        if (ev.task_id !== res.task_id) return;
+        off();
+        streamHandle?.close();
+        resolve({
+          taskId: ev.task_id,
+          state: ev.state,
+          exitCode: ev.exit_code,
+          durationMs: ev.duration_ms,
+          outputTruncated: ev.output_truncated,
+        });
+      });
+    });
+
+    return { taskId: res.task_id, pid: res.pid, streamId: res.stream_id, done };
+  }
+
+  async cancelTask(taskId: string): Promise<boolean> {
+    const res = await this.getTransport().request<{ task_id: string }, { cancelled: boolean }>(
+      'host/task.cancel',
+      { task_id: taskId },
+    );
+    return res.cancelled;
+  }
+
+  async listActiveTasks(): Promise<Array<{ taskId: string; label: string; ownerPluginId: string }>> {
+    const res = await this.getTransport().request<
+      Record<string, never>,
+      { tasks: Array<{ task_id: string; label: string; owner_plugin_id: string }> }
+    >('host/task.list', {});
+    return res.tasks.map((t) => ({
+      taskId: t.task_id,
+      label: t.label,
+      ownerPluginId: t.owner_plugin_id,
+    }));
+  }
+}
+
+export class AiHarnessKernelService extends Service implements AiHarnessService {
+  private readonly verifiers = new Map<string, PatchSandboxVerifier>();
+
+  constructor(ctx: Context) {
+    super(ctx, 'ai');
+  }
+
+  registerPatchSandboxVerifier(verifier: PatchSandboxVerifier): Dispose {
+    this.verifiers.set(verifier.id, verifier);
+    return trackEffect(this.ctx, () => {
+      if (this.verifiers.get(verifier.id) === verifier) {
+        this.verifiers.delete(verifier.id);
+      }
+    });
+  }
+
+  async verifyCandidatePatch(
+    languageId: string,
+    uri: string,
+    proposedText: string,
+    targetRuleIds?: string[],
+  ): Promise<PatchVerificationBadge | undefined> {
+    for (const v of this.verifiers.values()) {
+      if (v.languageIds.includes(languageId)) {
+        return v.verifyPatch({ uri, proposedText, targetRuleIds });
+      }
+    }
+    return undefined;
+  }
+}
+
+export class CommandKernelService extends Service implements CommandService {
+  private readonly commands = new Map<string, CommandRegistration>();
+
+  constructor(ctx: Context) {
+    super(ctx, 'command');
+  }
+
+  registerCommand(cmd: CommandRegistration): Dispose {
+    this.commands.set(cmd.id, cmd);
+    return trackEffect(this.ctx, () => {
+      if (this.commands.get(cmd.id) === cmd) {
+        this.commands.delete(cmd.id);
+      }
+    });
+  }
+
+  async executeCommand<T = unknown>(id: string, ...args: unknown[]): Promise<T> {
+    const cmd = this.commands.get(id);
+    if (!cmd) {
+      throw new Error(`Command not found: '${id}'`);
+    }
+    return (await cmd.handler(...args)) as T;
+  }
+
+  listCommands(): ReadonlyArray<Omit<CommandRegistration, 'handler'>> {
+    return Array.from(this.commands.values()).map(({ handler: _h, ...meta }) => meta);
+  }
+}

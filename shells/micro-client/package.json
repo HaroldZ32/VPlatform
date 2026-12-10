@@ -1,0 +1,20 @@
+{
+  "name": "@vplatform/micro-client",
+  "version": "0.1.0",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "main": "./src/main.mjs",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node scripts/build-web.mjs",
+    "test": "node --test tests/*_unit.test.mjs",
+    "test:e2e": "node --test tests/*_e2e.test.mjs"
+  },
+  "dependencies": {
+    "@vplatform/contracts": "workspace:*",
+    "@vplatform/kernel": "workspace:*",
+    "cordis": "^4.0.0-rc.15",
+    "dockview-core": "^4.0.0"
+  }
+}

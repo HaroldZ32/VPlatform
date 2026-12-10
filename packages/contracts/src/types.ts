@@ -1,0 +1,612 @@
+/**
+ * 100% engine-neutral domain contracts (Contract 0 ~ Contract 7) and Plugin Manifest types.
+ */
+
+import type { LspRange0Based, SourceSpan1Based } from './coords.js';
+
+export type Dispose = () => void;
+export type ExecEnvMode = 'platform-bundled' | 'host-clean';
+export type DaemonTransportKind = 'unix-socket' | 'stdio';
+export type DaemonFramingKind = 'jsonrpc-content-length' | 'ndjson' | 'raw-binary';
+
+// ---------------- Contract 0: Transport & Generic Daemon Supervisor ----------------
+
+export interface HostTransport {
+  readonly mode: 'micro-client-stdio' | 'tauri-ipc' | 'remote-ssh-stdio' | 'mock';
+  request<TParams, TResult>(method: string, params: TParams): Promise<TResult>;
+  notify<TParams>(method: string, params: TParams): void;
+  onNotification<TParams>(method: string, handler: (params: TParams) => void): Dispose;
+  openBinaryStream(
+    streamId: number,
+    onChunk: (payload: Uint8Array, flags: number) => void,
+  ): { write(data: Uint8Array, flags?: number): void; close(): void };
+}
+
+export interface DaemonLaunchSpec {
+  readonly daemonId: string;
+  readonly pluginId?: string;
+  readonly command?: string;
+  readonly args?: string[];
+  readonly cwd?: string;
+  readonly envMode?: ExecEnvMode;
+  readonly extraEnv?: Record<string, string>;
+  readonly transport?: DaemonTransportKind;
+  readonly framing?: DaemonFramingKind;
+  readonly multiplexed?: boolean;
+}
+
+export interface DaemonHandle {
+  readonly daemonId: string;
+  readonly pid: number;
+  readonly socketPath?: string;
+  request<TParams, TResult>(method: string, params: TParams): Promise<TResult>;
+  notify<TParams>(method: string, params: TParams): void;
+  onNotification<TParams>(method: string, handler: (params: TParams) => void): Dispose;
+  stop(): Promise<void>;
+}
+
+export interface DaemonSupervisorService {
+  ensureStarted(spec: DaemonLaunchSpec): Promise<DaemonHandle>;
+  getStatus(daemonId: string): Promise<'stopped' | 'starting' | 'running' | 'degraded'>;
+  stop(daemonId: string): Promise<void>;
+}
+
+// ---------------- Contract 1: Workspace & TargetSnapshot ----------------
+
+export type TargetKind = 'lint' | 'sim' | 'formal' | 'synth' | 'custom';
+
+export interface FilelistDiagnostic {
+  readonly file: string;
+  readonly line: number;
+  readonly code:
+    | 'var.undefined'
+    | 'var.syntax'
+    | 'path.missing'
+    | 'include.cycle'
+    | 'include.max_depth'
+    | 'directive.unknown';
+  readonly message: string;
+  readonly missingVarName?: string;
+}
+
+export interface GeneratorSpec {
+  readonly id: string;
+  readonly kind: string;
+  readonly workingDir: string;
+  readonly offline: boolean;
+  readonly emittedFilelist?: string;
+  readonly emittedRtlDir?: string;
+  readonly options?: Record<string, unknown>;
+}
+
+export interface SimVerificationSpec {
+  readonly id: string;
+  readonly framework: string;
+  readonly simulator: string;
+  readonly testEntries: string[];
+  readonly waveFormat?: 'fst' | 'vcd' | 'fsdb';
+  readonly envMode?: ExecEnvMode;
+  readonly extraArgs?: string[];
+  readonly options?: Record<string, unknown>;
+}
+
+export interface TargetSnapshot {
+  readonly snapshotId: string;
+  readonly targetName: string;
+  readonly kind: TargetKind;
+  readonly rootDir: string;
+  readonly topModule?: string;
+  readonly paramOverrides: Record<string, string>;
+  readonly filelists: string[];
+  readonly sourceFiles: string[];
+  readonly externalFiles: string[];
+  readonly includeDirs: string[];
+  readonly defines: string[];
+  readonly libdbPaths: string[];
+  readonly constraintPaths: string[];
+  readonly policyPaths: string[];
+  readonly waiverPaths: string[];
+  readonly variables: Record<string, string>;
+  readonly missingVariables: string[];
+  readonly diagnostics: FilelistDiagnostic[];
+  readonly generators?: GeneratorSpec[];
+  readonly verification?: SimVerificationSpec[];
+}
+
+export interface ToolchainStatusItem {
+  readonly providerId: string;
+  readonly tool: string;
+  readonly available: boolean;
+  readonly source:
+    | 'explicit'
+    | 'platform-bundled'
+    | 'plugin-pack'
+    | 'local-checkout'
+    | 'host-path'
+    | 'env'
+    | 'missing';
+  readonly resolvedPath?: string;
+  readonly note: string;
+}
+
+export interface WorkspaceService {
+  getActiveSnapshot(): TargetSnapshot | undefined;
+  setActiveSnapshot(snapshot: TargetSnapshot): void;
+  switchTarget(targetName: string): Promise<TargetSnapshot>;
+  reload(): Promise<TargetSnapshot>;
+  updateVariables(vars: Record<string, string>): Promise<TargetSnapshot>;
+  registerToolchainStatusProvider(
+    providerId: string,
+    provider: () => Promise<ToolchainStatusItem[]>,
+  ): Dispose;
+  getAllToolchainStatuses(): Promise<ToolchainStatusItem[]>;
+}
+
+// ---------------- Contract 2: Hierarchy, Multi-LSP, SourceMap & Editor ----------------
+
+export interface ObjectAnchor {
+  readonly hier_path: string;
+  readonly bit_range?: [number, number];
+  readonly module_name: string;
+  readonly ast_fingerprint?: string;
+}
+
+export interface ActiveInstanceContext {
+  readonly providerId: string;
+  readonly revision: number;
+  readonly activeHierPath: string;
+  readonly moduleName: string;
+  readonly resolvedParams: Record<string, string>;
+}
+
+export interface HierarchyNodeSummary {
+  readonly module: string;
+  readonly instanceName?: string;
+  readonly hierPath: string;
+  readonly file?: string;
+  readonly children: string[];
+  readonly activeFindings: number;
+}
+
+export interface HierarchyProvider {
+  readonly id: string;
+  readonly priority?: number;
+  getTree(rootFilter?: string): Promise<HierarchyNodeSummary[]>;
+  resolveSymbol?(query: { span?: SourceSpan1Based; hierPath?: string }): Promise<ObjectAnchor[]>;
+}
+
+export interface HierarchyService {
+  registerProvider(provider: HierarchyProvider): Dispose;
+  getTree(rootFilter?: string): Promise<HierarchyNodeSummary[]>;
+  getActiveInstance(): ActiveInstanceContext | undefined;
+  setActiveInstance(ctx: ActiveInstanceContext): void;
+}
+
+export interface LspServerRegistration {
+  readonly id: string;
+  readonly languageIds: string[];
+  readonly priority?: number;
+  readonly request: <TParams, TResult>(method: string, params: TParams) => Promise<TResult>;
+  readonly notify: <TParams>(method: string, params: TParams) => void;
+  readonly largeFileDebounceMs?: number;
+  readonly triggerCharacters?: string[];
+}
+
+export interface LspRouterService {
+  registerLanguageServer(reg: LspServerRegistration): Dispose;
+  getActiveServer(languageId: string): LspServerRegistration | undefined;
+  listServers(): ReadonlyArray<LspServerRegistration>;
+  request<TParams, TResult>(
+    languageId: string,
+    method: string,
+    params: TParams,
+  ): Promise<TResult | undefined>;
+  notify<TParams>(languageId: string, method: string, params: TParams): void;
+}
+
+export interface UpstreamSourceMapping {
+  readonly generator: string;
+  readonly generatedSpan: SourceSpan1Based;
+  readonly upstreamSpan: SourceSpan1Based;
+  readonly callStack?: SourceSpan1Based[];
+}
+
+export interface SourceMapProvider {
+  readonly id: string;
+  supportsGeneratedFile(filePath: string): boolean;
+  mapToUpstream(generated: SourceSpan1Based): Promise<UpstreamSourceMapping | undefined>;
+  mapToGenerated?(upstream: SourceSpan1Based): Promise<UpstreamSourceMapping[]>;
+}
+
+export interface SourceMapService {
+  registerProvider(provider: SourceMapProvider): Dispose;
+  resolveUpstream(generated: SourceSpan1Based): Promise<UpstreamSourceMapping | undefined>;
+  resolveGenerated(upstream: SourceSpan1Based): Promise<UpstreamSourceMapping[]>;
+}
+
+export interface InlayHintItem {
+  readonly line: number;
+  readonly character: number;
+  readonly label: string;
+}
+
+export interface EditorDecorationSpec {
+  readonly range: LspRange0Based;
+  readonly className: string;
+  readonly hoverMessage?: string;
+}
+
+export interface PatchVerificationBadge {
+  readonly verifierId: string;
+  readonly verifierName: string;
+  readonly revision: number;
+  readonly passed: boolean;
+  readonly resolvedRuleIds: string[];
+  readonly newErrorCount: number;
+}
+
+export interface PatchPreviewRequest {
+  readonly title: string;
+  readonly uri: string;
+  readonly originalText: string;
+  readonly proposedText: string;
+  readonly verificationBadge?: PatchVerificationBadge;
+}
+
+export interface EditorService {
+  openSpan(
+    span: SourceSpan1Based | LspRange0Based,
+    opts?: { focus?: boolean; highlight?: boolean },
+  ): Promise<void>;
+  previewPatchDiff(req: PatchPreviewRequest): Promise<'accepted' | 'rejected'>;
+  registerInlayProvider(
+    id: string,
+    provider: (uri: string, range: LspRange0Based) => Promise<InlayHintItem[]>,
+  ): Dispose;
+  registerDecorationLayer(layerId: string, decorations: EditorDecorationSpec[]): Dispose;
+  getOpenDocuments(): ReadonlyArray<{
+    uri: string;
+    languageId: string;
+    version: number;
+    isDirty: boolean;
+  }>;
+}
+
+// ---------------- Contract 3: Diagnostics, RCA & Object-Waiver ----------------
+
+export type DiagSeverity = 'Error' | 'Warning' | 'Info' | 'Hint';
+
+export interface EvaluatedDiagnostic {
+  readonly id: string;
+  readonly providerId: string;
+  readonly rule_id: string;
+  readonly rule_name: string;
+  readonly tier: 'L1' | 'L2' | 'L3' | 'L4' | 'Sim';
+  readonly severity: DiagSeverity;
+  readonly message: string;
+  readonly span: SourceSpan1Based;
+  readonly hier_path: string;
+  readonly signal?: string;
+  readonly ast_fingerprint: string;
+  readonly cluster_id?: string;
+  readonly waived_by?: string | null;
+  readonly ref_tags: string[];
+  readonly has_quick_fix: boolean;
+}
+
+export interface DiagnosticPageQuery {
+  readonly providerIds?: string[];
+  readonly include_waived?: boolean;
+  readonly rule_id?: string;
+  readonly hier_prefix?: string;
+  readonly cluster_id?: string;
+  readonly offset: number;
+  readonly limit: number;
+}
+
+export interface RootCauseCluster {
+  readonly providerId: string;
+  readonly cluster_id: string;
+  readonly root_diagnostic_id: string;
+  readonly summary: string;
+  readonly derived_count: number;
+  readonly affected_hier_paths: string[];
+}
+
+export interface DiagnosticProvider {
+  readonly id: string;
+  readonly displayName: string;
+  getDiagnostics(
+    query: DiagnosticPageQuery,
+  ): Promise<{ total: number; revision: number; items: EvaluatedDiagnostic[] }>;
+  getRootCauseClusters?(): Promise<RootCauseCluster[]>;
+  exportSarif?(outputPath?: string): Promise<unknown>;
+}
+
+export interface DiagnosticService {
+  registerProvider(provider: DiagnosticProvider): Dispose;
+  listProviders(): ReadonlyArray<DiagnosticProvider>;
+  queryDiagnostics(
+    query: DiagnosticPageQuery,
+  ): Promise<{ total: number; items: EvaluatedDiagnostic[] }>;
+  getRootCauseClusters(): Promise<RootCauseCluster[]>;
+}
+
+export interface WaiverEntry {
+  readonly id: string;
+  readonly rule_id: string;
+  readonly hier_path: string;
+  readonly signal?: string;
+  readonly ast_fingerprint?: string;
+  readonly author: string;
+  readonly reason: string;
+  readonly ticket?: string;
+  readonly expires?: string;
+}
+
+export interface WaiverProvider {
+  readonly id: string;
+  readonly formatLabel: string;
+  list(): Promise<{
+    waivers: WaiverEntry[];
+    usages: Array<{ waiver_id: string; hit_count: number }>;
+  }>;
+  add(entry: WaiverEntry): Promise<{
+    ok: boolean;
+    active_findings: number;
+    waived_findings: number;
+  }>;
+  remove(id: string): Promise<{ removed: boolean; active_findings: number }>;
+  audit(): Promise<{
+    total_findings: number;
+    waived_findings: number;
+    active_findings: number;
+    stale_waivers: WaiverEntry[];
+  }>;
+  promote?(prefix: string, outputPath?: string): Promise<WaiverEntry[]>;
+}
+
+export interface WaiverService {
+  registerProvider(provider: WaiverProvider): Dispose;
+  getProvider(id?: string): WaiverProvider | undefined;
+  listProviders(): ReadonlyArray<WaiverProvider>;
+}
+
+// ---------------- Contract 4: On-Demand Schematic ----------------
+
+export type SchematicNodeKind =
+  | 'module_box'
+  | 'port_feedthrough'
+  | 'comb_op'
+  | 'seq_flop'
+  | 'latch'
+  | 'blackbox_cell'
+  | 'bus_bundle'
+  | 'net_tie';
+
+export interface SchematicNode {
+  readonly id: string;
+  readonly kind: SchematicNodeKind;
+  readonly label: string;
+  readonly hier_path: string;
+  readonly span?: SourceSpan1Based;
+  readonly highlight?: 'none' | 'root_cause' | 'loop_member' | 'clock_domain' | 'x_source';
+  readonly clockDomain?: string;
+  readonly resetDomain?: string;
+  readonly ports?: Array<{
+    id: string;
+    name: string;
+    dir: 'in' | 'out' | 'inout';
+    width: number;
+    role?: 'clk' | 'rst' | 'data';
+  }>;
+}
+
+export interface SchematicEdge {
+  readonly id: string;
+  readonly from: string;
+  readonly to: string;
+  readonly signal: string;
+  readonly width: number;
+  readonly is_loop_edge?: boolean;
+  readonly liveValue?: string;
+}
+
+export interface ConeSubgraph {
+  readonly providerId: string;
+  readonly revision: number;
+  readonly diagnostic_id?: string;
+  readonly rule_id?: string;
+  readonly nodes: SchematicNode[];
+  readonly edges: SchematicEdge[];
+}
+
+export interface SchematicDataProvider {
+  readonly id: string;
+  getModuleBlockGraph?(moduleName: string): Promise<ConeSubgraph>;
+  getConeForDiagnostic?(diagnosticId: string): Promise<ConeSubgraph>;
+  traceFanIn?(
+    anchor: ObjectAnchor,
+    opts: { stopAt: 'seq' | 'port' | 'module'; maxDepth: number },
+  ): Promise<ConeSubgraph>;
+  traceFanOut?(
+    anchor: ObjectAnchor,
+    opts: { stopAt: 'seq' | 'port' | 'module'; maxDepth: number },
+  ): Promise<ConeSubgraph>;
+  tracePathBetween?(src: ObjectAnchor, dst: ObjectAnchor): Promise<ConeSubgraph>;
+}
+
+export interface SchematicService {
+  registerDataProvider(provider: SchematicDataProvider): Dispose;
+  listDataProviders(): ReadonlyArray<SchematicDataProvider>;
+  openConeForDiagnostic(providerId: string, diagnosticId: string): Promise<ConeSubgraph | undefined>;
+  openModuleBlock(moduleName: string): Promise<ConeSubgraph | undefined>;
+  annotateLiveValues(timePs: bigint, valuesByHierPath: ReadonlyMap<string, string>): void;
+}
+
+// ---------------- Contract 5: Waveform Control (WCP) & Value Provider ----------------
+
+export interface TraceJumpSpec {
+  readonly source: 'formal' | 'simulation' | 'user';
+  readonly wavePath: string;
+  readonly focusTimePs: bigint;
+  readonly keySignals: ObjectAnchor[];
+  readonly scopeMap?: { rtlPrefix: string; wavePrefix: string };
+  readonly originSpan?: SourceSpan1Based;
+  readonly diagnosticId?: string;
+}
+
+export interface WaveformProvider {
+  readonly id: string;
+  loadWaveform(path: string, scopeMap?: { rtlPrefix: string; wavePrefix: string }): Promise<void>;
+  addSignals(anchors: ObjectAnchor[]): Promise<void>;
+  setCursor(timePs: bigint): Promise<void>;
+  queryValuesAtTime(hierPaths: string[], timePs: bigint): Promise<Record<string, string>>;
+  openCounterexampleOrFailureTrace(spec: TraceJumpSpec): Promise<void>;
+}
+
+export interface WaveformService {
+  registerProvider(provider: WaveformProvider): Dispose;
+  getProvider(): WaveformProvider | undefined;
+  openCounterexampleOrFailureTrace(spec: TraceJumpSpec): Promise<void>;
+}
+
+// ---------------- Contract 6 & 7: Tasks, AI Sandbox Verifier, Commands, Layout & Plugins ----------------
+
+export type TaskState = 'running' | 'exited' | 'failed' | 'cancelled' | 'timed_out';
+
+export interface TaskSpawnSpec {
+  readonly taskId?: string;
+  readonly label: string;
+  readonly ownerPluginId: string;
+  readonly command: string;
+  readonly args?: string[];
+  readonly cwd?: string;
+  readonly envMode?: ExecEnvMode;
+  readonly extraEnv?: Record<string, string>;
+  readonly killProcessGroup?: boolean;
+  readonly timeoutSec?: number;
+}
+
+export interface TaskCompletion {
+  readonly taskId: string;
+  readonly state: TaskState;
+  readonly exitCode: number | null;
+  readonly durationMs: number;
+  readonly outputTruncated: boolean;
+}
+
+export interface TaskService {
+  spawnTask(
+    spec: TaskSpawnSpec,
+    onChunk?: (chunk: Uint8Array) => void,
+  ): Promise<{ taskId: string; pid: number; streamId: number; done: Promise<TaskCompletion> }>;
+  cancelTask(taskId: string): Promise<boolean>;
+  listActiveTasks(): Promise<Array<{ taskId: string; label: string; ownerPluginId: string }>>;
+}
+
+export interface PatchSandboxVerifier {
+  readonly id: string;
+  readonly displayName: string;
+  readonly languageIds: string[];
+  verifyPatch(input: {
+    uri: string;
+    proposedText: string;
+    targetRuleIds?: string[];
+  }): Promise<PatchVerificationBadge>;
+}
+
+export interface AiHarnessService {
+  registerPatchSandboxVerifier(verifier: PatchSandboxVerifier): Dispose;
+  verifyCandidatePatch(
+    languageId: string,
+    uri: string,
+    proposedText: string,
+    targetRuleIds?: string[],
+  ): Promise<PatchVerificationBadge | undefined>;
+}
+
+export interface CommandRegistration {
+  readonly id: string;
+  readonly title: string;
+  readonly category?: string;
+  readonly keybinding?: string;
+  readonly handler: (...args: unknown[]) => unknown | Promise<unknown>;
+}
+
+export interface CommandService {
+  registerCommand(cmd: CommandRegistration): Dispose;
+  executeCommand<T = unknown>(id: string, ...args: unknown[]): Promise<T>;
+  listCommands(): ReadonlyArray<Omit<CommandRegistration, 'handler'>>;
+}
+
+export interface PanelSpec {
+  readonly id: string;
+  readonly title: string;
+  readonly component: string;
+  readonly location?: 'center' | 'left' | 'right' | 'bottom';
+  readonly params?: Record<string, unknown>;
+}
+
+export interface LayoutService {
+  registerPanelComponent(
+    component: string,
+    factory: (container: HTMLElement, params?: Record<string, unknown>) => Dispose | void,
+  ): Dispose;
+  openPanel(spec: PanelSpec): Dispose;
+  closePanel(panelId: string): void;
+  listPanels(): ReadonlyArray<PanelSpec>;
+  setVncCrispMode(enabled: boolean): void;
+  isVncCrispMode(): boolean;
+  exportLayoutJson(): Record<string, unknown>;
+  restoreLayoutJson(layout: Record<string, unknown>): void;
+}
+
+export interface PluginManifest {
+  readonly schema_version: number;
+  readonly plugin: {
+    readonly id: string;
+    readonly name: string;
+    readonly version: string;
+    readonly license: string;
+    readonly description?: string;
+    readonly kind?: 'builtin' | 'bundled' | 'external';
+  };
+  readonly engines: { readonly vplatform: string };
+  readonly activation?: { readonly events: string[] };
+  readonly services?: { readonly provide?: string[]; readonly consume?: string[] };
+  readonly web?: { readonly entry: string; readonly export_name?: string };
+  readonly daemons?: ReadonlyArray<{
+    readonly id: string;
+    readonly command: string;
+    readonly args?: string[];
+    readonly env_mode?: ExecEnvMode;
+    readonly transport?: DaemonTransportKind;
+    readonly framing?: DaemonFramingKind;
+    readonly multiplexed?: boolean;
+  }>;
+}
+
+export interface DiscoveredPluginRecord {
+  readonly id: string;
+  readonly root_dir: string;
+  readonly tier: 'bundled' | 'shared-path' | 'user-data';
+  readonly manifest: PluginManifest;
+}
+
+export type PluginRuntimeState = 'discovered' | 'active' | 'degraded' | 'disabled';
+
+export interface PluginStatusRecord {
+  readonly id: string;
+  readonly version: string;
+  readonly state: PluginRuntimeState;
+  readonly error?: string;
+}
+
+export interface PluginLoaderService {
+  registerDiscovered(records: ReadonlyArray<DiscoveredPluginRecord>): void;
+  activateForEvent(eventName: string): Promise<void>;
+  mountPlugin(id: string): Promise<void>;
+  unmountPlugin(id: string): Promise<void>;
+  listStatuses(): ReadonlyArray<PluginStatusRecord>;
+}

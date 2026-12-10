@@ -1,0 +1,188 @@
+//! Dual execution environment isolation (`PlatformBundledEnv` vs `HostCleanEnv`).
+//!
+//! When launched inside VPlatform's portable high-version runtime wrapper, the launcher
+//! captures original host environment variables into `VP_ORIG_*` BEFORE activating
+//! `$VP_RUNTIME_ROOT`. This module ensures:
+//! - `PlatformBundled`: modern ELF sidecars/tools execute via `$VP_RUNTIME_ROOT/ld-linux-x86-64.so.2`
+//!   with `--library-path $VP_RUNTIME_ROOT/lib[:<extra_lib_dir>]`.
+//! - `HostClean`: user PTY shells, host commercial EDA tools, and host simulator/VPI tasks
+//!   restore `VP_ORIG_*` verbatim and strip all private runtime library paths.
+
+use crate::sys_unix::is_elf_file;
+use std::collections::BTreeMap;
+use std::env;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use vp_protocol::ExecEnvMode;
+
+const SNAPSHOT_VARS: &[(&str, &str)] = &[
+    ("PATH", "VP_ORIG_PATH"),
+    ("LD_LIBRARY_PATH", "VP_ORIG_LD_LIBRARY_PATH"),
+    ("XDG_DATA_DIRS", "VP_ORIG_XDG_DATA_DIRS"),
+    ("XDG_DATA_HOME", "VP_ORIG_XDG_DATA_HOME"),
+    ("FONTCONFIG_FILE", "VP_ORIG_FONTCONFIG_FILE"),
+];
+
+/// Snapshot of host-clean environment variables and optional private runtime root.
+#[derive(Clone, Debug, Default)]
+pub struct HostEnvSnapshot {
+    pub runtime_root: Option<PathBuf>,
+    pub orig_vars: BTreeMap<String, Option<String>>,
+}
+
+impl HostEnvSnapshot {
+    /// Captures the current process environment and `VP_ORIG_*` launcher snapshots.
+    #[must_use]
+    pub fn from_process_env() -> Self {
+        let runtime_root = env::var_os("VP_RUNTIME_ROOT")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+
+        let has_snapshot_marker = env::var_os("VP_ENV_SNAPSHOT_TAKEN").is_some();
+        let mut orig_vars = BTreeMap::new();
+
+        for &(target, backup) in SNAPSHOT_VARS {
+            let val = if has_snapshot_marker {
+                match env::var(backup) {
+                    Ok(v) if !v.is_empty() => Some(v),
+                    _ => None,
+                }
+            } else {
+                env::var(target).ok().filter(|v| !v.is_empty())
+            };
+            orig_vars.insert(target.to_string(), val);
+        }
+
+        Self {
+            runtime_root,
+            orig_vars,
+        }
+    }
+
+    /// Builds a [`Command`] configured strictly for `mode` (`PlatformBundled` or `HostClean`).
+    #[must_use]
+    pub fn build_command(
+        &self,
+        program: &Path,
+        args: &[String],
+        mode: ExecEnvMode,
+        extra_lib_dir: Option<&Path>,
+        extra_env: &BTreeMap<String, String>,
+    ) -> Command {
+        match mode {
+            ExecEnvMode::PlatformBundled => {
+                let mut cmd = if let Some(rt) = &self.runtime_root {
+                    let loader = rt.join("ld-linux-x86-64.so.2");
+                    let rt_lib = rt.join("lib");
+                    if loader.is_file() && is_elf_file(program) {
+                        let mut lib_path = rt_lib.to_string_lossy().into_owned();
+                        if let Some(extra) = extra_lib_dir {
+                            lib_path.push(':');
+                            lib_path.push_str(&extra.to_string_lossy());
+                        }
+                        let mut c = Command::new(&loader);
+                        c.arg("--library-path").arg(lib_path).arg(program);
+                        c.args(args);
+                        c
+                    } else {
+                        let mut c = Command::new(program);
+                        c.args(args);
+                        c
+                    }
+                } else {
+                    let mut c = Command::new(program);
+                    c.args(args);
+                    c
+                };
+                for (k, v) in extra_env {
+                    cmd.env(k, v);
+                }
+                cmd
+            }
+            ExecEnvMode::HostClean => {
+                let mut cmd = Command::new(program);
+                cmd.args(args);
+                // Strip internal runtime wrapper variables so host tools never touch bundled glibc.
+                cmd.env_remove("VP_RUNTIME_ROOT");
+                cmd.env_remove("VP_ENV_SNAPSHOT_TAKEN");
+                for &(_, backup) in SNAPSHOT_VARS {
+                    cmd.env_remove(backup);
+                }
+                for (target, orig) in &self.orig_vars {
+                    match orig {
+                        Some(val) => {
+                            cmd.env(target, val);
+                        }
+                        None => {
+                            cmd.env_remove(target);
+                        }
+                    }
+                }
+                // Extra explicit user env vars are applied on top of clean host env.
+                for (k, v) in extra_env {
+                    cmd.env(k, v);
+                }
+                cmd
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_clean_restores_orig_and_strips_runtime_root() {
+        let mut orig_vars = BTreeMap::new();
+        orig_vars.insert("PATH".to_string(), Some("/usr/bin:/bin".to_string()));
+        orig_vars.insert(
+            "LD_LIBRARY_PATH".to_string(),
+            Some("/opt/eda/lib".to_string()),
+        );
+        orig_vars.insert("XDG_DATA_DIRS".to_string(), None);
+
+        let snap = HostEnvSnapshot {
+            runtime_root: Some(PathBuf::from("/opt/vplatform/runtime")),
+            orig_vars,
+        };
+
+        let mut cmd = snap.build_command(
+            Path::new("/usr/bin/env"),
+            &[],
+            ExecEnvMode::HostClean,
+            None,
+            &BTreeMap::new(),
+        );
+        let out = cmd.output().expect("run env");
+        assert!(out.status.success());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("LD_LIBRARY_PATH=/opt/eda/lib"));
+        assert!(!stdout.contains("/opt/vplatform/runtime"));
+        assert!(!stdout.contains("VP_RUNTIME_ROOT="));
+    }
+
+    #[test]
+    fn host_clean_unsets_ld_library_path_when_orig_was_empty() {
+        let mut orig_vars = BTreeMap::new();
+        orig_vars.insert("PATH".to_string(), Some("/usr/bin:/bin".to_string()));
+        orig_vars.insert("LD_LIBRARY_PATH".to_string(), None);
+
+        let snap = HostEnvSnapshot {
+            runtime_root: Some(PathBuf::from("/opt/vplatform/runtime")),
+            orig_vars,
+        };
+
+        let mut cmd = snap.build_command(
+            Path::new("/usr/bin/env"),
+            &[],
+            ExecEnvMode::HostClean,
+            None,
+            &BTreeMap::new(),
+        );
+        let out = cmd.output().expect("run env");
+        assert!(out.status.success());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(!stdout.lines().any(|l| l.starts_with("LD_LIBRARY_PATH=")));
+    }
+}
