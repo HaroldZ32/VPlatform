@@ -66,13 +66,50 @@ languages = [
   });
 });
 
-test('Rust-compatible SemVer VersionReq matcher enforces comma-separated comparators', () => {
+test('Rust-compatible SemVer VersionReq matcher enforces comma-separated comparators and accepts partial/wildcard versions', () => {
   const host = parseSemVer('0.1.0');
-  assert.ok(host);
+  const host12 = parseSemVer('0.1.5');
+  const host100 = parseSemVer('1.0.0');
+  const hostPre = parseSemVer('0.1.0-alpha.1');
+  assert.ok(host && host12 && host100 && hostPre);
 
   const okReq = parseVersionReq('>=0.1.0, <1.0.0');
   assert.equal(okReq.ok, true);
   assert.equal(satisfiesVersionReq(host, okReq.comparators), true);
+
+  // Partial versions & wildcards accepted by Rust semver::VersionReq::parse
+  for (const expr of ['>=0.1, <1', '0.1.*', '0.*', '^0.1', '~0.1', '=0.1', '>=0, <=0.1']) {
+    const parsed = parseVersionReq(expr);
+    assert.equal(parsed.ok, true, `expected valid Rust VersionReq '${expr}'`);
+    assert.equal(
+      satisfiesVersionReq(host, parsed.comparators),
+      true,
+      `expected 0.1.0 to satisfy '${expr}'`,
+    );
+    assert.equal(
+      satisfiesVersionReq(host12, parsed.comparators),
+      true,
+      `expected 0.1.5 to satisfy '${expr}'`,
+    );
+    assert.equal(
+      satisfiesVersionReq(host100, parsed.comparators),
+      false,
+      `expected 1.0.0 NOT to satisfy '${expr}'`,
+    );
+  }
+
+  // `>0.1` means >=0.2.0 in Rust semver (so 0.1.5 does NOT satisfy `>0.1`)
+  const gtPartial = parseVersionReq('>0.1');
+  assert.equal(gtPartial.ok, true);
+  assert.equal(satisfiesVersionReq(host12, gtPartial.comparators), false);
+  assert.equal(satisfiesVersionReq(parseSemVer('0.2.0'), gtPartial.comparators), true);
+
+  // Wildcard with explicit operator must be rejected
+  const badWildcardOp = parseVersionReq('>=0.1.*');
+  assert.equal(badWildcardOp.ok, false);
+
+  // Prerelease requires matching major.minor.patch comparator with prerelease tag
+  assert.equal(satisfiesVersionReq(hostPre, okReq.comparators), false);
 
   const futureReq = parseVersionReq('>=0.2.0');
   assert.equal(futureReq.ok, true);
@@ -333,6 +370,44 @@ test('create-vp-plugin CLI executes init, validate (boolean flag before dir), pa
     );
     assert.match(unpackOut, /Unpacked vp-ext-cli-demo@0\.1\.0/);
     assert.ok(fs.existsSync(path.join(installRoot, 'vp-ext-cli-demo', 'web', 'index.mjs')));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Regression: scaffoldPlugin escapes apostrophes, quotes, backslashes, and newlines in metadata & generated TS/TOML', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vp-sdk-escape-'));
+  try {
+    const plugDir = path.join(tmp, 'vp-ext-bobs-tool');
+    scaffoldPlugin({
+      id: 'vp-ext-bobs-tool',
+      outDir: plugDir,
+      name: `Bob's "Fast" \\ Tool`,
+      description: `Line 1 with 'quotes' and "double"\nLine 2`,
+      hostRange: '>=0.1, <1',
+      withTask: true,
+      withWaveform: true,
+      withSourceMap: true,
+    });
+
+    // Offline build must succeed with zero syntax errors.
+    execFileSync(process.execPath, ['scripts/build.mjs'], { cwd: plugDir, encoding: 'utf8' });
+
+    // Generated plugin unit test must execute cleanly.
+    const cleanEnv = { ...process.env };
+    delete cleanEnv.NODE_TEST_CONTEXT;
+    const testOut = execFileSync(process.execPath, ['--test', 'tests/plugin.test.mjs'], {
+      cwd: plugDir,
+      encoding: 'utf8',
+      env: cleanEnv,
+    });
+    assert.match(testOut, /pass 1/);
+
+    // Generated plugin.toml must parse and validate cleanly (including partial `>=0.1, <1` range!).
+    const val = validatePluginDir(plugDir, { hostVersion: '0.1.0', requireMatchingDirName: true });
+    assert.equal(val.ok, true, `expected valid escaped plugin, got: ${val.errors.join('; ')}`);
+    assert.equal(val.manifest?.plugin.name, `Bob's "Fast" \\ Tool`);
+    assert.equal(val.manifest?.plugin.description, `Line 1 with 'quotes' and "double"\nLine 2`);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

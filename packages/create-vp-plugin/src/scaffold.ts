@@ -41,6 +41,14 @@ function toCommandPrefix(id: string): string {
     .replace(/-([a-z0-9])/g, (_, ch: string) => ch.toUpperCase());
 }
 
+function quoteToml(value: string): string {
+  return JSON.stringify(value);
+}
+
+function quoteJs(value: string): string {
+  return JSON.stringify(value);
+}
+
 function buildMitLicense(year: number, holder: string): string {
   return `MIT License
 
@@ -120,24 +128,24 @@ restart_policy = "on-crash"
   const pluginToml = `schema_version = 1
 
 [plugin]
-id = "${pluginId}"
-name = "${displayName}"
+id = ${quoteToml(pluginId)}
+name = ${quoteToml(displayName)}
 version = "0.1.0"
-license = "${license}"
-description = "${description}"
-kind = "${kind}"
+license = ${quoteToml(license)}
+description = ${quoteToml(description)}
+kind = ${quoteToml(kind)}
 
 [engines]
-vplatform = "${hostRange}"
+vplatform = ${quoteToml(hostRange)}
 
 [activation]
 events = [
-${activationEvents.map((ev) => `  "${ev}",`).join('\n')}
+${activationEvents.map((ev) => `  ${quoteToml(ev)},`).join('\n')}
 ]
 
 [services]
 provide = []
-consume = [${consumeServices.map((s) => `"${s}"`).join(', ')}]
+consume = [${consumeServices.map((s) => quoteToml(s)).join(', ')}]
 
 [web]
 entry = "web/index.mjs"
@@ -145,7 +153,7 @@ export_name = "default"
 ${daemonBlock}
 [contributes]
 commands = [
-  { id = "${cmdPrefix}.status", title = "${displayName}: Show Status", category = "${displayName}" },
+  { id = ${quoteToml(`${cmdPrefix}.status`)}, title = ${quoteToml(`${displayName}: Show Status`)}, category = ${quoteToml(displayName)} },
 ]
 `;
 
@@ -199,7 +207,7 @@ commands = [
   // Register an upstream SourceMap provider (e.g. HDL generator -> source mapping).
   ctx.effect(() =>
     ctx.sourcemap.registerProvider({
-      id: '${pluginId}-sourcemap',
+      id: ${quoteJs(`${pluginId}-sourcemap`)},
       async resolveUpstream() {
         return null;
       },
@@ -214,15 +222,15 @@ commands = [
   // Example HostCleanEnv task command (keeps host EDA/simulator ABI isolated from bundled glibc).
   ctx.effect(() =>
     ctx.command.registerCommand({
-      id: '${cmdPrefix}.runTask',
-      title: '${displayName}: Run Host-Clean Task',
-      category: '${displayName}',
+      id: ${quoteJs(`${cmdPrefix}.runTask`)},
+      title: ${quoteJs(`${displayName}: Run Host-Clean Task`)},
+      category: ${quoteJs(displayName)},
       async handler() {
         const snap = ctx.workspace.getActiveSnapshot();
         const cwd = snap?.rootDir ?? '.';
         const run = await ctx.task.spawnTask({
-          label: '${displayName} Task',
-          ownerPluginId: '${pluginId}',
+          label: ${quoteJs(`${displayName} Task`)},
+          ownerPluginId: ${quoteJs(pluginId)},
           command: '/usr/bin/env',
           args: [],
           cwd,
@@ -239,9 +247,9 @@ commands = [
   // Waveform hook: jump to counterexample / simulation failure traces on demand.
   ctx.effect(() =>
     ctx.command.registerCommand({
-      id: '${cmdPrefix}.openTrace',
-      title: '${displayName}: Open Failure Trace',
-      category: '${displayName}',
+      id: ${quoteJs(`${cmdPrefix}.openTrace`)},
+      title: ${quoteJs(`${displayName}: Open Failure Trace`)},
+      category: ${quoteJs(displayName)},
       async handler(traceSpec: unknown) {
         if (traceSpec && typeof traceSpec === 'object') {
           await ctx.waveform.openCounterexampleOrFailureTrace(traceSpec as never);
@@ -254,8 +262,8 @@ commands = [
   const indexTs = `import type { Context } from 'cordis';
 import type { TargetSnapshot } from '@vplatform/contracts';
 
-export const name = '${pluginId}';
-export const inject = [${consumeServices.map((s) => `'${s}'`).join(', ')}] as const;
+export const name = ${quoteJs(pluginId)};
+export const inject = [${consumeServices.map((s) => quoteJs(s)).join(', ')}] as const;
 
 export interface PluginStatusSummary {
   readonly pluginId: string;
@@ -275,13 +283,13 @@ export default function apply(ctx: Context): void {
 
   ctx.effect(() =>
     ctx.command.registerCommand({
-      id: '${cmdPrefix}.status',
-      title: '${displayName}: Show Status',
-      category: '${displayName}',
+      id: ${quoteJs(`${cmdPrefix}.status`)},
+      title: ${quoteJs(`${displayName}: Show Status`)},
+      category: ${quoteJs(displayName)},
       handler(): PluginStatusSummary {
         const snap = latestSnapshot ?? ctx.workspace.getActiveSnapshot();
         return {
-          pluginId: '${pluginId}',
+          pluginId: ${quoteJs(pluginId)},
           activeTarget: snap?.targetName ?? null,
           sourceCount: snap?.sourceFiles.length ?? 0,
           topModule: snap?.topModule ?? null,
@@ -291,11 +299,11 @@ export default function apply(ctx: Context): void {
   );
 
   ctx.effect(() =>
-    ctx.layout.registerPanelComponent('${pluginId}-panel', (container: HTMLElement) => {
+    ctx.layout.registerPanelComponent(${quoteJs(`${pluginId}-panel`)}, (container: HTMLElement) => {
       const snap = latestSnapshot ?? ctx.workspace.getActiveSnapshot();
       container.innerHTML = '';
       const heading = container.ownerDocument.createElement('h4');
-      heading.textContent = '${displayName}';
+      heading.textContent = ${quoteJs(displayName)};
       const detail = container.ownerDocument.createElement('p');
       detail.textContent = snap
         ? \`Active target: \${snap.targetName} (\${snap.sourceFiles.length} source files)\`
@@ -382,7 +390,7 @@ test('built web/index.mjs activates and cleanly disposes all effects', async () 
 
   const mod = await import(pathToFileURL(entry).href);
   assert.equal(typeof mod.default, 'function');
-  assert.equal(mod.name, '${pluginId}');
+  assert.equal(mod.name, ${quoteJs(pluginId)});
 
   const commands = new Map();
   const panels = new Map();
@@ -433,11 +441,11 @@ test('built web/index.mjs activates and cleanly disposes all effects', async () 
   };
 
   mod.default(mockCtx);
-  assert.ok(commands.has('${cmdPrefix}.status'));
-  assert.ok(panels.has('${pluginId}-panel'));
+  assert.ok(commands.has(${quoteJs(`${cmdPrefix}.status`)}));
+  assert.ok(panels.has(${quoteJs(`${pluginId}-panel`)}));
 
-  const status = commands.get('${cmdPrefix}.status').handler();
-  assert.equal(status.pluginId, '${pluginId}');
+  const status = commands.get(${quoteJs(`${cmdPrefix}.status`)}).handler();
+  assert.equal(status.pluginId, ${quoteJs(pluginId)});
   assert.equal(status.activeTarget, 'rtl_top');
   assert.equal(status.sourceCount, 1);
 

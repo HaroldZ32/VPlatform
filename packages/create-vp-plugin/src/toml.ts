@@ -155,6 +155,15 @@ function parseBasicString(raw: string, line: number): string {
         case 'f':
           out += '\f';
           break;
+        case 'u': {
+          const hex = raw.slice(i + 1, i + 5);
+          if (!/^[0-9A-Fa-f]{4}$/.test(hex)) {
+            throw new TomlParseError(line, `invalid unicode escape '\\u${hex}'`);
+          }
+          out += String.fromCharCode(Number.parseInt(hex, 16));
+          i += 4;
+          break;
+        }
         default:
           throw new TomlParseError(line, `unsupported escape sequence '\\${next}'`);
       }
