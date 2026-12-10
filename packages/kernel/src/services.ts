@@ -595,12 +595,41 @@ export class DiagnosticKernelService extends Service implements DiagnosticServic
     const selected = Array.from(this.providers.values()).filter(
       (p) => !query.providerIds || query.providerIds.includes(p.id),
     );
+    const clampedOffset = Math.max(0, query.offset);
+    const clampedLimit = Math.max(0, query.limit);
+    if (selected.length === 1) {
+      const page = await selected[0]!.getDiagnostics({
+        ...query,
+        offset: clampedOffset,
+        limit: clampedLimit,
+      });
+      return {
+        total: page.total,
+        items: page.items.slice(0, clampedLimit),
+      };
+    }
+
     let total = 0;
+    let remainingSkip = clampedOffset;
+    let remainingTake = clampedLimit;
     const items: EvaluatedDiagnostic[] = [];
     for (const p of selected) {
-      const page = await p.getDiagnostics(query);
+      const page = await p.getDiagnostics({
+        ...query,
+        offset: remainingSkip,
+        limit: remainingTake,
+      });
       total += page.total;
-      items.push(...page.items);
+      if (remainingSkip >= page.total) {
+        remainingSkip -= page.total;
+      } else {
+        remainingSkip = 0;
+        if (remainingTake > 0) {
+          const taken = page.items.slice(0, remainingTake);
+          items.push(...taken);
+          remainingTake -= taken.length;
+        }
+      }
     }
     return { total, items };
   }
