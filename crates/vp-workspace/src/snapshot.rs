@@ -2,8 +2,8 @@
 //! bounded workspace file-tree listing, and stateful `WorkspaceSession`.
 
 use crate::config::{
-    ConfigWarning, GeneratorSpec, LoadedWorkspaceConfig, RootSource, SimVerificationSpec,
-    TargetConfig, TargetKind, load_workspace_config,
+    ConfigWarning, GeneratorSpec, LoadedWorkspaceConfig, PROJECT_CONFIG_FILE, RootSource,
+    SimVerificationSpec, TargetConfig, TargetKind, load_workspace_config,
 };
 use crate::env::{Env, Variables};
 use crate::filelist::{
@@ -13,6 +13,7 @@ use crate::provenance::ProvenanceEntry;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 const IGNORED_TREE_DIRS: &[&str] = &[
     ".git",
@@ -100,8 +101,150 @@ pub struct WorkspaceOpenResult {
     pub provenance: Vec<ProvenanceEntry>,
 }
 
+/// Category of workspace metadata/library/constraint file tracked for hot-reload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchedAssetKind {
+    #[serde(rename = "libdb")]
+    LibDb,
+    Constraint,
+    Policy,
+    Waiver,
+    Filelist,
+    Config,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssetChangeKind {
+    Added,
+    Modified,
+    Removed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchedAssetStatus {
+    pub path: String,
+    pub kind: WatchedAssetKind,
+    pub exists: bool,
+    pub size_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modified_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchedAssetChange {
+    pub path: String,
+    pub kind: WatchedAssetKind,
+    pub change: AssetChangeKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceHotReloadReport {
+    pub reloaded: bool,
+    pub changed_assets: Vec<WatchedAssetChange>,
+    pub result: WorkspaceOpenResult,
+    pub watched_assets: Vec<WatchedAssetStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AssetFingerprint {
+    kind: WatchedAssetKind,
+    exists: bool,
+    size_bytes: u64,
+    modified_ns: Option<u128>,
+    content_sha256: Option<String>,
+}
+
+const MAX_LIBDB_CONTENT_HASH_BYTES: u64 = 64 * 1024;
+const MAX_TEXT_ASSET_HASH_BYTES: u64 = 2 * 1024 * 1024;
+
+fn fingerprint_asset(path: &str, kind: WatchedAssetKind) -> AssetFingerprint {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return AssetFingerprint {
+            kind,
+            exists: false,
+            size_bytes: 0,
+            modified_ns: None,
+            content_sha256: None,
+        };
+    };
+    let size_bytes = meta.len();
+    let modified_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos());
+
+    let hash_limit = match kind {
+        WatchedAssetKind::LibDb => MAX_LIBDB_CONTENT_HASH_BYTES,
+        _ => MAX_TEXT_ASSET_HASH_BYTES,
+    };
+    let content_sha256 = if meta.is_file() && size_bytes <= hash_limit {
+        std::fs::read(path).ok().map(|bytes| sha256_hex(&bytes))
+    } else {
+        None
+    };
+
+    AssetFingerprint {
+        kind,
+        exists: true,
+        size_bytes,
+        modified_ns,
+        content_sha256,
+    }
+}
+
+fn collect_watched_fingerprints(snapshot: &TargetSnapshot) -> BTreeMap<String, AssetFingerprint> {
+    let mut tracked: Vec<(String, WatchedAssetKind)> = Vec::new();
+    let cfg_path = Path::new(&snapshot.root_dir)
+        .join(PROJECT_CONFIG_FILE)
+        .to_string_lossy()
+        .into_owned();
+    tracked.push((cfg_path, WatchedAssetKind::Config));
+    for p in &snapshot.libdb_paths {
+        tracked.push((p.clone(), WatchedAssetKind::LibDb));
+    }
+    for p in &snapshot.constraint_paths {
+        tracked.push((p.clone(), WatchedAssetKind::Constraint));
+    }
+    for p in &snapshot.policy_paths {
+        tracked.push((p.clone(), WatchedAssetKind::Policy));
+    }
+    for p in &snapshot.waiver_paths {
+        tracked.push((p.clone(), WatchedAssetKind::Waiver));
+    }
+    for p in &snapshot.filelists {
+        tracked.push((p.clone(), WatchedAssetKind::Filelist));
+    }
+
+    let mut out = BTreeMap::new();
+    for (path, kind) in tracked {
+        out.entry(path.clone())
+            .or_insert_with(|| fingerprint_asset(&path, kind));
+    }
+    out
+}
+
+fn fingerprints_to_statuses(fps: &BTreeMap<String, AssetFingerprint>) -> Vec<WatchedAssetStatus> {
+    fps.iter()
+        .map(|(path, fp)| WatchedAssetStatus {
+            path: path.clone(),
+            kind: fp.kind,
+            exists: fp.exists,
+            size_bytes: fp.size_bytes,
+            modified_ms: fp
+                .modified_ns
+                .and_then(|ns| u64::try_from(ns / 1_000_000).ok()),
+        })
+        .collect()
+}
+
 /// Stateful host-side workspace session managing active target, runtime variable overrides,
-/// and deterministic snapshot generation.
+/// watched `.libdb`/constraint asset fingerprints, and deterministic snapshot generation.
 #[derive(Debug, Clone)]
 pub struct WorkspaceSession {
     env: Env,
@@ -110,6 +253,7 @@ pub struct WorkspaceSession {
     active_target: String,
     runtime_variables: BTreeMap<String, String>,
     active_snapshot: TargetSnapshot,
+    watched_fingerprints: BTreeMap<String, AssetFingerprint>,
 }
 
 impl WorkspaceSession {
@@ -126,6 +270,7 @@ impl WorkspaceSession {
         let active_target = choose_target_name(&loaded, requested_target);
         let active_snapshot =
             build_target_snapshot(&loaded, &active_target, &runtime_variables, &env);
+        let watched_fingerprints = collect_watched_fingerprints(&active_snapshot);
         Self {
             env,
             start_dir: start_dir.to_path_buf(),
@@ -133,6 +278,7 @@ impl WorkspaceSession {
             active_target,
             runtime_variables,
             active_snapshot,
+            watched_fingerprints,
         }
     }
 
@@ -173,10 +319,11 @@ impl WorkspaceSession {
             &self.runtime_variables,
             &self.env,
         );
+        self.watched_fingerprints = collect_watched_fingerprints(&self.active_snapshot);
         Ok(self.open_result())
     }
 
-    /// Reloads `vplatform.toml` and all `.f / -F` filelists from disk, keeping runtime variables.
+    /// Reloads `vplatform.toml`, `.f / -F` filelists, and `.libdb`/constraint fingerprints from disk.
     #[must_use]
     pub fn reload(&mut self) -> WorkspaceOpenResult {
         self.loaded = load_workspace_config(&self.start_dir, &self.env);
@@ -187,6 +334,7 @@ impl WorkspaceSession {
             &self.runtime_variables,
             &self.env,
         );
+        self.watched_fingerprints = collect_watched_fingerprints(&self.active_snapshot);
         self.open_result()
     }
 
@@ -207,7 +355,81 @@ impl WorkspaceSession {
             &self.runtime_variables,
             &self.env,
         );
+        self.watched_fingerprints = collect_watched_fingerprints(&self.active_snapshot);
         self.open_result()
+    }
+
+    /// Returns live metadata for all tracked `.libdb`, constraint, policy, waiver, filelist, and config files.
+    #[must_use]
+    pub fn watched_assets(&self) -> Vec<WatchedAssetStatus> {
+        let current = collect_watched_fingerprints(&self.active_snapshot);
+        fingerprints_to_statuses(&current)
+    }
+
+    /// Polls all watched `.libdb`, constraint, policy, waiver, filelist, and `vplatform.toml` paths
+    /// without consuming OS `inotify` handles (safe on massive NFS EDA trees).
+    ///
+    /// When any tracked asset was added, modified, or removed, automatically rebuilds the
+    /// `TargetSnapshot` (producing a new `snapshot_id`) and returns the hot-reload report.
+    #[must_use]
+    pub fn poll_watched_assets(&mut self) -> Option<WorkspaceHotReloadReport> {
+        let mut changed_map: BTreeMap<String, WatchedAssetChange> = BTreeMap::new();
+        for (path, old_fp) in &self.watched_fingerprints {
+            let now_fp = fingerprint_asset(path, old_fp.kind);
+            if now_fp != *old_fp {
+                let change = match (old_fp.exists, now_fp.exists) {
+                    (false, true) => AssetChangeKind::Added,
+                    (true, false) => AssetChangeKind::Removed,
+                    _ => AssetChangeKind::Modified,
+                };
+                changed_map.insert(
+                    path.clone(),
+                    WatchedAssetChange {
+                        path: path.clone(),
+                        kind: old_fp.kind,
+                        change,
+                    },
+                );
+            }
+        }
+        if changed_map.is_empty() {
+            return None;
+        }
+
+        let prev_fps = self.watched_fingerprints.clone();
+        let result = self.reload();
+
+        // Also surface newly added/removed paths introduced by a reloaded `vplatform.toml`.
+        for (path, new_fp) in &self.watched_fingerprints {
+            if !prev_fps.contains_key(path) {
+                changed_map
+                    .entry(path.clone())
+                    .or_insert(WatchedAssetChange {
+                        path: path.clone(),
+                        kind: new_fp.kind,
+                        change: AssetChangeKind::Added,
+                    });
+            }
+        }
+        for (path, old_fp) in &prev_fps {
+            if !self.watched_fingerprints.contains_key(path) {
+                changed_map
+                    .entry(path.clone())
+                    .or_insert(WatchedAssetChange {
+                        path: path.clone(),
+                        kind: old_fp.kind,
+                        change: AssetChangeKind::Removed,
+                    });
+            }
+        }
+
+        let watched_assets = fingerprints_to_statuses(&self.watched_fingerprints);
+        Some(WorkspaceHotReloadReport {
+            reloaded: true,
+            changed_assets: changed_map.into_values().collect(),
+            result,
+            watched_assets,
+        })
     }
 
     /// Lists project files (bounded to `max_depth`) annotated with `inFilelist` plus
@@ -408,8 +630,24 @@ pub fn build_target_snapshot(
         verification: (!verification.is_empty()).then_some(verification),
     };
 
-    let canonical_json = serde_json::to_vec(&snapshot).unwrap_or_default();
-    snapshot.snapshot_id = sha256_hex(&canonical_json);
+    let mut hash_input = serde_json::to_vec(&snapshot).unwrap_or_default();
+    // Mix watched `.libdb`/constraint/policy/waiver/filelist fingerprints into `snapshot_id`
+    // so in-place edits to constraints or libraries always advance the snapshot digest.
+    let asset_fps = collect_watched_fingerprints(&snapshot);
+    for (path, fp) in &asset_fps {
+        hash_input.extend_from_slice(path.as_bytes());
+        hash_input.push(0);
+        hash_input.push(u8::from(fp.exists));
+        hash_input.extend_from_slice(&fp.size_bytes.to_le_bytes());
+        if let Some(ns) = fp.modified_ns {
+            hash_input.extend_from_slice(&ns.to_le_bytes());
+        }
+        if let Some(digest) = &fp.content_sha256 {
+            hash_input.extend_from_slice(digest.as_bytes());
+        }
+        hash_input.push(0xff);
+    }
+    snapshot.snapshot_id = sha256_hex(&hash_input);
     snapshot
 }
 
@@ -596,7 +834,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{WorkspaceSession, sha256_hex};
+    use super::{AssetChangeKind, WatchedAssetKind, WorkspaceSession, sha256_hex};
     use crate::config::TargetKind;
     use crate::env::Env;
     use std::collections::BTreeMap;
@@ -707,5 +945,56 @@ envMode = "host-clean"
         assert_eq!(res3.snapshot.top_module.as_deref(), Some("tb_alu"));
         assert_eq!(res3.snapshot.source_files.len(), 3);
         assert_eq!(res3.snapshot.verification.as_ref().map(Vec::len), Some(1));
+
+        // M2-T2 Hot-Reload: adding and editing `.libdb` & `.sgdc` constraint files changes `snapshot_id`.
+        assert!(session.poll_watched_assets().is_none());
+        fs::create_dir_all(proj.join("libs")).expect("mkdir libs");
+        fs::create_dir_all(proj.join("constraints")).expect("mkdir constraints");
+        fs::write(proj.join("libs/stdcell.libdb"), b"SYNTH_LIBDB_V1").expect("write libdb");
+        fs::write(
+            proj.join("constraints/top.sgdc"),
+            "clock -name clk -period 10\n",
+        )
+        .expect("write sgdc");
+
+        let report1 = session
+            .poll_watched_assets()
+            .expect("adding libdb and sgdc must trigger hot-reload");
+        assert!(report1.reloaded);
+        assert_ne!(
+            report1.result.snapshot.snapshot_id,
+            res3.snapshot.snapshot_id
+        );
+        assert!(
+            report1
+                .changed_assets
+                .iter()
+                .any(|c| c.kind == WatchedAssetKind::LibDb && c.change == AssetChangeKind::Added)
+        );
+        assert!(
+            report1
+                .changed_assets
+                .iter()
+                .any(|c| c.kind == WatchedAssetKind::Constraint
+                    && c.change == AssetChangeKind::Added)
+        );
+
+        // Subsequent poll with no changes is a quiet no-op.
+        assert!(session.poll_watched_assets().is_none());
+
+        // Same-length in-place edit to constraint still triggers Modified hot-reload via content hash!
+        let prev_id = report1.result.snapshot.snapshot_id.clone();
+        fs::write(
+            proj.join("constraints/top.sgdc"),
+            "clock -name clk -period 20\n",
+        )
+        .expect("edit sgdc");
+        let report2 = session
+            .poll_watched_assets()
+            .expect("in-place constraint edit must trigger hot-reload");
+        assert_ne!(report2.result.snapshot.snapshot_id, prev_id);
+        assert!(report2.changed_assets.iter().any(|c| {
+            c.kind == WatchedAssetKind::Constraint && c.change == AssetChangeKind::Modified
+        }));
     }
 }

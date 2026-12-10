@@ -41,9 +41,12 @@ import type {
   UpstreamSourceMapping,
   WaiverProvider,
   WaiverService,
+  WatchedAssetChange,
+  WatchedAssetStatus,
   WaveformProvider,
   WaveformService,
   WorkspaceFilesListing,
+  WorkspaceHotReloadResult,
   WorkspaceOpenResult,
   WorkspaceService,
   WorkspaceTargetSummary,
@@ -195,13 +198,26 @@ export class WorkspaceClientService extends Service implements WorkspaceService 
     super(ctx, 'workspace');
     const transport = ctx.get('transport');
     if (transport) {
-      const off = transport.onNotification<TargetSnapshot>('workspace/snapshotChanged', (snap) => {
-        if (this.activeSnapshot?.snapshotId !== snap.snapshotId) {
-          this.activeSnapshot = snap;
-          this.ctx[Context.root].emit('workspace/snapshotChanged', snap);
-        }
+      const offSnap = transport.onNotification<TargetSnapshot>(
+        'workspace/snapshotChanged',
+        (snap) => {
+          if (this.activeSnapshot?.snapshotId !== snap.snapshotId) {
+            this.activeSnapshot = snap;
+            this.ctx[Context.root].emit('workspace/snapshotChanged', snap);
+          }
+        },
+      );
+      const offAssets = transport.onNotification<{
+        snapshotId: string;
+        targetName: string;
+        changedAssets: WatchedAssetChange[];
+      }>('workspace/assetsReloaded', (ev) => {
+        this.ctx[Context.root].emit('workspace/assetsReloaded', ev);
       });
-      ctx.effect(() => off);
+      ctx.effect(() => () => {
+        offSnap();
+        offAssets();
+      });
     }
   }
 
@@ -341,6 +357,56 @@ export class WorkspaceClientService extends Service implements WorkspaceService 
       externalFiles: [...this.activeSnapshot.externalFiles],
       filelistCount: this.activeSnapshot.sourceFiles.length,
     };
+  }
+
+  async checkHotReload(): Promise<WorkspaceHotReloadResult> {
+    const transport = this.getTransport();
+    if (transport) {
+      try {
+        const res = await transport.request<Record<string, never>, WorkspaceHotReloadResult>(
+          'host/workspace.pollHotReload',
+          {},
+        );
+        if (res.targets) {
+          this.targets = res.targets;
+        }
+        if (res.reloaded && res.snapshot) {
+          this.applySnapshot(res.snapshot);
+        }
+        return res;
+      } catch (err) {
+        if (!this.isMockMissingHandler(transport, err)) throw err;
+      }
+    }
+    return {
+      reloaded: false,
+      changedAssets: [],
+      watchedAssets: [],
+    };
+  }
+
+  async getWatchedAssets(): Promise<WatchedAssetStatus[]> {
+    const transport = this.getTransport();
+    if (transport) {
+      try {
+        const res = await transport.request<
+          Record<string, never>,
+          { watchedAssets?: WatchedAssetStatus[] }
+        >('host/workspace.getWatchedAssets', {});
+        return res.watchedAssets ?? [];
+      } catch (err) {
+        if (!this.isMockMissingHandler(transport, err)) throw err;
+      }
+    }
+    if (!this.activeSnapshot) return [];
+    const out: WatchedAssetStatus[] = [];
+    for (const p of this.activeSnapshot.libdbPaths) {
+      out.push({ path: p, kind: 'libdb', exists: true, sizeBytes: 0 });
+    }
+    for (const p of this.activeSnapshot.constraintPaths) {
+      out.push({ path: p, kind: 'constraint', exists: true, sizeBytes: 0 });
+    }
+    return out;
   }
 
   private applySnapshot(snapshot: TargetSnapshot): void {

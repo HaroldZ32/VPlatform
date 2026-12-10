@@ -13,6 +13,8 @@ export interface ProjectPanelCallbacks {
   onSwitchTarget(targetName: string): void;
   onReload(): void;
   onResolveMissingVariables(values: Record<string, string>): void;
+  onCheckHotReload?(): void;
+  onToggleAutoHotReload?(enabled: boolean): void;
 }
 
 function createSeverityBadge(dot: 'error' | 'warning' | 'clean', err: number, warn: number): HTMLElement | null {
@@ -221,6 +223,51 @@ export function renderProjectPanel(
     meta.append(dt, dd);
   }
   root.append(meta);
+
+  // LibDB & Constraint Hot-Reload Panel section (M2-T2).
+  const libConstraintAssets = model.watchedAssets.filter(
+    (a) => a.kind === 'libdb' || a.kind === 'constraint' || a.kind === 'policy' || a.kind === 'waiver',
+  );
+  const hotSection = document.createElement('div');
+  hotSection.className = 'vp-hotreload-panel';
+  const hotHeader = document.createElement('div');
+  hotHeader.className = 'vp-hotreload-header';
+  const hotTitle = document.createElement('strong');
+  hotTitle.textContent = `LibDB & Constraints Hot-Reload (${libConstraintAssets.length})`;
+  const hotBtn = document.createElement('button');
+  hotBtn.type = 'button';
+  hotBtn.textContent = 'Hot-Reload Now';
+  hotBtn.addEventListener('click', () => callbacks.onCheckHotReload?.());
+  const autoLabel = document.createElement('label');
+  const autoBox = document.createElement('input');
+  autoBox.type = 'checkbox';
+  autoBox.checked = model.autoHotReloadEnabled;
+  autoBox.addEventListener('change', () => callbacks.onToggleAutoHotReload?.(autoBox.checked));
+  autoLabel.append(autoBox, ' Auto-Watch');
+  hotHeader.append(hotTitle, hotBtn, autoLabel);
+  hotSection.append(hotHeader);
+
+  if (libConstraintAssets.length > 0) {
+    const ul = document.createElement('ul');
+    ul.className = 'vp-hotreload-list';
+    for (const asset of libConstraintAssets) {
+      const li = document.createElement('li');
+      const shortName = asset.path.split('/').pop() ?? asset.path;
+      li.title = asset.path;
+      li.textContent = `${asset.exists ? '✓' : '⚠'} [${asset.kind}] ${shortName} (${asset.sizeBytes} B)`;
+      ul.append(li);
+    }
+    hotSection.append(ul);
+  }
+  if (model.lastHotReloadChanges.length > 0) {
+    const banner = document.createElement('div');
+    banner.className = 'vp-hotreload-banner';
+    banner.textContent = `Last reload: ${model.lastHotReloadChanges
+      .map((c) => `${c.change} [${c.kind}] ${c.path.split('/').pop() ?? c.path}`)
+      .join(', ')}`;
+    hotSection.append(banner);
+  }
+  root.append(hotSection);
 
   if (model.diagnostics.length > 0) {
     const diagList = document.createElement('ul');

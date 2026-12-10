@@ -23,6 +23,7 @@ pub use filelist::{
 pub use provenance::{ConfigSource, Provenance, ProvenanceEntry, ResolutionStage, ValueView};
 pub use secret::{ApiKey, MASKED_VALUE, is_secret_name};
 pub use snapshot::{
-    TargetSnapshot, TargetSummary, WorkspaceFileNode, WorkspaceFilesListing, WorkspaceOpenResult,
-    WorkspaceSession, build_target_snapshot, list_workspace_files, sha256_hex,
+    AssetChangeKind, TargetSnapshot, TargetSummary, WatchedAssetChange, WatchedAssetKind,
+    WatchedAssetStatus, WorkspaceFileNode, WorkspaceFilesListing, WorkspaceHotReloadReport,
+    WorkspaceOpenResult, WorkspaceSession, build_target_snapshot, list_workspace_files, sha256_hex,
 };

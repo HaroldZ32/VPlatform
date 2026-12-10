@@ -222,6 +222,14 @@ impl HostServer {
                 let res = self.on_workspace_list_files(&params);
                 (reply_opt(id, res), false)
             }
+            "host/workspace.pollHotReload" => {
+                let res = self.on_workspace_poll_hot_reload();
+                (reply_opt(id, res), false)
+            }
+            "host/workspace.getWatchedAssets" => {
+                let res = self.on_workspace_get_watched_assets();
+                (reply_opt(id, res), false)
+            }
             "host/fs.readText" => {
                 let res = self.on_fs_read_text(&params);
                 (reply_opt(id, res), false)
@@ -526,6 +534,51 @@ impl HostServer {
         let listing = session.list_files(max_depth);
         serde_json::to_value(&listing)
             .map_err(|e| (-32000, format!("failed to serialize workspace files: {e}")))
+    }
+
+    fn on_workspace_poll_hot_reload(&mut self) -> Result<Value, (i32, String)> {
+        let session = self
+            .workspace
+            .as_mut()
+            .ok_or_else(|| (-32041, "no active workspace open".to_string()))?;
+        if let Some(report) = session.poll_watched_assets() {
+            let changed_val = serde_json::to_value(&report.changed_assets).unwrap_or(Value::Null);
+            let assets_notif = json!({
+                "jsonrpc": "2.0",
+                "method": "workspace/assetsReloaded",
+                "params": {
+                    "snapshotId": report.result.snapshot.snapshot_id,
+                    "targetName": report.result.snapshot.target_name,
+                    "changedAssets": changed_val,
+                }
+            });
+            (self.notify_sink)(assets_notif);
+            self.emit_workspace_snapshot(&report.result.snapshot);
+            Ok(json!({
+                "reloaded": true,
+                "changedAssets": report.changed_assets,
+                "snapshot": report.result.snapshot,
+                "targets": report.result.targets,
+                "watchedAssets": report.watched_assets,
+            }))
+        } else {
+            Ok(json!({
+                "reloaded": false,
+                "changedAssets": [],
+                "watchedAssets": session.watched_assets(),
+            }))
+        }
+    }
+
+    fn on_workspace_get_watched_assets(&self) -> Result<Value, (i32, String)> {
+        let session = self
+            .workspace
+            .as_ref()
+            .ok_or_else(|| (-32041, "no active workspace open".to_string()))?;
+        Ok(json!({
+            "snapshotId": session.active_snapshot().snapshot_id,
+            "watchedAssets": session.watched_assets(),
+        }))
     }
 
     fn on_fs_read_text(&self, params: &Value) -> Result<Value, (i32, String)> {
