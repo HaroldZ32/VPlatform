@@ -11,7 +11,7 @@ use vp_protocol::ExecEnvMode;
 use vplatform_host::HOST_VERSION;
 use vplatform_host::discovery::{default_search_roots, discover_plugins};
 use vplatform_host::env_isolation::HostEnvSnapshot;
-use vplatform_host::server::serve_host_loop;
+use vplatform_host::server::{serve_host_loop, serve_host_mux_loop};
 use vplatform_host::sys_unix::{
     count_listening_tcp_sockets, inspect_self_loader_maps, open_inherited_fd,
 };
@@ -22,6 +22,7 @@ enum CliCmd {
         vp_root: Option<PathBuf>,
         binary_in_fd: Option<i32>,
         binary_out_fd: Option<i32>,
+        stdio_mux: bool,
     },
     SelfCheck {
         vp_root: Option<PathBuf>,
@@ -32,7 +33,7 @@ fn print_usage() {
     println!(
         "vplatform-host {HOST_VERSION} - Engine-neutral zero-port EDA platform supervisor\n\n\
          USAGE:\n\
-         \x20 vplatform-host serve [--vp-root <dir>] [--binary-in-fd <n>] [--binary-out-fd <n>]\n\
+         \x20 vplatform-host serve [--vp-root <dir>] [--stdio-mux | --binary-in-fd <n> --binary-out-fd <n>]\n\
          \x20 vplatform-host selfcheck [--vp-root <dir>]"
     );
 }
@@ -49,11 +50,15 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliCmd, String>
             let mut vp_root = env::var_os("VP_ROOT").map(PathBuf::from);
             let mut binary_in_fd = None;
             let mut binary_out_fd = None;
+            let mut stdio_mux = false;
             while let Some(flag) = it.next() {
                 match flag.as_str() {
                     "--vp-root" => {
                         let v = it.next().ok_or("--vp-root requires a path")?;
                         vp_root = Some(PathBuf::from(v));
+                    }
+                    "--stdio-mux" => {
+                        stdio_mux = true;
                     }
                     "--binary-in-fd" => {
                         let v = it.next().ok_or("--binary-in-fd requires an integer fd")?;
@@ -72,10 +77,17 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliCmd, String>
                     other => return Err(format!("unknown flag for serve: {other}")),
                 }
             }
+            if stdio_mux && (binary_in_fd.is_some() || binary_out_fd.is_some()) {
+                return Err(
+                    "--stdio-mux cannot be combined with --binary-in-fd or --binary-out-fd"
+                        .to_string(),
+                );
+            }
             Ok(CliCmd::Serve {
                 vp_root,
                 binary_in_fd,
                 binary_out_fd,
+                stdio_mux,
             })
         }
         "selfcheck" => {
@@ -172,7 +184,19 @@ fn main() -> ExitCode {
             vp_root,
             binary_in_fd,
             binary_out_fd,
+            stdio_mux,
         }) => {
+            let stdin = io::stdin();
+            let stdout = io::stdout();
+            if stdio_mux {
+                if let Err(err) = serve_host_mux_loop(BufReader::new(stdin.lock()), stdout, vp_root)
+                {
+                    eprintln!("vplatform-host serve --stdio-mux error: {err}");
+                    return ExitCode::FAILURE;
+                }
+                return ExitCode::SUCCESS;
+            }
+
             let bin_in = match binary_in_fd {
                 Some(fd) => match open_inherited_fd(fd) {
                     Ok(f) => Some(f),
@@ -194,8 +218,6 @@ fn main() -> ExitCode {
                 None => None,
             };
 
-            let stdin = io::stdin();
-            let stdout = io::stdout();
             if let Err(err) = serve_host_loop(
                 BufReader::new(stdin.lock()),
                 stdout,
