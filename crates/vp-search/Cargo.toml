@@ -1,0 +1,18 @@
+[package]
+name = "vp-search"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Engine-neutral linear-time RE2 full-project search and pre-write verified replace for VPlatform"
+
+[lints]
+workspace = true
+
+[dependencies]
+regex.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

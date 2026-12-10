@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,6 +8,10 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createSourceSpan1Based } from '@vplatform/contracts';
 import { createWorkbenchKernel } from '@vplatform/kernel';
 import ChipInsightPlugin from '@vplatform/plugin-chipinsight';
+import FimPlugin from '@vplatform/plugin-fim';
+import SearchPlugin from '@vplatform/plugin-search';
+import TerminalPlugin from '@vplatform/plugin-terminal';
+import VcsPlugin from '@vplatform/plugin-vcs';
 import VEditEditorService from '@vplatform/plugin-vedit';
 import WorkspacePlugin from '@vplatform/plugin-workspace';
 import { ZeroPortHostBridge } from '../src/host_bridge.mjs';
@@ -582,6 +587,181 @@ test('M1-T3 E2E: ChipInsight waiver syncs VEdit squiggles, Workspace dots, and H
         ctx.command.listCommands().filter((c) => c.id.startsWith('chipinsight.')).length,
         0,
       );
+      await edFiber.dispose();
+      await wsFiber.dispose();
+      await ctx.fiber.dispose();
+    } finally {
+      await bridge.shutdown();
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('M1-T4 E2E: Search CJK jump/replace, real Git VCS, HostCleanEnv binary-pipe PTY terminal, and default-off FIM (0 TCP ports)', async () => {
+  const hostBin = path.join(REPO_ROOT, 'target/release/vplatform-host');
+  assert.ok(fs.existsSync(hostBin), `Expected release binary at ${hostBin}`);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vp-m1-t4-dev-suite-'));
+  try {
+    const repoDir = path.join(tmp, 'soc_git');
+    fs.mkdirSync(path.join(repoDir, 'rtl'), { recursive: true });
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'IC Tester',
+      GIT_AUTHOR_EMAIL: 'ic@example.com',
+      GIT_COMMITTER_NAME: 'IC Tester',
+      GIT_COMMITTER_EMAIL: 'ic@example.com',
+    };
+    execFileSync('git', ['init'], { cwd: repoDir, env: gitEnv });
+    execFileSync('git', ['config', 'user.name', 'IC Tester'], { cwd: repoDir, env: gitEnv });
+    execFileSync('git', ['config', 'user.email', 'ic@example.com'], { cwd: repoDir, env: gitEnv });
+
+    const svFile = path.join(repoDir, 'rtl', 'alu.sv');
+    // "// 中文注释 wire target_sig;" -> byte col 22, UTF-16 0-based col 13
+    fs.writeFileSync(
+      svFile,
+      '// 中文注释 wire target_sig;\nmodule alu(input logic a, output logic y);\n  assign y = a;\nendmodule\n',
+    );
+    fs.writeFileSync(path.join(repoDir, 'soc.f'), 'rtl/alu.sv\n');
+
+    const bridge = new ZeroPortHostBridge({
+      hostBinary: hostBin,
+      extraEnv: {
+        VP_RUNTIME_ROOT: '/opt/vplatform/runtime',
+        VP_ENV_SNAPSHOT_TAKEN: '1',
+        VP_ORIG_LD_LIBRARY_PATH: '/opt/eda/host_libs',
+        LD_LIBRARY_PATH: '/opt/vplatform/runtime/lib',
+      },
+    });
+    bridge.start();
+
+    try {
+      const ctx = await createWorkbenchKernel({
+        transport: wrapBridgeAsHostTransport(bridge),
+      });
+      const wsFiber = ctx.use(WorkspacePlugin);
+      const edFiber = ctx.use(VEditEditorService);
+      const searchFiber = ctx.use(SearchPlugin, { openPanelOnStart: true });
+      const vcsFiber = ctx.use(VcsPlugin, { openPanelOnStart: true });
+      const termFiber = ctx.use(TerminalPlugin, { openPanelOnStart: true });
+      const fimFiber = ctx.use(FimPlugin);
+      await Promise.all([wsFiber, edFiber, searchFiber, vcsFiber, termFiber, fimFiber]);
+
+      await ctx.command.executeCommand('workspace.open', repoDir);
+
+      // 1. Search CJK 0-offset jump + pre-write verified replace.
+      const sRes = await ctx.command.executeCommand('search.query', 'target_sig');
+      assert.equal(sRes.total, 1);
+      await ctx.command.executeCommand('search.openHit', sRes.hits[0]);
+      const opened = ctx.editor.getOpenDocuments()[0];
+      assert.equal(opened.activeRange?.start.line, 0);
+      assert.equal(
+        opened.activeRange?.start.character,
+        13,
+        'Search hit jump on CJK line must land at exact UTF-16 col 13',
+      );
+
+      const repRes = await ctx.command.executeCommand('search.replace', {
+        query: 'target_sig',
+        replacement: 'clean_sig',
+        dry_run: false,
+        expected_total_matches: 1,
+      });
+      assert.equal(repRes.files_modified, 1);
+      assert.ok(fs.readFileSync(svFile, 'utf8').includes('clean_sig'));
+
+      // 2. Real Git VCS via HostCleanEnv: status -> stage -> commit -> modify -> diff -> confirmation gate.
+      let vcsSt = await ctx.command.executeCommand('vcs.status');
+      assert.equal(vcsSt.backend, 'git');
+      assert.ok(vcsSt.changes.some((c) => c.path.includes('alu.sv')));
+
+      await ctx.command.executeCommand('vcs.write', {
+        op: 'git_stage',
+        paths: ['rtl/alu.sv', 'soc.f'],
+      });
+      const commitRes = await ctx.command.executeCommand('vcs.write', {
+        op: 'git_commit',
+        message: 'feat: initial rtl',
+      });
+      assert.equal(commitRes.outcome?.success, true);
+
+      fs.writeFileSync(svFile, '// local edit\nmodule alu; endmodule\n');
+      const diffRes = await ctx.command.executeCommand('vcs.diff', 'rtl/alu.sv');
+      assert.ok(diffRes.patch.includes('local edit'));
+
+      const unconfirmed = await ctx.command.executeCommand('vcs.write', {
+        op: 'git_discard',
+        paths: ['rtl/alu.sv'],
+        confirmed: false,
+      });
+      assert.equal(unconfirmed.requires_confirmation, true);
+
+      const confirmed = await ctx.command.executeCommand('vcs.write', {
+        op: 'git_discard',
+        paths: ['rtl/alu.sv'],
+        confirmed: true,
+      });
+      assert.equal(confirmed.outcome?.success, true);
+      assert.ok(fs.readFileSync(svFile, 'utf8').includes('clean_sig'));
+
+      // 3. Built-in PTY terminal over zero-copy binary pipes (`fd 3/4`) enforcing HostCleanEnv!
+      const ptyInfo = await ctx.command.executeCommand('terminal.spawn', {
+        shell: '/bin/sh',
+        cols: 100,
+        rows: 30,
+      });
+      assert.equal(ptyInfo.env_mode, 'host-clean');
+      assert.equal(ptyInfo.output_channel, 'binary');
+
+      await ctx.command.executeCommand(
+        'terminal.write',
+        ptyInfo.pty_id,
+        'echo "TERM_CLEAN_LD=$LD_LIBRARY_PATH TERM_CLEAN_RT=$VP_RUNTIME_ROOT"; exit 0\n',
+      );
+      let termOut = '';
+      for (let i = 0; i < 40; i += 1) {
+        termOut = await ctx.command.executeCommand('terminal.getOutput', ptyInfo.pty_id);
+        if (termOut.includes('TERM_CLEAN_LD=/opt/eda/host_libs')) break;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      assert.ok(
+        termOut.includes('TERM_CLEAN_LD=/opt/eda/host_libs TERM_CLEAN_RT='),
+        `Terminal PTY must enforce HostCleanEnv over binary pipe, got:\n${termOut}`,
+      );
+      assert.ok(
+        !termOut.includes('/opt/vplatform/runtime/lib'),
+        `Terminal PTY must never leak private runtime lib:\n${termOut}`,
+      );
+
+      // 4. FIM defaults strictly off (0 network calls).
+      const fimSt = await ctx.command.executeCommand('fim.status');
+      assert.equal(fimSt.enabled, false);
+      assert.equal(fimSt.available, false);
+
+      // 5. Verify 0 TCP listening ports & clean LIFO unmount of all 4 dev-suite plugins!
+      const ping = await bridge.request('host/ping', {});
+      assert.equal(ping.tcp_listeners, 0);
+
+      await Promise.all([
+        searchFiber.dispose(),
+        vcsFiber.dispose(),
+        termFiber.dispose(),
+        fimFiber.dispose(),
+      ]);
+      assert.equal(
+        ctx.command
+          .listCommands()
+          .filter(
+            (c) =>
+              c.id.startsWith('search.') ||
+              c.id.startsWith('vcs.') ||
+              c.id.startsWith('terminal.') ||
+              c.id.startsWith('fim.'),
+          ).length,
+        0,
+      );
+
       await edFiber.dispose();
       await wsFiber.dispose();
       await ctx.fiber.dispose();

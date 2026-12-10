@@ -3,6 +3,7 @@
 use crate::HOST_VERSION;
 use crate::discovery::{DiscoveryReport, default_search_roots, discover_plugins};
 use crate::env_isolation::HostEnvSnapshot;
+use crate::pty::{PtyManager, PtySpawnRequest};
 use crate::supervisor::{DaemonSupervisor, DynamicDaemonSpec, NotifySink};
 use crate::sys_unix::{count_listening_tcp_sockets, inspect_self_loader_maps};
 use crate::tasks::{BinarySink, TaskRunner, TaskSpawnRequest};
@@ -11,13 +12,25 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use vp_fim::{
+    ApiKey as FimApiKey, CompletionRequest, FimSettings, HttpTransport, Protocol as FimProtocol,
+    complete_with_transport,
+};
 use vp_protocol::{
     BinaryFrame, ExecEnvMode, read_binary_frame, read_jsonrpc_frame, write_binary_frame,
     write_jsonrpc_frame,
 };
+use vp_search::{TreeOptions, replace_in_files, search_tree};
+use vp_vcs::runner::{CommandOutput, CommandRunner, ensure_read_only};
+use vp_vcs::write::{
+    WriteError, WriteInvocation, WriteOp, WriteRequest, WriteRunner, ensure_write_allowed,
+};
 use vp_workspace::{Env as WorkspaceEnv, WorkspaceSession};
+
+const MAX_FIM_IN_FLIGHT: usize = 4;
 
 /// Core engine-neutral host state handling JSON-RPC requests over `stdin/stdout`.
 pub struct HostServer {
@@ -28,7 +41,12 @@ pub struct HostServer {
     discovery: DiscoveryReport,
     supervisor: DaemonSupervisor,
     tasks: TaskRunner,
+    pty: Arc<PtyManager>,
     workspace: Option<WorkspaceSession>,
+    fim_settings: FimSettings,
+    fim_generation: Arc<AtomicU64>,
+    fim_in_flight: Arc<AtomicUsize>,
+    shutting_down: Arc<AtomicBool>,
 }
 
 impl HostServer {
@@ -43,7 +61,16 @@ impl HostServer {
         let search_roots = default_search_roots(vp_root.as_deref());
         let discovery = discover_plugins(&search_roots, &host_version);
         let supervisor = DaemonSupervisor::new(env_snap.clone(), Arc::clone(&notify_sink));
-        let tasks = TaskRunner::new(env_snap.clone(), Arc::clone(&notify_sink), binary_sink);
+        let tasks = TaskRunner::new(
+            env_snap.clone(),
+            Arc::clone(&notify_sink),
+            binary_sink.clone(),
+        );
+        let pty = Arc::new(PtyManager::new(
+            env_snap.clone(),
+            Arc::clone(&notify_sink),
+            binary_sink,
+        ));
         Self {
             vp_root,
             host_version,
@@ -52,8 +79,18 @@ impl HostServer {
             discovery,
             supervisor,
             tasks,
+            pty,
             workspace: None,
+            fim_settings: FimSettings::disabled(),
+            fim_generation: Arc::new(AtomicU64::new(0)),
+            fim_in_flight: Arc::new(AtomicUsize::new(0)),
+            shutting_down: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    #[must_use]
+    pub fn pty_manager(&self) -> Arc<PtyManager> {
+        Arc::clone(&self.pty)
     }
 
     /// Handles a single JSON-RPC 2.0 frame and returns `(optional_response, should_exit)`.
@@ -197,6 +234,76 @@ impl HostServer {
                 let res = self.on_tool_resolve(&params);
                 (reply_opt(id, res), false)
             }
+            "host/search.query" => {
+                let res = self.on_search_query(&params);
+                (reply_opt(id, res), false)
+            }
+            "host/search.replace" => {
+                let res = self.on_search_replace(&params);
+                (reply_opt(id, res), false)
+            }
+            "host/vcs.status" => {
+                let res = self.on_vcs_status(&params);
+                (reply_opt(id, res), false)
+            }
+            "host/vcs.diff" => {
+                let res = self.on_vcs_diff(&params);
+                (reply_opt(id, res), false)
+            }
+            "host/vcs.log" => {
+                let res = self.on_vcs_log(&params);
+                (reply_opt(id, res), false)
+            }
+            "host/vcs.blame" => {
+                let res = self.on_vcs_blame(&params);
+                (reply_opt(id, res), false)
+            }
+            "host/vcs.write" => {
+                let res = self.on_vcs_write(&params);
+                (reply_opt(id, res), false)
+            }
+            "host/fim.configure" => {
+                let res = self.on_fim_configure(&params);
+                (reply_opt(id, res), false)
+            }
+            "host/fim.status" => {
+                let res = self.on_fim_status();
+                (reply_opt(id, res), false)
+            }
+            "host/fim.complete" => (self.dispatch_fim_complete(id, &params), false),
+            "host/pty.spawn" => {
+                let res = serde_json::from_value::<PtySpawnRequest>(params)
+                    .map_err(|e| (-32602, format!("invalid host/pty.spawn params: {e}")))
+                    .and_then(|mut req| {
+                        if req.cwd.is_none()
+                            && let Some(ws) = &self.workspace
+                        {
+                            req.cwd = Some(ws.active_snapshot().root_dir.clone());
+                        }
+                        self.pty.spawn(req)
+                    });
+                (reply_opt(id, res), false)
+            }
+            "host/pty.write" => {
+                let res = self.on_pty_write(&params);
+                (reply_opt(id, res), false)
+            }
+            "host/pty.resize" => {
+                let res = self.on_pty_resize(&params);
+                (reply_opt(id, res), false)
+            }
+            "host/pty.kill" => {
+                let pty_id = params.get("pty_id").and_then(Value::as_str).unwrap_or("");
+                let killed = self.pty.kill(pty_id);
+                (
+                    reply_opt(id, Ok(json!({ "pty_id": pty_id, "killed": killed }))),
+                    false,
+                )
+            }
+            "host/pty.list" => {
+                let sessions = self.pty.list();
+                (reply_opt(id, Ok(json!({ "sessions": sessions }))), false)
+            }
             "host/shutdown" => {
                 self.shutdown();
                 (reply_opt(id, Ok(json!({ "ok": true }))), true)
@@ -208,8 +315,11 @@ impl HostServer {
         }
     }
 
-    /// Gracefully terminates all supervised daemons and task process groups.
+    /// Gracefully terminates all supervised daemons, PTY sessions, and task process groups.
     pub fn shutdown(&mut self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        self.fim_generation.fetch_add(1, Ordering::SeqCst);
+        self.pty.shutdown_all();
         self.tasks.shutdown_all();
         self.supervisor.shutdown_all();
     }
@@ -601,6 +711,498 @@ impl HostServer {
             "note": "Optional tool binary not found in explicit, bundled, pack, PATH, or env locations",
         }))
     }
+
+    fn resolve_root_param(&self, params: &Value) -> Result<PathBuf, (i32, String)> {
+        if let Some(raw) = params.get("root").and_then(Value::as_str)
+            && !raw.trim().is_empty()
+        {
+            return resolve_file_uri_or_path(raw);
+        }
+        if let Some(ws) = &self.workspace {
+            return Ok(PathBuf::from(&ws.active_snapshot().root_dir));
+        }
+        Err((
+            -32040,
+            "no active workspace open and no 'root' parameter supplied".to_string(),
+        ))
+    }
+
+    fn build_tree_options(&self, params: &Value) -> TreeOptions {
+        let mut opts = TreeOptions::default();
+        if let Some(v) = params.get("case_sensitive").and_then(Value::as_bool) {
+            opts.case_sensitive = v;
+        }
+        if let Some(v) = params.get("whole_word").and_then(Value::as_bool) {
+            opts.whole_word = v;
+        }
+        if let Some(v) = params.get("regex").and_then(Value::as_bool) {
+            opts.regex = v;
+        }
+        if let Some(v) = params.get("all_matches").and_then(Value::as_bool) {
+            opts.all_matches = v;
+        }
+        if let Some(v) = params.get("verilog_only").and_then(Value::as_bool) {
+            opts.verilog_only = v;
+        }
+        if let Some(arr) = params.get("extensions").and_then(Value::as_array) {
+            opts.extensions = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect();
+        }
+        if let Some(max_res) = params.get("max_results").and_then(Value::as_u64) {
+            opts.max_results = (max_res as usize).clamp(1, 50_000);
+        }
+        if let Some(arr) = params.get("files").and_then(Value::as_array) {
+            opts.files = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(PathBuf::from)
+                .collect();
+        } else if params
+            .get("include_filelist")
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+            && let Some(ws) = &self.workspace
+        {
+            let snap = ws.active_snapshot();
+            opts.files = snap.source_files.iter().map(PathBuf::from).collect();
+        }
+        opts
+    }
+
+    fn on_search_query(&self, params: &Value) -> Result<Value, (i32, String)> {
+        let root = self.resolve_root_param(params)?;
+        let query = params.get("query").and_then(Value::as_str).unwrap_or("");
+        let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let limit = params
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map(|v| v as usize)
+            .unwrap_or(200)
+            .clamp(1, 5000);
+        let opts = self.build_tree_options(params);
+        let outcome = search_tree(&root, query, &opts).map_err(|e| (-32060, e.to_string()))?;
+        let total = outcome.hits.len();
+        let page_hits: Vec<_> = outcome.hits.into_iter().skip(offset).take(limit).collect();
+        Ok(json!({
+            "total": total,
+            "offset": offset,
+            "hits": page_hits,
+            "summary": outcome.summary,
+        }))
+    }
+
+    fn on_search_replace(&self, params: &Value) -> Result<Value, (i32, String)> {
+        let root = self.resolve_root_param(params)?;
+        let query = params
+            .get("query")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (-32602, "missing 'query' parameter".to_string()))?;
+        let replacement = params
+            .get("replacement")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (-32602, "missing 'replacement' parameter".to_string()))?;
+        let dry_run = params
+            .get("dry_run")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let expected_total = params
+            .get("expected_total_matches")
+            .and_then(Value::as_u64)
+            .map(|v| v as usize);
+        let opts = self.build_tree_options(params);
+        let outcome = replace_in_files(&root, query, replacement, &opts, dry_run, expected_total)
+            .map_err(|e| (-32061, e.to_string()))?;
+        serde_json::to_value(outcome)
+            .map_err(|e| (-32061, format!("failed to serialize replace outcome: {e}")))
+    }
+
+    fn vcs_runner(&self) -> HostCleanVcsRunner<'_> {
+        HostCleanVcsRunner {
+            env_snap: &self.env_snap,
+        }
+    }
+
+    fn on_vcs_status(&self, params: &Value) -> Result<Value, (i32, String)> {
+        let root = self.resolve_root_param(params)?;
+        let st = vp_vcs::status_with(&root, &self.vcs_runner());
+        serde_json::to_value(st)
+            .map_err(|e| (-32062, format!("failed to serialize vcs status: {e}")))
+    }
+
+    fn on_vcs_diff(&self, params: &Value) -> Result<Value, (i32, String)> {
+        let root = self.resolve_root_param(params)?;
+        let path = params
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (-32602, "missing 'path' parameter".to_string()))?;
+        let diff = vp_vcs::file_diff_with(&root, path, &self.vcs_runner());
+        serde_json::to_value(diff)
+            .map_err(|e| (-32062, format!("failed to serialize vcs diff: {e}")))
+    }
+
+    fn on_vcs_log(&self, params: &Value) -> Result<Value, (i32, String)> {
+        let root = self.resolve_root_param(params)?;
+        let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
+        let page = vp_vcs::log_page_with(&root, offset, limit, &self.vcs_runner());
+        serde_json::to_value(page)
+            .map_err(|e| (-32062, format!("failed to serialize vcs log: {e}")))
+    }
+
+    fn on_vcs_blame(&self, params: &Value) -> Result<Value, (i32, String)> {
+        let root = self.resolve_root_param(params)?;
+        let path = params
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (-32602, "missing 'path' parameter".to_string()))?;
+        let blame = vp_vcs::blame_with(&root, path, &self.vcs_runner());
+        serde_json::to_value(blame)
+            .map_err(|e| (-32062, format!("failed to serialize vcs blame: {e}")))
+    }
+
+    fn on_vcs_write(&self, params: &Value) -> Result<Value, (i32, String)> {
+        let root = self.resolve_root_param(params)?;
+        let op_val = params
+            .get("op")
+            .cloned()
+            .ok_or_else(|| (-32602, "missing 'op' parameter".to_string()))?;
+        let op: WriteOp = serde_json::from_value(op_val)
+            .map_err(|e| (-32602, format!("invalid vcs write op: {e}")))?;
+
+        let mut req = WriteRequest::new(root, op);
+        if let Some(arr) = params.get("paths").and_then(Value::as_array) {
+            req.paths = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect();
+        }
+        req.message = params
+            .get("message")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        req.author = params
+            .get("author")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        req.amend = params
+            .get("amend")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        req.name = params
+            .get("name")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        req.target = params
+            .get("target")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        req.mode = params
+            .get("mode")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        req.set_upstream = params
+            .get("set_upstream")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        req.confirmed = params
+            .get("confirmed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        req.credential_user = params
+            .get("credential_user")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        req.credential_password = params
+            .get("credential_password")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+
+        match vp_vcs::run_write_with(&req, &self.vcs_runner()) {
+            Ok(outcome) => Ok(json!({
+                "requires_confirmation": false,
+                "outcome": outcome,
+            })),
+            Err(WriteError::ConfirmationRequired { op, prompt }) => Ok(json!({
+                "requires_confirmation": true,
+                "op": op,
+                "prompt": prompt,
+            })),
+            Err(err) => Err((-32063, err.message())),
+        }
+    }
+
+    fn on_fim_configure(&mut self, params: &Value) -> Result<Value, (i32, String)> {
+        if let Some(enabled) = params.get("enabled").and_then(Value::as_bool) {
+            self.fim_settings.enabled = enabled;
+        }
+        if let Some(proto) = params.get("protocol") {
+            let parsed: FimProtocol = serde_json::from_value(proto.clone())
+                .map_err(|e| (-32602, format!("invalid FIM protocol: {e}")))?;
+            self.fim_settings.protocol = parsed;
+        }
+        if let Some(ep) = params.get("endpoint").and_then(Value::as_str) {
+            self.fim_settings.endpoint = ep.trim().to_string();
+        }
+        if let Some(model) = params.get("model").and_then(Value::as_str) {
+            self.fim_settings.model = model.trim().to_string();
+        }
+        if let Some(timeout_ms) = params.get("timeout_ms").and_then(Value::as_u64) {
+            self.fim_settings.timeout_ms = timeout_ms;
+        }
+        if let Some(max_tokens) = params.get("max_tokens").and_then(Value::as_u64) {
+            self.fim_settings.max_tokens = u32::try_from(max_tokens).unwrap_or(u32::MAX);
+        }
+        if let Some(api_key_val) = params.get("api_key") {
+            if api_key_val.is_null() {
+                self.fim_settings.api_key = None;
+            } else if let Some(raw) = api_key_val.as_str() {
+                self.fim_settings.api_key = if raw.trim().is_empty() {
+                    None
+                } else {
+                    Some(FimApiKey::new(raw))
+                };
+            }
+        }
+        // Invalidate any in-flight FIM HTTP completions against the previous configuration.
+        self.fim_generation.fetch_add(1, Ordering::SeqCst);
+        self.on_fim_status()
+    }
+
+    fn on_fim_status(&self) -> Result<Value, (i32, String)> {
+        let unavailable = self.fim_settings.unavailable();
+        Ok(json!({
+            "enabled": self.fim_settings.enabled,
+            "available": unavailable.is_none(),
+            "protocol": self.fim_settings.protocol,
+            "endpoint": self.fim_settings.endpoint,
+            "model": self.fim_settings.model,
+            "timeout_ms": self.fim_settings.timeout().as_millis() as u64,
+            "max_tokens": self.fim_settings.token_budget(),
+            "api_key_configured": self.fim_settings.api_key.as_ref().is_some_and(|k| !k.is_empty()),
+            "reason": unavailable.map(|e| e.reason()),
+        }))
+    }
+
+    /// Dispatches `host/fim.complete` off the serial JSON-RPC loop so slow or unresponsive FIM
+    /// endpoints never block `host/ping`, `host/fs.*`, `host/pty.*`, or `host/shutdown`.
+    ///
+    /// Preserves the zero-thread default-off invariant by returning synchronously whenever FIM is
+    /// disabled or incomplete.
+    fn dispatch_fim_complete(&self, id: Option<Value>, params: &Value) -> Option<Value> {
+        let req_id = id?;
+        if let Some(err) = self.fim_settings.unavailable() {
+            return reply_opt(
+                Some(req_id),
+                Ok(json!({
+                    "ok": false,
+                    "error_reason": err.reason(),
+                })),
+            );
+        }
+
+        // Bound concurrent in-flight HTTP threads against hung upstream servers.
+        let prev = self.fim_in_flight.fetch_add(1, Ordering::SeqCst);
+        if prev >= MAX_FIM_IN_FLIGHT {
+            self.fim_in_flight.fetch_sub(1, Ordering::SeqCst);
+            return reply_opt(
+                Some(req_id),
+                Ok(json!({
+                    "ok": false,
+                    "error_reason": "too many concurrent FIM requests",
+                })),
+            );
+        }
+
+        let my_gen = self.fim_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let prefix = params
+            .get("prefix")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let suffix = params
+            .get("suffix")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let settings = self.fim_settings.clone();
+        let generation = Arc::clone(&self.fim_generation);
+        let in_flight = Arc::clone(&self.fim_in_flight);
+        let shutting_down = Arc::clone(&self.shutting_down);
+        let notify = Arc::clone(&self.notify_sink);
+
+        let worker_id = req_id.clone();
+        let spawned = thread::Builder::new()
+            .name(format!("vp-fim-{my_gen}"))
+            .spawn(move || {
+                struct InFlightGuard(Arc<AtomicUsize>);
+                impl Drop for InFlightGuard {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
+                let _guard = InFlightGuard(in_flight);
+
+                if generation.load(Ordering::SeqCst) != my_gen {
+                    if !shutting_down.load(Ordering::SeqCst) {
+                        notify(json!({
+                            "jsonrpc": "2.0",
+                            "id": worker_id,
+                            "result": {
+                                "ok": false,
+                                "cancelled": true,
+                                "error_reason": "superseded",
+                            },
+                        }));
+                    }
+                    return;
+                }
+
+                let req = CompletionRequest::new(&prefix, &suffix);
+                let result = complete_with_transport(&settings, &req, &HttpTransport);
+
+                if shutting_down.load(Ordering::SeqCst) {
+                    return;
+                }
+                if generation.load(Ordering::SeqCst) != my_gen {
+                    notify(json!({
+                        "jsonrpc": "2.0",
+                        "id": worker_id,
+                        "result": {
+                            "ok": false,
+                            "cancelled": true,
+                            "error_reason": "superseded",
+                        },
+                    }));
+                    return;
+                }
+
+                let payload = match result {
+                    Ok(completion) => json!({
+                        "ok": true,
+                        "completion": completion,
+                    }),
+                    Err(err) => json!({
+                        "ok": false,
+                        "error_reason": err.reason(),
+                    }),
+                };
+                notify(json!({
+                    "jsonrpc": "2.0",
+                    "id": worker_id,
+                    "result": payload,
+                }));
+            });
+
+        if let Err(err) = spawned {
+            self.fim_in_flight.fetch_sub(1, Ordering::SeqCst);
+            return reply_opt(
+                Some(req_id),
+                Ok(json!({
+                    "ok": false,
+                    "error_reason": format!("failed to spawn FIM worker: {err}"),
+                })),
+            );
+        }
+
+        // Response will be delivered asynchronously via `notify_sink` under the shared stdout lock.
+        None
+    }
+
+    fn on_pty_write(&self, params: &Value) -> Result<Value, (i32, String)> {
+        let pty_id = params
+            .get("pty_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (-32602, "missing 'pty_id'".to_string()))?;
+        let data = params
+            .get("data")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (-32602, "missing 'data'".to_string()))?;
+        let written = self.pty.write(pty_id, data.as_bytes())?;
+        Ok(json!({ "ok": true, "bytes": written }))
+    }
+
+    fn on_pty_resize(&self, params: &Value) -> Result<Value, (i32, String)> {
+        let pty_id = params
+            .get("pty_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (-32602, "missing 'pty_id'".to_string()))?;
+        let cols = params
+            .get("cols")
+            .and_then(Value::as_u64)
+            .and_then(|v| u16::try_from(v).ok())
+            .ok_or_else(|| (-32602, "missing or invalid 'cols'".to_string()))?;
+        let rows = params
+            .get("rows")
+            .and_then(Value::as_u64)
+            .and_then(|v| u16::try_from(v).ok())
+            .ok_or_else(|| (-32602, "missing or invalid 'rows'".to_string()))?;
+        self.pty.resize(pty_id, cols, rows)?;
+        Ok(json!({ "ok": true, "cols": cols, "rows": rows }))
+    }
+}
+
+/// Runs VCS commands strictly inside `HostCleanEnv` so host `git`/`svn` never see bundled glibc.
+struct HostCleanVcsRunner<'a> {
+    env_snap: &'a HostEnvSnapshot,
+}
+
+impl CommandRunner for HostCleanVcsRunner<'_> {
+    fn run(
+        &self,
+        program: &str,
+        working_tree: &Path,
+        args: &[String],
+    ) -> Result<CommandOutput, String> {
+        ensure_read_only(program, args)?;
+        let mut extra_env = BTreeMap::new();
+        extra_env.insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
+        let mut cmd = self.env_snap.build_command(
+            Path::new(program),
+            args,
+            ExecEnvMode::HostClean,
+            None,
+            &extra_env,
+        );
+        cmd.current_dir(working_tree);
+        let out = cmd
+            .output()
+            .map_err(|e| format!("cannot run {program}: {e}"))?;
+        Ok(CommandOutput {
+            success: out.status.success(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        })
+    }
+}
+
+impl WriteRunner for HostCleanVcsRunner<'_> {
+    fn run_write(&self, inv: &WriteInvocation) -> Result<CommandOutput, String> {
+        ensure_write_allowed(inv.program, &inv.args)?;
+        let mut extra_env = BTreeMap::new();
+        for (k, v) in &inv.env {
+            extra_env.insert(k.clone(), v.clone());
+        }
+        let mut cmd = self.env_snap.build_command(
+            Path::new(inv.program),
+            &inv.args,
+            ExecEnvMode::HostClean,
+            None,
+            &extra_env,
+        );
+        cmd.current_dir(&inv.working_tree);
+        let out = cmd
+            .output()
+            .map_err(|e| format!("cannot run {}: {e}", inv.program))?;
+        Ok(CommandOutput {
+            success: out.status.success(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        })
+    }
 }
 
 fn resolve_file_uri_or_path(raw: &str) -> Result<PathBuf, (i32, String)> {
@@ -670,23 +1272,28 @@ where
         sink
     });
 
-    // Optional inbound binary channel handler (stream_id == 0 acts as a binary loopback echo for E2E verification).
+    let mut server = HostServer::new(vp_root, notify_sink, binary_sink.clone());
+
+    // Optional inbound binary channel handler:
+    // - stream_id == 0 acts as a binary loopback echo for E2E verification.
+    // - stream_id >= 1000 routes raw keyboard bytes directly to the matching PTY master.
     if let Some(mut bin_reader) = binary_in {
-        let bsink = binary_sink.clone();
+        let bsink = binary_sink;
+        let pty_mgr = server.pty_manager();
         let _ = thread::Builder::new()
             .name("vp-binary-rx".to_string())
             .spawn(move || {
                 while let Ok(Some(frame)) = read_binary_frame(&mut bin_reader) {
-                    if frame.header.stream_id == 0
-                        && let Some(sink) = &bsink
-                    {
-                        sink(frame);
+                    if frame.header.stream_id == 0 {
+                        if let Some(sink) = &bsink {
+                            sink(frame);
+                        }
+                    } else {
+                        let _ = pty_mgr.write_by_stream_id(frame.header.stream_id, &frame.payload);
                     }
                 }
             });
     }
-
-    let mut server = HostServer::new(vp_root, notify_sink, binary_sink);
 
     while let Some(msg) = read_jsonrpc_frame(&mut control_in)? {
         let (resp_opt, should_exit) = server.handle_message(msg);

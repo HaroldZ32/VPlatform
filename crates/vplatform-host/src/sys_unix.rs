@@ -154,3 +154,105 @@ pub fn is_elf_file(path: &Path) -> bool {
     let mut magic = [0u8; 4];
     f.read_exact(&mut magic).is_ok() && magic == [0x7F, b'E', b'L', b'F']
 }
+
+/// Owned POSIX PTY master/slave file pair opened strictly via `libc.so.6` (`posix_openpt`).
+pub struct PtyPair {
+    pub master: File,
+    pub slave: File,
+}
+
+/// Opens a new POSIX pseudo-terminal pair using pure `libc` (`posix_openpt` / `grantpt` /
+/// `unlockpt` / `ptsname_r`) with zero `libutil` dependency, and applies initial window size.
+pub fn open_pty_pair(cols: u16, rows: u16) -> io::Result<PtyPair> {
+    use std::ffi::CStr;
+
+    #[allow(unsafe_code)]
+    // SAFETY: `posix_openpt` is a standard POSIX syscall taking flag bits only.
+    let master_fd = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+    if master_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    #[allow(unsafe_code)]
+    // SAFETY: `master_fd` was just returned as a valid unique fd by `posix_openpt`.
+    let master = unsafe { File::from_raw_fd(master_fd) };
+
+    #[allow(unsafe_code)]
+    // SAFETY: `grantpt` and `unlockpt` operate on the valid owned PTY master fd.
+    let rc_grant = unsafe { libc::grantpt(master_fd) };
+    if rc_grant != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    #[allow(unsafe_code)]
+    // SAFETY: `unlockpt` unlocks the slave side of `master_fd`.
+    let rc_unlock = unsafe { libc::unlockpt(master_fd) };
+    if rc_unlock != 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let mut name_buf = [0 as libc::c_char; 256];
+    #[allow(unsafe_code)]
+    // SAFETY: `ptsname_r` writes a NUL-terminated slave device path into `name_buf` bounded by its length.
+    let rc_name = unsafe { libc::ptsname_r(master_fd, name_buf.as_mut_ptr(), name_buf.len()) };
+    if rc_name != 0 {
+        return Err(io::Error::from_raw_os_error(rc_name));
+    }
+
+    #[allow(unsafe_code)]
+    // SAFETY: `ptsname_r` succeeded and NUL-terminated `name_buf`.
+    let slave_cstr = unsafe { CStr::from_ptr(name_buf.as_ptr()) };
+    #[allow(unsafe_code)]
+    // SAFETY: `slave_cstr` is a valid NUL-terminated `/dev/pts/N` path.
+    let slave_fd = unsafe {
+        libc::open(
+            slave_cstr.as_ptr(),
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+        )
+    };
+    if slave_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    #[allow(unsafe_code)]
+    // SAFETY: `slave_fd` was just returned as a valid unique fd by `open`.
+    let slave = unsafe { File::from_raw_fd(slave_fd) };
+
+    let _ = set_pty_winsize(&master, cols, rows);
+    Ok(PtyPair { master, slave })
+}
+
+/// Applies `TIOCSWINSZ` dimensions onto a PTY master file descriptor.
+pub fn set_pty_winsize(master: &File, cols: u16, rows: u16) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let ws = libc::winsize {
+        ws_row: rows.max(1),
+        ws_col: cols.max(1),
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    #[allow(unsafe_code)]
+    // SAFETY: `TIOCSWINSZ` reads a valid `libc::winsize` struct pointer for the open PTY fd.
+    let rc = unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &ws) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Registers an async-signal-safe `pre_exec` hook creating a new session (`setsid`) and
+/// attaching stdin (FD 0, the PTY slave) as the child's controlling terminal (`TIOCSCTTY`).
+pub fn configure_pty_child_session(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    #[allow(unsafe_code)]
+    // SAFETY: The closure calls only async-signal-safe `setsid` and `ioctl(0, TIOCSCTTY, 0)`
+    // after `std::process::Command` has already dup2'd the PTY slave onto FD 0/1/2.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}

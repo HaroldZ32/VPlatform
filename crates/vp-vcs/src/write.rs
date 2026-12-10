@@ -1,0 +1,618 @@
+//! Explicit, separate write allowlist and irreversible-action confirmation gate for Git & SVN.
+//!
+//! - Disjoint from the read-only gate (`runner.rs`): writes NEVER pass `ensure_read_only`.
+//! - Typed `WriteOp` + `WriteRequest::invocation()` builds argv from validated fields so paths
+//!   can never turn into flags (`-`) or escape the working tree (`..` / absolute).
+//! - Irreversible operations (`GitDiscard`, `GitBranchDelete`, `GitReset`, `GitClean`,
+//!   `SvnRevert`, `SvnRemove`) require `confirmed: true` or return `WriteError::ConfirmationRequired`.
+//! - Credentials travel strictly in child process environment variables (zero on-disk files,
+//!   redacted in `Debug` and captured output).
+#![forbid(unsafe_code)]
+
+use crate::runner::{CommandOutput, subcommand_index, subcommand_of};
+use crate::{Backend, detect};
+use serde::{Deserialize, Serialize};
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+
+/// Typed write operations supported by the disjoint VCS write seam.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WriteOp {
+    GitStage,
+    GitUnstage,
+    GitDiscard,
+    GitCommit,
+    GitFetch,
+    GitPull,
+    GitPush,
+    GitBranchCreate,
+    GitBranchSwitch,
+    GitBranchDelete,
+    GitReset,
+    GitClean,
+    SvnAdd,
+    SvnCommit,
+    SvnUpdate,
+    SvnRevert,
+    SvnRemove,
+}
+
+impl WriteOp {
+    #[must_use]
+    pub const fn backend(self) -> Backend {
+        match self {
+            Self::GitStage
+            | Self::GitUnstage
+            | Self::GitDiscard
+            | Self::GitCommit
+            | Self::GitFetch
+            | Self::GitPull
+            | Self::GitPush
+            | Self::GitBranchCreate
+            | Self::GitBranchSwitch
+            | Self::GitBranchDelete
+            | Self::GitReset
+            | Self::GitClean => Backend::Git,
+            Self::SvnAdd
+            | Self::SvnCommit
+            | Self::SvnUpdate
+            | Self::SvnRevert
+            | Self::SvnRemove => Backend::Svn,
+        }
+    }
+
+    #[must_use]
+    pub const fn subcommand(self) -> &'static str {
+        match self {
+            Self::GitStage => "add",
+            Self::GitUnstage | Self::GitReset => "reset",
+            Self::GitDiscard | Self::GitBranchSwitch => "checkout",
+            Self::GitCommit => "commit",
+            Self::GitFetch => "fetch",
+            Self::GitPull => "pull",
+            Self::GitPush => "push",
+            Self::GitBranchCreate | Self::GitBranchDelete => "branch",
+            Self::GitClean => "clean",
+            Self::SvnAdd => "add",
+            Self::SvnCommit => "commit",
+            Self::SvnUpdate => "update",
+            Self::SvnRevert => "revert",
+            Self::SvnRemove => "remove",
+        }
+    }
+
+    #[must_use]
+    pub const fn requires_paths(self) -> bool {
+        matches!(
+            self,
+            Self::GitStage
+                | Self::GitUnstage
+                | Self::GitDiscard
+                | Self::GitClean
+                | Self::SvnAdd
+                | Self::SvnRevert
+                | Self::SvnRemove
+        )
+    }
+
+    #[must_use]
+    pub const fn requires_message(self) -> bool {
+        matches!(self, Self::GitCommit | Self::SvnCommit)
+    }
+
+    #[must_use]
+    pub const fn is_network(self) -> bool {
+        matches!(self, Self::GitFetch | Self::GitPull | Self::GitPush)
+    }
+
+    /// Irreversible operations require explicit user confirmation (`confirmed: true`) before execution.
+    #[must_use]
+    pub const fn is_irreversible(self) -> bool {
+        matches!(
+            self,
+            Self::GitDiscard
+                | Self::GitBranchDelete
+                | Self::GitReset
+                | Self::GitClean
+                | Self::SvnRevert
+                | Self::SvnRemove
+        )
+    }
+
+    #[must_use]
+    pub const fn confirmation_prompt(self) -> &'static str {
+        match self {
+            Self::GitDiscard => "Discard uncommitted local modifications permanently?",
+            Self::GitBranchDelete => "Delete Git branch permanently?",
+            Self::GitReset => "Reset Git HEAD / index?",
+            Self::GitClean => "Delete untracked files permanently?",
+            Self::SvnRevert => "Revert local Subversion modifications permanently?",
+            Self::SvnRemove => "Mark Subversion paths for deletion?",
+            _ => "Confirm VCS write operation?",
+        }
+    }
+}
+
+pub const GIT_WRITE_ALLOWED: &[&str] = &[
+    "add", "reset", "checkout", "commit", "fetch", "pull", "push", "branch", "clean",
+];
+pub const SVN_WRITE_ALLOWED: &[&str] = &["add", "commit", "update", "revert", "remove"];
+
+#[must_use]
+pub fn is_write_allowed(program: &str, args: &[String]) -> bool {
+    let table = match program {
+        "git" => GIT_WRITE_ALLOWED,
+        "svn" => SVN_WRITE_ALLOWED,
+        _ => return false,
+    };
+    let Some(idx) = subcommand_index(args) else {
+        return false;
+    };
+    args.get(idx)
+        .is_some_and(|sub| table.contains(&sub.as_str()))
+}
+
+pub fn ensure_write_allowed(program: &str, args: &[String]) -> Result<(), String> {
+    if !matches!(program, "git" | "svn") {
+        return Err(format!("unknown VCS tool '{program}': refused"));
+    }
+    let sub = subcommand_of(program, args);
+    if sub.is_empty() {
+        return Err(format!("{program} without a subcommand: refused"));
+    }
+    if !is_write_allowed(program, args) {
+        return Err(format!(
+            "operation '{program} {sub}' is not on the VCS write allowlist: refused"
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct WriteRequest {
+    pub root: PathBuf,
+    pub op: WriteOp,
+    pub paths: Vec<String>,
+    pub message: Option<String>,
+    pub author: Option<String>,
+    pub amend: bool,
+    pub name: Option<String>,
+    pub target: Option<String>,
+    pub mode: Option<String>,
+    pub set_upstream: bool,
+    pub confirmed: bool,
+    pub credential_user: Option<String>,
+    pub credential_password: Option<String>,
+}
+
+impl WriteRequest {
+    #[must_use]
+    pub fn new(root: impl Into<PathBuf>, op: WriteOp) -> Self {
+        Self {
+            root: root.into(),
+            op,
+            paths: Vec::new(),
+            message: None,
+            author: None,
+            amend: false,
+            name: None,
+            target: None,
+            mode: None,
+            set_upstream: false,
+            confirmed: false,
+            credential_user: None,
+            credential_password: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for WriteRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WriteRequest")
+            .field("root", &self.root)
+            .field("op", &self.op)
+            .field("paths", &self.paths)
+            .field("message", &self.message)
+            .field("author", &self.author)
+            .field("amend", &self.amend)
+            .field("name", &self.name)
+            .field("target", &self.target)
+            .field("mode", &self.mode)
+            .field("set_upstream", &self.set_upstream)
+            .field("confirmed", &self.confirmed)
+            .field("credential_user", &self.credential_user)
+            .field(
+                "credential_password",
+                &self.credential_password.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteInvocation {
+    pub program: &'static str,
+    pub working_tree: PathBuf,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriteOutcome {
+    pub backend: Backend,
+    pub op: WriteOp,
+    pub success: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteError {
+    ConfirmationRequired { op: WriteOp, prompt: &'static str },
+    Invalid(String),
+    Failed(String),
+}
+
+impl WriteError {
+    #[must_use]
+    pub fn message(&self) -> String {
+        match self {
+            Self::ConfirmationRequired { prompt, .. } => (*prompt).to_string(),
+            Self::Invalid(m) | Self::Failed(m) => m.clone(),
+        }
+    }
+}
+
+pub fn validate_rel_path(path: &str) -> Result<(), String> {
+    if path.trim().is_empty() {
+        return Err("empty path".to_string());
+    }
+    if path.starts_with('-') {
+        return Err(format!("path '{path}' must not start with '-'"));
+    }
+    if Path::new(path).is_absolute() {
+        return Err(format!("path '{path}' must be repository-relative"));
+    }
+    if path.chars().any(char::is_control) {
+        return Err(format!("path '{path}' contains control characters"));
+    }
+    for comp in Path::new(path).components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(format!("path '{path}' escapes working tree"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_ref(val: &str, label: &str) -> Result<(), String> {
+    if val.trim().is_empty() {
+        return Err(format!("empty {label}"));
+    }
+    if val.starts_with('-') {
+        return Err(format!("{label} '{val}' must not start with '-'"));
+    }
+    if val.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!(
+            "{label} '{val}' contains whitespace or control chars"
+        ));
+    }
+    Ok(())
+}
+
+impl WriteRequest {
+    /// Validates parameters, enforces irreversible confirmation gate, and constructs the safe argv.
+    pub fn invocation(&self) -> Result<WriteInvocation, WriteError> {
+        if !self.root.is_dir() {
+            return Err(WriteError::Invalid(format!(
+                "not a directory: {}",
+                self.root.display()
+            )));
+        }
+        let (backend, found) = detect(&self.root);
+        let Some(working_tree) = found else {
+            return Err(WriteError::Invalid(format!(
+                "not a Git or Subversion working tree: {}",
+                self.root.display()
+            )));
+        };
+        if backend != self.op.backend() {
+            return Err(WriteError::Invalid(format!(
+                "operation '{:?}' does not match detected backend '{:?}'",
+                self.op, backend
+            )));
+        }
+        if self.op.is_irreversible() && !self.confirmed {
+            return Err(WriteError::ConfirmationRequired {
+                op: self.op,
+                prompt: self.op.confirmation_prompt(),
+            });
+        }
+
+        let takes_paths = self.op.requires_paths()
+            || matches!(
+                self.op,
+                WriteOp::GitCommit | WriteOp::SvnCommit | WriteOp::SvnUpdate
+            );
+        if self.op.requires_paths() && self.paths.is_empty() {
+            return Err(WriteError::Invalid(format!(
+                "{:?} requires at least one path",
+                self.op
+            )));
+        }
+        if !takes_paths && !self.paths.is_empty() {
+            return Err(WriteError::Invalid(format!(
+                "{:?} does not accept paths",
+                self.op
+            )));
+        }
+        for p in &self.paths {
+            validate_rel_path(p).map_err(WriteError::Invalid)?;
+        }
+        if self.op.requires_message()
+            && self
+                .message
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+        {
+            return Err(WriteError::Invalid(format!(
+                "{:?} requires a non-empty commit message",
+                self.op
+            )));
+        }
+        if self.amend && self.op != WriteOp::GitCommit {
+            return Err(WriteError::Invalid(
+                "--amend is only valid for GitCommit".to_string(),
+            ));
+        }
+
+        match (&self.credential_user, &self.credential_password) {
+            (None, None) => {}
+            (Some(u), Some(p)) => {
+                if !self.op.is_network() {
+                    return Err(WriteError::Invalid(format!(
+                        "{:?} does not accept credentials",
+                        self.op
+                    )));
+                }
+                if u.is_empty() || p.is_empty() {
+                    return Err(WriteError::Invalid(
+                        "credentials must be non-empty when provided".to_string(),
+                    ));
+                }
+            }
+            _ => {
+                return Err(WriteError::Invalid(
+                    "credential_user and credential_password must be provided together".to_string(),
+                ));
+            }
+        }
+
+        let mut args: Vec<String> = Vec::new();
+        let mut env: Vec<(String, String)> = Vec::new();
+        let program = match backend {
+            Backend::Git => "git",
+            Backend::Svn => "svn",
+            Backend::None => unreachable!(),
+        };
+
+        if backend == Backend::Git && self.op.is_network() {
+            env.push(("GIT_TERMINAL_PROMPT".to_string(), "0".to_string()));
+            if let (Some(user), Some(password)) = (&self.credential_user, &self.credential_password)
+            {
+                // Pure child-environment credential passing: never in argv (`ps`) or on disk.
+                env.push(("VP_GIT_USERNAME".to_string(), user.clone()));
+                env.push(("VP_GIT_PASSWORD".to_string(), password.clone()));
+                args.push("-c".to_string());
+                args.push("credential.helper=".to_string());
+                args.push("-c".to_string());
+                args.push(
+                    "credential.helper=!f() { if [ \"$1\" = get ]; then printf 'username=%s\\npassword=%s\\n' \"$VP_GIT_USERNAME\" \"$VP_GIT_PASSWORD\"; fi; }; f"
+                        .to_string(),
+                );
+            }
+        }
+
+        args.push(self.op.subcommand().to_string());
+        match self.op {
+            WriteOp::GitStage | WriteOp::GitDiscard => {
+                args.push("--".to_string());
+                args.extend(self.paths.iter().cloned());
+            }
+            WriteOp::GitUnstage => {
+                args.push("HEAD".to_string());
+                args.push("--".to_string());
+                args.extend(self.paths.iter().cloned());
+            }
+            WriteOp::GitCommit => {
+                args.push("-m".to_string());
+                args.push(
+                    self.message
+                        .as_deref()
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string(),
+                );
+                if let Some(author) = self
+                    .author
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    args.push(format!("--author={author}"));
+                }
+                if self.amend {
+                    args.push("--amend".to_string());
+                }
+                if !self.paths.is_empty() {
+                    args.push("--".to_string());
+                    args.extend(self.paths.iter().cloned());
+                }
+            }
+            WriteOp::GitFetch => {
+                if let Some(remote) = self.target.as_deref() {
+                    validate_ref(remote, "remote").map_err(WriteError::Invalid)?;
+                    args.push(remote.to_string());
+                }
+            }
+            WriteOp::GitPull => {
+                args.push("--ff-only".to_string());
+                if let Some(remote) = self.target.as_deref() {
+                    validate_ref(remote, "remote").map_err(WriteError::Invalid)?;
+                    args.push(remote.to_string());
+                }
+                if let Some(branch) = self.name.as_deref() {
+                    validate_ref(branch, "branch").map_err(WriteError::Invalid)?;
+                    args.push(branch.to_string());
+                }
+            }
+            WriteOp::GitPush => {
+                if self.set_upstream {
+                    args.push("--set-upstream".to_string());
+                }
+                if let Some(remote) = self.target.as_deref() {
+                    validate_ref(remote, "remote").map_err(WriteError::Invalid)?;
+                    args.push(remote.to_string());
+                }
+                if let Some(branch) = self.name.as_deref() {
+                    validate_ref(branch, "branch").map_err(WriteError::Invalid)?;
+                    args.push(branch.to_string());
+                }
+            }
+            WriteOp::GitBranchCreate => {
+                let name = self
+                    .name
+                    .as_deref()
+                    .ok_or_else(|| WriteError::Invalid("branch name required".to_string()))?;
+                validate_ref(name, "branch").map_err(WriteError::Invalid)?;
+                args.push(name.to_string());
+                if let Some(start) = self.target.as_deref() {
+                    validate_ref(start, "start point").map_err(WriteError::Invalid)?;
+                    args.push(start.to_string());
+                }
+            }
+            WriteOp::GitBranchSwitch => {
+                let name = self
+                    .name
+                    .as_deref()
+                    .ok_or_else(|| WriteError::Invalid("branch name required".to_string()))?;
+                validate_ref(name, "branch").map_err(WriteError::Invalid)?;
+                args.push(name.to_string());
+                // Trailing `--` disambiguates `<branch>` as a tree-ish ref (Git 1.5+ / CentOS 7
+                // compatible) so Git never falls back to `git checkout <file>` and silently
+                // discards unstaged edits to a tracked file sharing the same name.
+                args.push("--".to_string());
+            }
+            WriteOp::GitBranchDelete => {
+                let name = self
+                    .name
+                    .as_deref()
+                    .ok_or_else(|| WriteError::Invalid("branch name required".to_string()))?;
+                validate_ref(name, "branch").map_err(WriteError::Invalid)?;
+                args.push("-d".to_string());
+                args.push(name.to_string());
+            }
+            WriteOp::GitReset => {
+                let mode = self.mode.as_deref().unwrap_or("mixed").trim();
+                if !matches!(mode, "soft" | "mixed" | "hard") {
+                    return Err(WriteError::Invalid(
+                        "reset mode must be soft, mixed, or hard".to_string(),
+                    ));
+                }
+                let target = self.target.as_deref().unwrap_or("HEAD");
+                validate_ref(target, "target").map_err(WriteError::Invalid)?;
+                args.push(format!("--{mode}"));
+                args.push(target.to_string());
+            }
+            WriteOp::GitClean => {
+                args.push("-f".to_string());
+                args.push("--".to_string());
+                args.extend(self.paths.iter().cloned());
+            }
+            WriteOp::SvnAdd => {
+                args.push("--non-interactive".to_string());
+                args.extend(self.paths.iter().cloned());
+            }
+            WriteOp::SvnCommit => {
+                args.push("--non-interactive".to_string());
+                args.push("--no-auth-cache".to_string());
+                args.push("-m".to_string());
+                args.push(
+                    self.message
+                        .as_deref()
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string(),
+                );
+                args.extend(self.paths.iter().cloned());
+            }
+            WriteOp::SvnUpdate => {
+                args.push("--non-interactive".to_string());
+                args.push("--no-auth-cache".to_string());
+                args.extend(self.paths.iter().cloned());
+            }
+            WriteOp::SvnRevert | WriteOp::SvnRemove => {
+                args.push("--non-interactive".to_string());
+                args.extend(self.paths.iter().cloned());
+            }
+        }
+
+        ensure_write_allowed(program, &args).map_err(WriteError::Failed)?;
+        Ok(WriteInvocation {
+            program,
+            working_tree,
+            args,
+            env,
+        })
+    }
+}
+
+pub trait WriteRunner {
+    fn run_write(&self, inv: &WriteInvocation) -> Result<CommandOutput, String>;
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemWriteRunner;
+
+impl WriteRunner for SystemWriteRunner {
+    fn run_write(&self, inv: &WriteInvocation) -> Result<CommandOutput, String> {
+        ensure_write_allowed(inv.program, &inv.args)?;
+        let mut cmd = Command::new(inv.program);
+        cmd.current_dir(&inv.working_tree)
+            .args(&inv.args)
+            .env_remove("LD_LIBRARY_PATH");
+        for (k, v) in &inv.env {
+            cmd.env(k, v);
+        }
+        let out = cmd
+            .output()
+            .map_err(|e| format!("cannot run {}: {e}", inv.program))?;
+        Ok(CommandOutput {
+            success: out.status.success(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        })
+    }
+}
+
+/// Executes a validated write request, redacting any password from captured output.
+pub fn execute_write<R: WriteRunner>(
+    req: &WriteRequest,
+    runner: &R,
+) -> Result<WriteOutcome, WriteError> {
+    let inv = req.invocation()?;
+    let mut out = runner.run_write(&inv).map_err(WriteError::Failed)?;
+    if let Some(secret) = req.credential_password.as_deref().filter(|s| !s.is_empty()) {
+        out.stdout = out.stdout.replace(secret, "<redacted>");
+        out.stderr = out.stderr.replace(secret, "<redacted>");
+    }
+    Ok(WriteOutcome {
+        backend: req.op.backend(),
+        op: req.op,
+        success: out.success,
+        stdout: out.stdout,
+        stderr: out.stderr,
+    })
+}

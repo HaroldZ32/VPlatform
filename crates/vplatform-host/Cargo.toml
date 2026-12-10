@@ -14,7 +14,10 @@ semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+vp-fim = { version = "0.1.0", path = "../vp-fim" }
 vp-protocol = { version = "0.1.0", path = "../vp-protocol" }
+vp-search = { version = "0.1.0", path = "../vp-search" }
+vp-vcs = { version = "0.1.0", path = "../vp-vcs" }
 vp-workspace = { version = "0.1.0", path = "../vp-workspace" }
 
 [dev-dependencies]

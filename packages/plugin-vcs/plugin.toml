@@ -1,0 +1,23 @@
+schema_version = 1
+
+[plugin]
+id = "vp-plugin-vcs"
+name = "Git & Subversion Source Control"
+version = "0.1.0"
+license = "MIT"
+description = "Engine-neutral Git & SVN source control panel with disjoint read/write allowlists, confirmation gates, and HostCleanEnv isolation"
+kind = "builtin"
+
+[engines]
+vplatform = ">=0.1.0, <1.0.0"
+
+[activation]
+events = ["*"]
+
+[services]
+provide = []
+consume = ["transport", "layout", "command"]
+
+[web]
+entry = "dist/index.js"
+export_name = "default"

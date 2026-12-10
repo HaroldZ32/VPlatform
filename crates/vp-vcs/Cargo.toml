@@ -1,0 +1,16 @@
+[package]
+name = "vp-vcs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Engine-neutral Git & Subversion (SVN) VCS backend with disjoint read/write allowlists and confirmation gates"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
