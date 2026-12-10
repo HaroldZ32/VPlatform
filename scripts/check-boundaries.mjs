@@ -258,9 +258,12 @@ function runSelfTest() {
 function runAudit() {
   const crates = listDirs('crates');
   const packages = listDirs('packages');
+  const plugins = listDirs('plugins');
   const shells = listDirs('shells');
 
-  console.log(`Inventory: crates=[${crates.join(', ')}] packages=[${packages.join(', ')}] shells=[${shells.join(', ')}]`);
+  console.log(
+    `Inventory: crates=[${crates.join(', ')}] packages=[${packages.join(', ')}] plugins=[${plugins.join(', ')}] shells=[${shells.join(', ')}]`,
+  );
 
   const violations = [];
 
@@ -296,6 +299,40 @@ function runAudit() {
         violations.push(
           ...validateSnippet({
             role,
+            pkgName,
+            filePath: path.relative(REPO_ROOT, file),
+            content,
+          }),
+        );
+      }
+    }
+  }
+
+  for (const pluginDir of plugins) {
+    const absDir = path.join(REPO_ROOT, 'plugins', pluginDir);
+    const pkgJsonPath = path.join(absDir, 'package.json');
+    if (fs.existsSync(pkgJsonPath)) {
+      const pkgJson = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8'));
+      const pkgName = pkgJson.name || pluginDir;
+      const deps = [
+        ...Object.keys(pkgJson.dependencies || {}),
+        ...Object.keys(pkgJson.devDependencies || {}),
+        ...Object.keys(pkgJson.peerDependencies || {}),
+      ];
+      violations.push(
+        ...validateSnippet({
+          role: 'plugin',
+          pkgName,
+          filePath: path.relative(REPO_ROOT, pkgJsonPath),
+          content: '',
+          manifestDeps: deps,
+        }),
+      );
+      for (const file of walkFiles(path.join(absDir, 'src'), ['.ts', '.tsx', '.js', '.mjs'])) {
+        const content = fs.readFileSync(file, 'utf8');
+        violations.push(
+          ...validateSnippet({
+            role: 'plugin',
             pkgName,
             filePath: path.relative(REPO_ROOT, file),
             content,

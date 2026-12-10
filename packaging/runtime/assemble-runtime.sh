@@ -171,10 +171,23 @@ cat > "${BUNDLE_DIR}/runtime/etc/fonts/fonts.conf" <<'EOF'
 </fontconfig>
 EOF
 
-# 4. Copy Micro-Client renderer web assets, Electron thin shell scripts, and notices.
+# 4. Copy Micro-Client renderer web assets, Electron thin shell scripts, bundled MIT plugin adapters, and notices.
 cp -a "${WEB_DIST}/." "${BUNDLE_DIR}/web/"
 cp -a "${REPO_ROOT}/shells/micro-client/src/." "${BUNDLE_DIR}/shell/"
 touch "${BUNDLE_DIR}/plugins/.keep" "${BUNDLE_DIR}/tools/packs/.keep"
+if [[ -d "${REPO_ROOT}/plugins" ]]; then
+    for plug_dir in "${REPO_ROOT}/plugins"/*; do
+        if [[ -f "${plug_dir}/plugin.toml" && -f "${plug_dir}/web/index.mjs" ]]; then
+            plug_name="$(basename -- "${plug_dir}")"
+            mkdir -p "${BUNDLE_DIR}/plugins/${plug_name}/web"
+            cp "${plug_dir}/plugin.toml" "${BUNDLE_DIR}/plugins/${plug_name}/plugin.toml"
+            if [[ -f "${plug_dir}/LICENSE" ]]; then
+                cp "${plug_dir}/LICENSE" "${BUNDLE_DIR}/plugins/${plug_name}/LICENSE"
+            fi
+            cp -a "${plug_dir}/web/." "${BUNDLE_DIR}/plugins/${plug_name}/web/"
+        fi
+    done
+fi
 cp "${REPO_ROOT}/LICENSE" "${BUNDLE_DIR}/LICENSE"
 cp "${REPO_ROOT}/THIRD_PARTY_NOTICES.md" "${BUNDLE_DIR}/THIRD_PARTY_NOTICES.md"
 

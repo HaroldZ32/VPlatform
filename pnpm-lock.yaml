@@ -36,11 +36,29 @@ importers:
         specifier: ^4.0.0
         version: 4.13.1
 
+  packages/plugin-vedit:
+    dependencies:
+      '@vplatform/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      cordis:
+        specifier: ^4.0.0-rc.15
+        version: 4.0.0-rc.15
+
   packages/plugin-workspace:
     dependencies:
       '@vplatform/contracts':
         specifier: workspace:*
         version: link:../contracts
+      cordis:
+        specifier: ^4.0.0-rc.15
+        version: 4.0.0-rc.15
+
+  plugins/vp-plugin-vericore:
+    dependencies:
+      '@vplatform/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
       cordis:
         specifier: ^4.0.0-rc.15
         version: 4.0.0-rc.15
@@ -53,6 +71,9 @@ importers:
       '@vplatform/kernel':
         specifier: workspace:*
         version: link:../../packages/kernel
+      '@vplatform/plugin-vedit':
+        specifier: workspace:*
+        version: link:../../packages/plugin-vedit
       '@vplatform/plugin-workspace':
         specifier: workspace:*
         version: link:../../packages/plugin-workspace

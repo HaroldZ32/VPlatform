@@ -1,6 +1,7 @@
 # Build & toolchain outputs
 /target/
 **/dist/
+/plugins/*/web/
 **/*.tsbuildinfo
 node_modules/
 
