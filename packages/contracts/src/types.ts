@@ -621,6 +621,10 @@ export interface WaveformProvider {
 export interface WaveformService {
   registerProvider(provider: WaveformProvider): Dispose;
   getProvider(): WaveformProvider | undefined;
+  loadWaveform(path: string, scopeMap?: { rtlPrefix: string; wavePrefix: string }): Promise<void>;
+  addSignals(anchors: ObjectAnchor[]): Promise<void>;
+  setCursor(timePs: bigint): Promise<void>;
+  queryValuesAtTime(hierPaths: string[], timePs: bigint): Promise<Record<string, string>>;
   openCounterexampleOrFailureTrace(spec: TraceJumpSpec): Promise<void>;
 }
 

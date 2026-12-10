@@ -1024,6 +1024,41 @@ export class WaveformKernelService extends Service implements WaveformService {
     return this.providers.values().next().value;
   }
 
+  async loadWaveform(
+    path: string,
+    scopeMap?: { rtlPrefix: string; wavePrefix: string },
+  ): Promise<void> {
+    const provider = this.getProvider();
+    if (!provider) {
+      throw new Error('No waveform provider registered to load waveform');
+    }
+    await provider.loadWaveform(path, scopeMap);
+  }
+
+  async addSignals(anchors: ObjectAnchor[]): Promise<void> {
+    const provider = this.getProvider();
+    if (!provider) {
+      throw new Error('No waveform provider registered to add signals');
+    }
+    await provider.addSignals(anchors);
+  }
+
+  async setCursor(timePs: bigint): Promise<void> {
+    const provider = this.getProvider();
+    if (!provider) {
+      throw new Error('No waveform provider registered to set cursor');
+    }
+    await provider.setCursor(timePs);
+  }
+
+  async queryValuesAtTime(hierPaths: string[], timePs: bigint): Promise<Record<string, string>> {
+    const provider = this.getProvider();
+    if (!provider) {
+      return {};
+    }
+    return provider.queryValuesAtTime(hierPaths, timePs);
+  }
+
   async openCounterexampleOrFailureTrace(spec: TraceJumpSpec): Promise<void> {
     const provider = this.getProvider();
     if (!provider) {
