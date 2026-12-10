@@ -366,3 +366,111 @@ while True:
 
     assert!(mgr.close(&summary.session_id));
 }
+
+#[test]
+fn wellen_sub_picosecond_comparisons_and_delta_cycle_xz_glitches_are_exact() {
+    let dir = tempdir().unwrap();
+
+    // 1. Sub-picosecond timescale (100fs): ticks 0 (0fs -> 0), 5 (500fs -> 1), 10 (1000fs -> 0).
+    let sub_ps_vcd = dir.path().join("sub_ps.vcd");
+    fs::write(
+        &sub_ps_vcd,
+        r#"$timescale 100fs $end
+$scope module tb $end
+$var wire 1 ! sig $end
+$upscope $end
+$enddefinitions $end
+#0
+0!
+#5
+1!
+#10
+0!
+"#,
+    )
+    .unwrap();
+
+    let mut mgr = WaveSessionManager::new();
+    let s1 = mgr
+        .open_with_env(&sub_ps_vcd, None, |_| BackendProcessEnv::default())
+        .unwrap();
+    // Querying 0ps MUST return tick 0 ("0"), NOT tick 5 (500fs -> "1").
+    let v0 = mgr
+        .query_values_at_time(
+            &s1.session_id,
+            &["tb.sig".to_string()],
+            0,
+            None,
+            ValueFormat::Auto,
+        )
+        .unwrap();
+    assert_eq!(v0.get("tb.sig").map(String::as_str), Some("0"));
+    let v1 = mgr
+        .query_values_at_time(
+            &s1.session_id,
+            &["tb.sig".to_string()],
+            1,
+            None,
+            ValueFormat::Auto,
+        )
+        .unwrap();
+    assert_eq!(v1.get("tb.sig").map(String::as_str), Some("0"));
+
+    // 2. Delta-cycle glitch `0 -> X -> 1` at the exact same timestamp #10:
+    //    Point query selects final settled "1", while LOD preserves MultiToggleWithXZ!
+    let delta_vcd = dir.path().join("delta_glitch.vcd");
+    fs::write(
+        &delta_vcd,
+        r#"$timescale 1ns $end
+$scope module tb $end
+$var wire 1 ! sig $end
+$upscope $end
+$enddefinitions $end
+#0
+0!
+#10
+0!
+x!
+1!
+#20
+1!
+"#,
+    )
+    .unwrap();
+    let s2 = mgr
+        .open_with_env(&delta_vcd, None, |_| BackendProcessEnv::default())
+        .unwrap();
+    let settled = mgr
+        .query_values_at_time(
+            &s2.session_id,
+            &["tb.sig".to_string()],
+            10_000,
+            None,
+            ValueFormat::Auto,
+        )
+        .unwrap();
+    assert_eq!(settled.get("tb.sig").map(String::as_str), Some("1"));
+
+    let (lod, bytes) = mgr
+        .query_viewport_lod(
+            &s2.session_id,
+            &ViewportLodRequest {
+                paths: vec!["tb.sig".to_string()],
+                start_time_ps: 0,
+                end_time_ps: 20_000,
+                pixel_width: 20,
+                scope_map: None,
+                format: ValueFormat::Auto,
+            },
+        )
+        .unwrap();
+    assert!(bytes.len() <= MAX_LOD_FRAME_BYTES);
+    assert_eq!(decode_lod_frame(&bytes).unwrap(), lod);
+    assert!(
+        lod.tracks[0]
+            .runs
+            .iter()
+            .any(|r| r.kind == LodBucketKind::MultiToggleWithXZ),
+        "delta-cycle 0 -> X -> 1 glitch at #10 must be flagged as MultiToggleWithXZ"
+    );
+}

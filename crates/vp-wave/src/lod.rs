@@ -174,14 +174,23 @@ pub fn build_lod_track(
             kinds.push(kind);
             stable_vals.push(current_val);
         } else if toggles == 1 {
-            // Single transition inside this bucket: update current state and render stable value.
+            // Single transition inside this bucket: if entering with an X/Z state and recovering
+            // to a known value mid-bucket, keep the bucket visibly marked as MultiToggleWithXZ
+            // so brief initial X/Z pulses are never erased.
+            let prev_xz = current_val.map(value_contains_xz).unwrap_or(false);
             current_val = bucket_last_val[b];
-            let kind = match current_val {
-                Some(v) => classify_stable_value(v, input.width),
-                None => LodBucketKind::NoData,
-            };
-            kinds.push(kind);
-            stable_vals.push(current_val);
+            let next_xz = current_val.map(value_contains_xz).unwrap_or(false);
+            if prev_xz && !next_xz {
+                kinds.push(LodBucketKind::MultiToggleWithXZ);
+                stable_vals.push(None);
+            } else {
+                let kind = match current_val {
+                    Some(v) => classify_stable_value(v, input.width),
+                    None => LodBucketKind::NoData,
+                };
+                kinds.push(kind);
+                stable_vals.push(current_val);
+            }
         } else {
             let had_prev_xz = current_val.map(value_contains_xz).unwrap_or(false);
             current_val = bucket_last_val[b];
@@ -498,5 +507,28 @@ mod tests {
         let decoded = decode_lod_frame(&bytes).unwrap();
         assert_eq!(decoded.tracks.len(), 64);
         assert_eq!(decoded, frame);
+    }
+
+    #[test]
+    fn lod_retains_incoming_xz_state_when_recovery_happens_in_single_transition_bucket() {
+        let track = SignalTrackTransitions {
+            handle_id: 1,
+            path: "tb.dut.sig".to_string(),
+            width: 1,
+            initial_value: Some("X".to_string()),
+            transitions: vec![(1, "0".to_string())],
+        };
+        let (frame, bytes) = build_and_encode_bounded_lod_frame(&[track], 0, 100, 10).unwrap();
+        assert!(bytes.len() <= MAX_LOD_FRAME_BYTES);
+        let decoded = decode_lod_frame(&bytes).unwrap();
+        assert_eq!(decoded, frame);
+        assert_eq!(
+            decoded.tracks[0].runs[0].kind,
+            LodBucketKind::MultiToggleWithXZ,
+            "first bucket recovering from incoming X at t=1 must preserve X visibility"
+        );
+        assert_eq!(decoded.tracks[0].runs[0].len, 1);
+        assert_eq!(decoded.tracks[0].runs[1].kind, LodBucketKind::Stable0);
+        assert_eq!(decoded.tracks[0].runs[1].len, 9);
     }
 }

@@ -133,10 +133,12 @@ impl WellenWaveBackend {
         if self.time_table.is_empty() {
             return None;
         }
-        // Number of entries with `raw_to_ps(t) <= time_ps`.
+        // Compare in exact femtoseconds (`u128`) before rounding to picoseconds so sub-ps
+        // timescales (e.g. 100fs) never select a future tick such as 500fs when querying 0ps.
+        let target_fs = ps_to_fs(time_ps);
         let count = self
             .time_table
-            .partition_point(|&raw_t| raw_to_ps(raw_t, self.timescale_fs) <= time_ps);
+            .partition_point(|&raw_t| raw_to_fs(raw_t, self.timescale_fs) <= target_fs);
         if count == 0 {
             None
         } else {
@@ -339,14 +341,17 @@ impl WaveBackend for WellenWaveBackend {
                 Some(self.format_value(val, meta, slice, req.format))
             });
 
-            // Collect transitions strictly inside `(start_time_ps, end_time_ps]` using binary search
-            // on `time_indices()` so huge multi-million-cycle traces skip straight to the window in O(log N).
-            // The settled value at `start_time_ps` is already captured by `initial_value`.
+            // Collect transitions strictly inside `(start_fs, end_fs]` using exact femtosecond binary
+            // search on `time_indices()` so huge traces skip straight to the window in O(log N) and
+            // sub-ps timescales never misclassify future ticks. Include ALL delta-cycle elements at
+            // each timestamp so intermediate `0 -> X -> 1` glitches are preserved in LOD buckets.
+            let start_fs = ps_to_fs(req.start_time_ps);
+            let end_fs = ps_to_fs(req.end_time_ps);
             let time_indices = signal.time_indices();
             let first_pos = time_indices.partition_point(|&ti| {
                 self.time_table
                     .get(ti as usize)
-                    .map(|&raw| raw_to_ps(raw, self.timescale_fs) <= req.start_time_ps)
+                    .map(|&raw| raw_to_fs(raw, self.timescale_fs) <= start_fs)
                     .unwrap_or(false)
             });
 
@@ -355,14 +360,25 @@ impl WaveBackend for WellenWaveBackend {
                 let Some(&raw_t) = self.time_table.get(ti as usize) else {
                     break;
                 };
-                let t_ps = raw_to_ps(raw_t, self.timescale_fs);
-                if t_ps > req.end_time_ps {
+                let t_fs = raw_to_fs(raw_t, self.timescale_fs);
+                if t_fs > end_fs {
                     break;
                 }
+                let mut t_ps = raw_to_ps(raw_t, self.timescale_fs);
+                // Preserve sub-ps transitions occurring strictly after `start_fs` inside bucket 0.
+                if t_fs > start_fs
+                    && t_ps == req.start_time_ps
+                    && req.end_time_ps > req.start_time_ps
+                {
+                    t_ps = req.start_time_ps.saturating_add(1);
+                }
                 if let Some(offset) = signal.get_offset(ti) {
-                    let val = signal.get_value_at(&offset, offset.elements.saturating_sub(1));
-                    let formatted = self.format_value(val, meta, slice, req.format);
-                    transitions.push((t_ps, formatted));
+                    let count = offset.elements.max(1);
+                    for elem in 0..count {
+                        let val = signal.get_value_at(&offset, elem);
+                        let formatted = self.format_value(val, meta, slice, req.format);
+                        transitions.push((t_ps, formatted));
+                    }
                 }
             }
 
@@ -489,9 +505,16 @@ fn resolve_timescale(ts: Option<Timescale>) -> (String, u128) {
     )
 }
 
+fn ps_to_fs(time_ps: u64) -> u128 {
+    u128::from(time_ps).saturating_mul(1_000)
+}
+
+fn raw_to_fs(raw_tick: u64, timescale_fs: u128) -> u128 {
+    u128::from(raw_tick).saturating_mul(timescale_fs)
+}
+
 fn raw_to_ps(raw_tick: u64, timescale_fs: u128) -> u64 {
-    let ps = u128::from(raw_tick)
-        .saturating_mul(timescale_fs)
+    let ps = raw_to_fs(raw_tick, timescale_fs)
         .checked_div(1_000)
         .unwrap_or(0);
     u64::try_from(ps).unwrap_or(u64::MAX)
