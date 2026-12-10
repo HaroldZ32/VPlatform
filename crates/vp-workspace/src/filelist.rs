@@ -53,6 +53,8 @@ pub struct FilelistDiagnostic {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParsedFilelists {
     pub filelists: Vec<PathBuf>,
+    /// All configured and nested `-f`/`-F` filelist paths referenced during parsing (including missing ones).
+    pub referenced_filelists: Vec<PathBuf>,
     pub source_files: Vec<PathBuf>,
     pub include_dirs: Vec<PathBuf>,
     pub defines: Vec<String>,
@@ -74,6 +76,9 @@ pub fn parse_filelists(
     let mut parser = Parser::new(normalize_path(top_base), variables);
     for fl in filelists {
         let abs_fl = resolve_against(&parser.top_base, &fl.to_string_lossy());
+        if parser.referenced_fl_seen.insert(abs_fl.clone()) {
+            parser.referenced_filelists.push(abs_fl.clone());
+        }
         if !abs_fl.is_file() {
             parser.diagnostics.push(FilelistDiagnostic {
                 file: abs_fl.to_string_lossy().into_owned(),
@@ -142,6 +147,8 @@ struct Parser<'a> {
     variables: &'a Variables,
     filelists: Vec<PathBuf>,
     filelists_seen: BTreeSet<PathBuf>,
+    referenced_filelists: Vec<PathBuf>,
+    referenced_fl_seen: BTreeSet<PathBuf>,
     source_files: Vec<PathBuf>,
     source_seen: BTreeSet<PathBuf>,
     include_dirs: Vec<PathBuf>,
@@ -164,6 +171,8 @@ impl<'a> Parser<'a> {
             variables,
             filelists: Vec::new(),
             filelists_seen: BTreeSet::new(),
+            referenced_filelists: Vec::new(),
+            referenced_fl_seen: BTreeSet::new(),
             source_files: Vec::new(),
             source_seen: BTreeSet::new(),
             include_dirs: Vec::new(),
@@ -183,6 +192,7 @@ impl<'a> Parser<'a> {
     fn finish(self) -> ParsedFilelists {
         ParsedFilelists {
             filelists: self.filelists,
+            referenced_filelists: self.referenced_filelists,
             source_files: self.source_files,
             include_dirs: self.include_dirs,
             defines: self.defines,
@@ -477,6 +487,9 @@ impl<'a> Parser<'a> {
         depth: u32,
     ) {
         let nested_path = resolve_against(lookup_base, nested);
+        if self.referenced_fl_seen.insert(nested_path.clone()) {
+            self.referenced_filelists.push(nested_path.clone());
+        }
         if !nested_path.is_file() {
             self.diagnostics.push(FilelistDiagnostic {
                 file: file.to_string_lossy().into_owned(),

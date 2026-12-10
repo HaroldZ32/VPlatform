@@ -177,6 +177,38 @@ export interface WorkspaceOpenResult {
   readonly provenance: WorkspaceProvenanceEntry[];
 }
 
+export type WatchedAssetKind =
+  | 'libdb'
+  | 'constraint'
+  | 'policy'
+  | 'waiver'
+  | 'filelist'
+  | 'config';
+
+export type AssetChangeKind = 'added' | 'modified' | 'removed';
+
+export interface WatchedAssetStatus {
+  readonly path: string;
+  readonly kind: WatchedAssetKind;
+  readonly exists: boolean;
+  readonly sizeBytes: number;
+  readonly modifiedMs?: number;
+}
+
+export interface WatchedAssetChange {
+  readonly path: string;
+  readonly kind: WatchedAssetKind;
+  readonly change: AssetChangeKind;
+}
+
+export interface WorkspaceHotReloadResult {
+  readonly reloaded: boolean;
+  readonly changedAssets: WatchedAssetChange[];
+  readonly snapshot?: TargetSnapshot;
+  readonly targets?: WorkspaceTargetSummary[];
+  readonly watchedAssets: WatchedAssetStatus[];
+}
+
 export interface WorkspaceService {
   getActiveSnapshot(): TargetSnapshot | undefined;
   setActiveSnapshot(snapshot: TargetSnapshot): void;
@@ -189,6 +221,8 @@ export interface WorkspaceService {
   reload(): Promise<TargetSnapshot>;
   updateVariables(vars: Record<string, string>): Promise<TargetSnapshot>;
   listFiles(maxDepth?: number): Promise<WorkspaceFilesListing>;
+  checkHotReload(): Promise<WorkspaceHotReloadResult>;
+  getWatchedAssets(): Promise<WatchedAssetStatus[]>;
   registerToolchainStatusProvider(
     providerId: string,
     provider: () => Promise<ToolchainStatusItem[]>,

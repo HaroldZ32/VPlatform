@@ -19,6 +19,7 @@ import type {
   TargetSnapshot,
   TaskService,
   WaiverService,
+  WatchedAssetChange,
   WaveformService,
   WorkspaceService,
 } from './types.js';
@@ -45,6 +46,11 @@ declare module 'cordis' {
 
   interface Events {
     'workspace/snapshotChanged'(snapshot: TargetSnapshot): void;
+    'workspace/assetsReloaded'(ev: {
+      snapshotId: string;
+      targetName: string;
+      changedAssets: WatchedAssetChange[];
+    }): void;
     'analysis/revisionChanged'(ev: {
       providerId: string;
       revision: number;

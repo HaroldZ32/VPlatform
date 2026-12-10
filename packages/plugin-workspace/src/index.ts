@@ -2,6 +2,8 @@ import type { Context } from 'cordis';
 import type {
   EvaluatedDiagnostic,
   TargetSnapshot,
+  WatchedAssetChange,
+  WatchedAssetStatus,
   WorkspaceFilesListing,
 } from '@vplatform/contracts';
 import { renderFilesPanel, renderProjectPanel } from './panels.js';
@@ -31,6 +33,8 @@ export const inject = ['workspace', 'layout', 'command', 'diagnostics'] as const
 export interface WorkspacePluginConfig {
   /** Auto-open Files and Project panels on activation (defaults to true). */
   readonly openPanelsOnStart?: boolean;
+  /** Optional hot-reload polling interval in ms (disabled by default; enable via command or UI). */
+  readonly autoHotReloadIntervalMs?: number;
 }
 
 /**
@@ -46,12 +50,26 @@ export interface WorkspacePluginConfig {
 export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
   let latestListing: WorkspaceFilesListing | undefined;
   let latestDiagnostics: ReadonlyArray<EvaluatedDiagnostic> = [];
+  let watchedAssets: ReadonlyArray<WatchedAssetStatus> = [];
+  let lastHotReloadChanges: ReadonlyArray<WatchedAssetChange> = [];
+  let autoHotReloadEnabled = false;
+  let hotReloadTimer: ReturnType<typeof setInterval> | undefined;
+  let hotReloadInFlight = false;
   let filesContainer: HTMLElement | undefined;
   let projectContainer: HTMLElement | undefined;
   let disposed = false;
 
+  const stopHotReloadTimer = (): void => {
+    if (hotReloadTimer !== undefined) {
+      clearInterval(hotReloadTimer);
+      hotReloadTimer = undefined;
+    }
+    autoHotReloadEnabled = false;
+  };
+
   ctx.effect(() => () => {
     disposed = true;
+    stopHotReloadTimer();
     filesContainer = undefined;
     projectContainer = undefined;
   });
@@ -86,6 +104,23 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
     }
   };
 
+  const refreshWatchedAssets = async (): Promise<void> => {
+    if (!ctx.workspace.getActiveSnapshot()) {
+      watchedAssets = [];
+      return;
+    }
+    try {
+      const assets = await ctx.workspace.getWatchedAssets();
+      if (!disposed) {
+        watchedAssets = assets;
+      }
+    } catch {
+      if (!disposed) {
+        watchedAssets = [];
+      }
+    }
+  };
+
   const computeFilesViewModel = (): FilesTreeViewModel =>
     buildFilesTreeViewModel(ctx.workspace.getActiveSnapshot(), latestListing, latestDiagnostics);
 
@@ -95,7 +130,48 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
       ctx.workspace.getActiveSnapshot(),
       ctx.workspace.getTargets(),
       statuses,
+      {
+        watchedAssets,
+        lastHotReloadChanges,
+        autoHotReloadEnabled,
+      },
     );
+  };
+
+  const checkHotReloadNow = async () => {
+    if (disposed || hotReloadInFlight) {
+      return { reloaded: false, changedAssets: [], watchedAssets: [...watchedAssets] };
+    }
+    hotReloadInFlight = true;
+    try {
+      const res = await ctx.workspace.checkHotReload();
+      if (!disposed) {
+        watchedAssets = res.watchedAssets;
+        if (res.reloaded) {
+          lastHotReloadChanges = res.changedAssets;
+          await syncAll();
+        } else {
+          await rerenderPanels();
+        }
+      }
+      return res;
+    } finally {
+      hotReloadInFlight = false;
+    }
+  };
+
+  const setAutoHotReload = (enabled: boolean, intervalMs = 1500): void => {
+    stopHotReloadTimer();
+    if (!enabled || disposed) {
+      void rerenderPanels();
+      return;
+    }
+    autoHotReloadEnabled = true;
+    const clampedMs = Math.max(250, intervalMs);
+    hotReloadTimer = setInterval(() => {
+      void checkHotReloadNow().catch(() => {});
+    }, clampedMs);
+    void rerenderPanels();
   };
 
   const rerenderPanels = async (): Promise<void> => {
@@ -123,12 +199,18 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
         onResolveMissingVariables: (vars) => {
           void ctx.command.executeCommand('workspace.resolveMissingVariables', vars);
         },
+        onCheckHotReload: () => {
+          void checkHotReloadNow();
+        },
+        onToggleAutoHotReload: (enabled) => {
+          setAutoHotReload(enabled);
+        },
       });
     }
   };
 
   const syncAll = async (): Promise<void> => {
-    await Promise.all([refreshListing(), refreshDiagnostics()]);
+    await Promise.all([refreshListing(), refreshDiagnostics(), refreshWatchedAssets()]);
     if (!disposed) {
       await rerenderPanels();
     }
@@ -208,7 +290,38 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
     id: 'workspace.getProjectViewModel',
     title: 'Workspace: Get Project Panel ViewModel',
     category: 'Workspace',
-    handler: async () => computeProjectViewModel(),
+    handler: async () => {
+      await refreshWatchedAssets();
+      return computeProjectViewModel();
+    },
+  });
+
+  ctx.command.registerCommand({
+    id: 'workspace.checkHotReload',
+    title: 'Workspace: Check & Hot-Reload LibDB / Constraints',
+    category: 'Workspace',
+    handler: async () => checkHotReloadNow(),
+  });
+
+  ctx.command.registerCommand({
+    id: 'workspace.getWatchedAssets',
+    title: 'Workspace: List Watched LibDB & Constraint Assets',
+    category: 'Workspace',
+    handler: async () => {
+      await refreshWatchedAssets();
+      return watchedAssets;
+    },
+  });
+
+  ctx.command.registerCommand({
+    id: 'workspace.setAutoHotReload',
+    title: 'Workspace: Toggle Automatic LibDB / Constraint Hot-Reload',
+    category: 'Workspace',
+    handler: (enabled: unknown, intervalMs?: unknown) => {
+      const ms = typeof intervalMs === 'number' && Number.isFinite(intervalMs) ? intervalMs : 1500;
+      setAutoHotReload(Boolean(enabled), ms);
+      return { autoHotReloadEnabled };
+    },
   });
 
   // Panel components (auto-disposed on unmount).
@@ -248,9 +361,18 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
     void syncAll();
   });
 
+  ctx.on('workspace/assetsReloaded', (ev) => {
+    lastHotReloadChanges = ev.changedAssets;
+    void refreshWatchedAssets().then(() => rerenderPanels());
+  });
+
   ctx.on('analysis/revisionChanged', () => {
     void refreshDiagnostics().then(() => rerenderPanels());
   });
+
+  if (config.autoHotReloadIntervalMs && config.autoHotReloadIntervalMs > 0) {
+    setAutoHotReload(true, config.autoHotReloadIntervalMs);
+  }
 
   // Synchronize any already-open workspace and active diagnostics immediately upon activation
   // (e.g. when the plugin mounts or reactivates after the host already loaded a workspace).

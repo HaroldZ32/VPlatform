@@ -760,3 +760,228 @@ test('Regression: live waveform values arriving while async layout is pending ar
   await fork.dispose();
   await ctx.fiber.dispose();
 });
+
+test('Regression: revision refresh syncs SchematicService activeGraph (for fan-in) and cancels when navigating away', async () => {
+  const ctx = new Context();
+  const commands = new Map();
+  const providers = new Map();
+  let activeGraph;
+
+  class MockCommand extends Service {
+    constructor(c) {
+      super(c, 'command');
+    }
+    registerCommand(cmd) {
+      commands.set(cmd.id, cmd);
+      return () => commands.delete(cmd.id);
+    }
+    async executeCommand(id, ...args) {
+      return commands.get(id).handler(...args);
+    }
+    listCommands() {
+      return Array.from(commands.values());
+    }
+  }
+  class MockLayout extends Service {
+    constructor(c) {
+      super(c, 'layout');
+    }
+    registerPanelComponent() {
+      return () => {};
+    }
+    openPanel() {
+      return () => {};
+    }
+    closePanel() {}
+    listPanels() {
+      return [];
+    }
+    setVncCrispMode() {}
+    isVncCrispMode() {
+      return true;
+    }
+    exportLayoutJson() {
+      return {};
+    }
+    restoreLayoutJson() {}
+  }
+  class MockSchematic extends Service {
+    constructor(c) {
+      super(c, 'schematic');
+    }
+    registerDataProvider(p) {
+      providers.set(p.id, p);
+      return () => providers.delete(p.id);
+    }
+    listDataProviders() {
+      return Array.from(providers.values());
+    }
+    renderSubgraph(graph, opts) {
+      activeGraph = { ...graph, nodes: [...graph.nodes], edges: [...graph.edges] };
+      this.ctx[Context.root].emit('schematic/graphChanged', {
+        graph: activeGraph,
+        mode: opts?.mode ?? 'replace',
+        reason: opts?.reason ?? 'direct',
+      });
+    }
+    async openConeForDiagnostic(providerId, diagnosticId) {
+      const p = providers.get(providerId);
+      const g = await p.getConeForDiagnostic(diagnosticId);
+      this.renderSubgraph(g, { mode: 'replace', reason: 'diagnostic-cone' });
+      return activeGraph;
+    }
+    async openModuleBlock() {
+      return undefined;
+    }
+    async traceFanIn(anchor, opts) {
+      const p = providers.values().next().value;
+      const delta = await p.traceFanIn(anchor, opts ?? { stopAt: 'seq', maxDepth: 2 });
+      const nodeMap = new Map(activeGraph.nodes.map((n) => [n.id, n]));
+      for (const n of delta.nodes) if (!nodeMap.has(n.id)) nodeMap.set(n.id, n);
+      const edgeMap = new Map(activeGraph.edges.map((e) => [e.id, e]));
+      for (const e of delta.edges) if (!edgeMap.has(e.id)) edgeMap.set(e.id, e);
+      activeGraph = {
+        ...activeGraph,
+        nodes: Array.from(nodeMap.values()),
+        edges: Array.from(edgeMap.values()),
+      };
+      this.ctx[Context.root].emit('schematic/graphChanged', {
+        graph: activeGraph,
+        mode: 'merge',
+        reason: 'fan-in',
+      });
+      return activeGraph;
+    }
+    async traceFanOut() {
+      return undefined;
+    }
+    async tracePathBetween() {
+      return undefined;
+    }
+    getActiveGraph() {
+      return activeGraph;
+    }
+    clear() {}
+    annotateLiveValues() {}
+    getLastAnnotations() {
+      return undefined;
+    }
+  }
+
+  await ctx.use(MockCommand);
+  await ctx.use(MockLayout);
+  await ctx.use(MockSchematic);
+
+  let rev = 1;
+  let releaseDelayedRefresh;
+  let delayNextDiagA = false;
+
+  ctx.schematic.registerDataProvider({
+    id: 'prov',
+    getConeForDiagnostic: async (diagId) => {
+      if (diagId === 'diag-A' && delayNextDiagA) {
+        delayNextDiagA = false;
+        await new Promise((r) => {
+          releaseDelayedRefresh = r;
+        });
+      }
+      if (diagId === 'diag-B') {
+        return {
+          providerId: 'prov',
+          revision: rev,
+          diagnostic_id: 'diag-B',
+          nodes: [{ id: 'node_B', kind: 'comb_op', label: 'B_gate', hier_path: 'top.B' }],
+          edges: [],
+        };
+      }
+      return {
+        providerId: 'prov',
+        revision: rev,
+        diagnostic_id: 'diag-A',
+        nodes:
+          rev === 1
+            ? [
+                { id: 'keep', kind: 'seq_flop', label: 'keep_q', hier_path: 'top.keep' },
+                { id: 'obsolete', kind: 'net_tie', label: 'old_err', hier_path: 'top.old' },
+              ]
+            : [{ id: 'keep', kind: 'seq_flop', label: 'keep_q', hier_path: 'top.keep' }],
+        edges:
+          rev === 1
+            ? [{ id: 'e_old', from: 'obsolete', to: 'keep', signal: 'old_sig', width: 1 }]
+            : [],
+      };
+    },
+    traceFanIn: async () => ({
+      providerId: 'prov',
+      revision: rev,
+      nodes: [
+        { id: 'new_drv', kind: 'comb_op', label: 'drv', hier_path: 'top.drv' },
+        { id: 'keep', kind: 'seq_flop', label: 'keep_q', hier_path: 'top.keep' },
+      ],
+      edges: [{ id: 'e_drv', from: 'new_drv', to: 'keep', signal: 'drv_sig', width: 1 }],
+    }),
+  });
+
+  const fork = ctx.plugin(SchematicPlugin, {
+    canvasContext: createMockCanvas2D().ctx,
+    scheduleFrame: (cb) => {
+      cb();
+      return () => {};
+    },
+  });
+  await Promise.resolve();
+
+  // 1. Open diag-A at rev 1, then publish rev 2 -> refresh must update SchematicService.activeGraph
+  // so subsequent traceFanIn does NOT resurrect removed `obsolete` node!
+  await ctx.command.executeCommand('schematic.openCone', 'prov', 'diag-A');
+  assert.equal(ctx.schematic.getActiveGraph().nodes.length, 2);
+
+  rev = 2;
+  ctx.emit('analysis/revisionChanged', {
+    providerId: 'prov',
+    revision: 2,
+    snapshotId: 's2',
+    activeFindings: 1,
+    waivedFindings: 0,
+    affectedUris: [],
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(ctx.schematic.getActiveGraph().revision, 2);
+  assert.equal(ctx.schematic.getActiveGraph().nodes.length, 1);
+
+  const afterFanIn = await ctx.command.executeCommand('schematic.expandFanIn', 'keep');
+  assert.equal(
+    afterFanIn.nodes.some((n) => n.id === 'obsolete'),
+    false,
+    'fan-in after revision refresh must NOT resurrect obsolete node removed in rev 2',
+  );
+  assert.equal(afterFanIn.nodes.length, 2);
+
+  // 2. Pending revision refresh for diag-A MUST be cancelled if user navigates to diag-B!
+  delayNextDiagA = true;
+  rev = 3;
+  ctx.emit('analysis/revisionChanged', {
+    providerId: 'prov',
+    revision: 3,
+    snapshotId: 's3',
+    activeFindings: 1,
+    waivedFindings: 0,
+    affectedUris: [],
+  });
+  await Promise.resolve();
+  // User switches to diag-B BEFORE diag-A's rev-3 refresh resolves.
+  await ctx.command.executeCommand('schematic.openCone', 'prov', 'diag-B');
+  releaseDelayedRefresh();
+  await new Promise((r) => setTimeout(r, 20));
+
+  const finalState = await ctx.command.executeCommand('schematic.getState');
+  assert.equal(
+    finalState.activeGraph.diagnostic_id,
+    'diag-B',
+    'stale pending refresh for diag-A must not overwrite newly opened diag-B',
+  );
+  assert.equal(ctx.schematic.getActiveGraph().diagnostic_id, 'diag-B');
+
+  await fork.dispose();
+  await ctx.fiber.dispose();
+});

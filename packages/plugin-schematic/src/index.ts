@@ -80,6 +80,8 @@ export interface SchematicPluginConfig {
   readonly scheduleFrame?: (cb: () => void) => () => void;
   /** Hide global `clk`/`rst` fanout wires as compact node badges by default (defaults to true). */
   readonly hideGlobalClockResetWires?: boolean;
+  /** Incrementally refresh the active logic cone when its provider publishes a newer analysis revision (defaults to true). */
+  readonly autoRefreshOnRevisionChange?: boolean;
 }
 
 export interface SchematicJumpOutcome {
@@ -125,13 +127,20 @@ export function apply(ctx: Context, config: SchematicPluginConfig = {}): void {
   });
 
   let activeGraph: ConeSubgraph | undefined;
+  let activeConeQuery:
+    | { readonly kind: 'diagnostic'; readonly providerId: string; readonly diagnosticId: string }
+    | { readonly kind: 'module'; readonly providerId: string; readonly moduleName: string }
+    | undefined;
   let currentLayout: SchematicLayoutResult | undefined;
   let anchors = new Map<string, NodeAnchorCoord>();
   let hideGlobalClockResetWires = config.hideGlobalClockResetWires ?? true;
+  const autoRefreshOnRevisionChange = config.autoRefreshOnRevisionChange ?? true;
   let liveValues: ReadonlyMap<string, string> = new Map();
   let liveTimePs: bigint | undefined;
   let revisionStale = false;
   let layoutGen = 0;
+  let revisionRefreshGen = 0;
+  let preserveAnchorsOnNextReplace = false;
   let lastApplyPromise: Promise<SchematicLayoutResult | undefined> = Promise.resolve(undefined);
   let panelOpened = false;
   let mountedDom: MountedSchematicDom | undefined;
@@ -205,18 +214,38 @@ export function apply(ctx: Context, config: SchematicPluginConfig = {}): void {
   const applyGraph = async (
     graph: ConeSubgraph,
     mode: SchematicGraphChangeMode,
-    _reason: SchematicChangeReason,
+    reason: SchematicChangeReason,
+    opts?: { readonly preserveAnchors?: boolean },
   ): Promise<SchematicLayoutResult | undefined> => {
     if (disposed) return undefined;
     ensurePanelOpen();
     controller.setVncCrispMode(ctx.layout.isVncCrispMode());
 
     const gen = ++layoutGen;
-    const useAnchors = mode === 'merge' && anchors.size > 0 ? new Map(anchors) : undefined;
+    const preserveAnchors = Boolean(opts?.preserveAnchors) || mode === 'merge';
+    const useAnchors = preserveAnchors && anchors.size > 0 ? new Map(anchors) : undefined;
     if (mode === 'replace') {
-      anchors.clear();
+      if (!preserveAnchors) {
+        anchors.clear();
+      }
       revisionStale = false;
       controller.setRevisionStale(false);
+    }
+
+    if (reason === 'diagnostic-cone' && graph.diagnostic_id) {
+      activeConeQuery = {
+        kind: 'diagnostic',
+        providerId: graph.providerId,
+        diagnosticId: graph.diagnostic_id,
+      };
+    } else if (reason === 'module-block' && graph.nodes.length > 0) {
+      activeConeQuery = {
+        kind: 'module',
+        providerId: graph.providerId,
+        moduleName: graph.nodes[0]!.label,
+      };
+    } else if (reason === 'path') {
+      activeConeQuery = undefined;
     }
 
     const rawResult = await layoutRunner.compute(graph, {
@@ -233,7 +262,7 @@ export function apply(ctx: Context, config: SchematicPluginConfig = {}): void {
     currentLayout = result;
     anchors = new Map(result.nodes.map((n) => [n.id, { x: n.x, y: n.y }]));
     controller.setLiveTimestamp(liveTimePs, false);
-    controller.setLayout(result, { autoFit: mode === 'replace' });
+    controller.setLayout(result, { autoFit: mode === 'replace' && !preserveAnchors });
     mountedDom?.updateStatusBar(formatStatusText());
     return result;
   };
@@ -383,13 +412,21 @@ export function apply(ctx: Context, config: SchematicPluginConfig = {}): void {
 
   // Subscribe to neutral schematic, waveform live-value, and analysis revision events.
   ctx.on('schematic/graphChanged', (ev) => {
-    lastApplyPromise = applyGraph(ev.graph, ev.mode, ev.reason);
+    const preserveAnchors = preserveAnchorsOnNextReplace && ev.mode === 'replace';
+    preserveAnchorsOnNextReplace = false;
+    // Invalidate any in-flight revision refresh whenever the user navigates to a different graph.
+    if (ev.mode === 'replace' && !preserveAnchors) {
+      revisionRefreshGen += 1;
+    }
+    lastApplyPromise = applyGraph(ev.graph, ev.mode, ev.reason, { preserveAnchors });
   });
 
   ctx.on('schematic/graphCleared', () => {
     layoutGen += 1;
+    revisionRefreshGen += 1;
     lastApplyPromise = Promise.resolve(undefined);
     activeGraph = undefined;
+    activeConeQuery = undefined;
     currentLayout = undefined;
     anchors.clear();
     revisionStale = false;
@@ -403,11 +440,67 @@ export function apply(ctx: Context, config: SchematicPluginConfig = {}): void {
   });
 
   ctx.on('analysis/revisionChanged', (ev) => {
-    if (activeGraph && activeGraph.providerId === ev.providerId && ev.revision > activeGraph.revision) {
-      revisionStale = true;
-      controller.setRevisionStale(true);
-      mountedDom?.updateStatusBar(formatStatusText());
+    if (!activeGraph || activeGraph.providerId !== ev.providerId || ev.revision <= activeGraph.revision) {
+      return;
     }
+    revisionStale = true;
+    controller.setRevisionStale(true);
+    mountedDom?.updateStatusBar(formatStatusText());
+
+    if (!autoRefreshOnRevisionChange || !activeConeQuery || activeConeQuery.providerId !== ev.providerId) {
+      return;
+    }
+    const provider = ctx.schematic
+      .listDataProviders()
+      .find((p) => p.id === activeConeQuery!.providerId);
+    if (!provider) return;
+
+    const myRefreshGen = ++revisionRefreshGen;
+    const query = activeConeQuery;
+    const fetchPromise =
+      query.kind === 'diagnostic' && provider.getConeForDiagnostic
+        ? provider.getConeForDiagnostic(query.diagnosticId)
+        : query.kind === 'module' && provider.getModuleBlockGraph
+          ? provider.getModuleBlockGraph(query.moduleName)
+          : undefined;
+    if (!fetchPromise) return;
+
+    void fetchPromise
+      .then(async (refreshed) => {
+        const stillMatchesQuery =
+          activeConeQuery &&
+          activeConeQuery.kind === query.kind &&
+          activeConeQuery.providerId === query.providerId &&
+          (query.kind === 'diagnostic'
+            ? activeConeQuery.kind === 'diagnostic' &&
+              activeConeQuery.diagnosticId === query.diagnosticId
+            : activeConeQuery.kind === 'module' && activeConeQuery.moduleName === query.moduleName);
+        if (
+          disposed ||
+          myRefreshGen !== revisionRefreshGen ||
+          !stillMatchesQuery ||
+          !refreshed ||
+          refreshed.revision < ev.revision
+        ) {
+          return;
+        }
+        // Publish through `ctx.schematic.renderSubgraph` so `SchematicService.getActiveGraph()`
+        // and subsequent `traceFanIn`/`traceFanOut` merges operate on the refreshed snapshot while
+        // preserving exact 0-px anchors for surviving nodes.
+        preserveAnchorsOnNextReplace = true;
+        try {
+          ctx.schematic.renderSubgraph(refreshed, {
+            mode: 'replace',
+            reason: query.kind === 'diagnostic' ? 'diagnostic-cone' : 'module-block',
+          });
+        } finally {
+          preserveAnchorsOnNextReplace = false;
+        }
+        await lastApplyPromise;
+      })
+      .catch(() => {
+        // Retain non-intrusive stale banner if incremental refresh fails.
+      });
   });
 
   // Hydrate any graph or live annotations already present in `ctx.schematic` before mount.

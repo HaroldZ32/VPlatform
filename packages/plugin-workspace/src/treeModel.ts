@@ -5,6 +5,8 @@ import type {
   SimVerificationSpec,
   TargetSnapshot,
   ToolchainStatusItem,
+  WatchedAssetChange,
+  WatchedAssetStatus,
   WorkspaceFileNode,
   WorkspaceFilesListing,
   WorkspaceTargetSummary,
@@ -62,6 +64,9 @@ export interface ProjectPanelViewModel {
   readonly missingVariables: ReadonlyArray<string>;
   readonly diagnostics: ReadonlyArray<FilelistDiagnostic>;
   readonly toolchainStatuses: ReadonlyArray<ToolchainStatusItem>;
+  readonly watchedAssets: ReadonlyArray<WatchedAssetStatus>;
+  readonly lastHotReloadChanges: ReadonlyArray<WatchedAssetChange>;
+  readonly autoHotReloadEnabled: boolean;
 }
 
 function emptyDiag(): FileDiagnosticSummary {
@@ -171,7 +176,15 @@ export function buildProjectPanelViewModel(
   snapshot: TargetSnapshot | undefined,
   targets: ReadonlyArray<WorkspaceTargetSummary>,
   toolchainStatuses: ReadonlyArray<ToolchainStatusItem> = [],
+  hotReload?: {
+    readonly watchedAssets?: ReadonlyArray<WatchedAssetStatus>;
+    readonly lastHotReloadChanges?: ReadonlyArray<WatchedAssetChange>;
+    readonly autoHotReloadEnabled?: boolean;
+  },
 ): ProjectPanelViewModel {
+  const watchedAssets = hotReload?.watchedAssets ?? [];
+  const lastHotReloadChanges = hotReload?.lastHotReloadChanges ?? [];
+  const autoHotReloadEnabled = Boolean(hotReload?.autoHotReloadEnabled);
   if (!snapshot) {
     return {
       hasWorkspace: false,
@@ -193,6 +206,9 @@ export function buildProjectPanelViewModel(
       missingVariables: [],
       diagnostics: [],
       toolchainStatuses,
+      watchedAssets,
+      lastHotReloadChanges,
+      autoHotReloadEnabled,
     };
   }
 
@@ -216,5 +232,8 @@ export function buildProjectPanelViewModel(
     missingVariables: snapshot.missingVariables,
     diagnostics: snapshot.diagnostics,
     toolchainStatuses,
+    watchedAssets,
+    lastHotReloadChanges,
+    autoHotReloadEnabled,
   };
 }

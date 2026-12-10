@@ -5,6 +5,7 @@ import { createSourceSpan1Based } from '@vplatform/contracts';
 import ChipInsightPlugin, {
   VirtualDiagnosticStore,
   buildHierarchyTree,
+  buildRcaFoldedRows,
   buildSarif210Report,
   computeVirtualWindow,
   disposeFindingsScaffold,
@@ -980,6 +981,194 @@ test('SARIF export does not truncate >50k findings, rejects incomplete providers
     URL.createObjectURL = prevCreateObj;
     URL.revokeObjectURL = prevRevokeObj;
   }
+
+  await ciFiber.dispose();
+  await root.fiber.dispose();
+});
+
+test('M2-T2 Graph-RCA folding collapses derived warnings under root cause and expands/folds on command', async () => {
+  const items = [
+    makeFinding(1, {
+      id: 'd-derived-1',
+      rule_id: 'CDC-SYNC',
+      severity: 'Warning',
+      cluster_id: 'RCA-CLK-1',
+      hier_path: 'soc_top.u_dma.r1',
+      message: 'derived unsynced crossing 1',
+    }),
+    makeFinding(2, {
+      id: 'd-root-1',
+      rule_id: 'CLK-UNDCL',
+      severity: 'Error',
+      cluster_id: 'RCA-CLK-1',
+      hier_path: 'soc_top.u_clkgen',
+      message: 'root missing clock constraint',
+    }),
+    makeFinding(3, {
+      id: 'd-derived-2',
+      rule_id: 'CDC-SYNC',
+      severity: 'Warning',
+      cluster_id: 'RCA-CLK-1',
+      hier_path: 'soc_top.u_dma.r2',
+      message: 'derived unsynced crossing 2',
+    }),
+    makeFinding(4, {
+      id: 'd-standalone',
+      rule_id: 'WIDTH-MISMATCH',
+      severity: 'Warning',
+      hier_path: 'soc_top.u_alu',
+      message: 'standalone width warning',
+    }),
+  ];
+  const rcaClusters = [
+    {
+      providerId: 'mock-lint',
+      cluster_id: 'RCA-CLK-1',
+      root_diagnostic_id: 'd-root-1',
+      summary: 'Missing clock constraint causes 2 downstream CDC warnings',
+      derived_count: 2,
+      affected_hier_paths: ['soc_top.u_clkgen', 'soc_top.u_dma.r1', 'soc_top.u_dma.r2'],
+    },
+  ];
+
+  // Pure model: collapsed by default folds 2 derived items into 1 root + 1 standalone = 2 rows.
+  const folded = buildRcaFoldedRows(items, rcaClusters, new Set());
+  assert.equal(folded.rows.length, 2);
+  assert.equal(folded.hiddenDerivedCount, 2);
+  assert.equal(folded.rows[0].kind, 'cluster-root');
+  assert.equal(folded.rows[0].item.id, 'd-root-1');
+  assert.equal(folded.rows[0].derivedCount, 2);
+  assert.equal(folded.rows[0].collapsed, true);
+  assert.equal(folded.rows[1].kind, 'standalone');
+
+  // Expanded reveals derived children immediately below root at depth 1.
+  const expanded = buildRcaFoldedRows(items, rcaClusters, new Set(['RCA-CLK-1']));
+  assert.equal(expanded.rows.length, 4);
+  assert.equal(expanded.hiddenDerivedCount, 0);
+  assert.equal(expanded.rows[0].item.id, 'd-root-1');
+  assert.equal(expanded.rows[1].kind, 'cluster-derived');
+  assert.equal(expanded.rows[1].depth, 1);
+  assert.equal(expanded.rows[2].kind, 'cluster-derived');
+  assert.equal(expanded.rows[3].kind, 'standalone');
+
+  // Full ChipInsight plugin integration for toggleCluster / collapseAllClusters / expandAllClusters.
+  const root = new Context();
+  const commands = new Map();
+  class MockDiag extends Service {
+    constructor(c) {
+      super(c, 'diagnostics');
+    }
+    registerProvider() {
+      return () => {};
+    }
+    listProviders() {
+      return [{ id: 'mock-lint', displayName: 'Mock Lint' }];
+    }
+    async queryDiagnostics(q) {
+      return { total: items.length, items: items.slice(q.offset, q.offset + q.limit) };
+    }
+    async getRootCauseClusters() {
+      return rcaClusters;
+    }
+  }
+  class MockWaiver extends Service {
+    constructor(c) {
+      super(c, 'waiver');
+    }
+    registerProvider() {
+      return () => {};
+    }
+    getProvider() {
+      return undefined;
+    }
+    listProviders() {
+      return [];
+    }
+  }
+  class MockHier extends Service {
+    constructor(c) {
+      super(c, 'hierarchy');
+    }
+    registerProvider() {
+      return () => {};
+    }
+    async getTree() {
+      return [];
+    }
+    getActiveInstance() {
+      return undefined;
+    }
+    setActiveInstance() {}
+  }
+  class MockLayout extends Service {
+    constructor(c) {
+      super(c, 'layout');
+    }
+    registerPanelComponent() {
+      return () => {};
+    }
+    openPanel() {
+      return () => {};
+    }
+    closePanel() {}
+    listPanels() {
+      return [];
+    }
+    setVncCrispMode() {}
+    isVncCrispMode() {
+      return true;
+    }
+    exportLayoutJson() {
+      return {};
+    }
+    restoreLayoutJson() {}
+  }
+  class MockCommand extends Service {
+    constructor(c) {
+      super(c, 'command');
+    }
+    registerCommand(cmd) {
+      commands.set(cmd.id, cmd);
+      return () => commands.delete(cmd.id);
+    }
+    async executeCommand(id, ...args) {
+      return commands.get(id).handler(...args);
+    }
+    listCommands() {
+      return Array.from(commands.values());
+    }
+  }
+  await root.use(MockDiag);
+  await root.use(MockWaiver);
+  await root.use(MockHier);
+  await root.use(MockLayout);
+  await root.use(MockCommand);
+
+  const ciFiber = root.use(ChipInsightPlugin, { openPanelsOnStart: false });
+  await ciFiber;
+
+  // Enable Graph-RCA folding -> 4 flat findings fold cleanly to 2 visible rows (2 derived folded).
+  let st = await root.command.executeCommand('chipinsight.setFilter', { groupByCluster: true });
+  assert.equal(st.findingsTotal, 2);
+  assert.equal(st.hiddenDerivedCount, 2);
+  assert.equal(st.visibleRows[0].item.id, 'd-root-1');
+  assert.equal(st.visibleRows[0].rca?.collapsed, true);
+
+  // Toggle cluster open -> reveals both derived alerts immediately beneath root.
+  st = await root.command.executeCommand('chipinsight.toggleCluster', 'RCA-CLK-1');
+  assert.equal(st.findingsTotal, 4);
+  assert.equal(st.hiddenDerivedCount, 0);
+  assert.equal(st.visibleRows[1].rca?.kind, 'cluster-derived');
+
+  // Collapse all -> back to 2 rows in one click.
+  st = await root.command.executeCommand('chipinsight.collapseAllClusters');
+  assert.equal(st.findingsTotal, 2);
+  assert.equal(st.hiddenDerivedCount, 2);
+
+  // Expand all -> back to 4 rows.
+  st = await root.command.executeCommand('chipinsight.expandAllClusters');
+  assert.equal(st.findingsTotal, 4);
+  assert.equal(st.hiddenDerivedCount, 0);
 
   await ciFiber.dispose();
   await root.fiber.dispose();
