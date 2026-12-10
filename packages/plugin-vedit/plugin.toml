@@ -1,0 +1,23 @@
+schema_version = 1
+
+[plugin]
+id = "vp-plugin-vedit"
+name = "VEdit Multi-Language HDL Editor"
+version = "0.1.0"
+license = "MIT"
+description = "Engine-neutral multi-language code editor with CJK UTF-16 precision, adaptive large-file didChange debounce, LSP routing, decoration layers, and patch diff preview"
+kind = "builtin"
+
+[engines]
+vplatform = ">=0.1.0, <1.0.0"
+
+[activation]
+events = ["*"]
+
+[services]
+provide = ["editor"]
+consume = ["transport", "lsp", "layout", "command", "diagnostics", "sourcemap"]
+
+[web]
+entry = "dist/index.js"
+export_name = "default"

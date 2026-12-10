@@ -236,12 +236,31 @@ export interface HierarchyService {
   setActiveInstance(ctx: ActiveInstanceContext): void;
 }
 
+export interface LspDiagnosticItem {
+  readonly range: {
+    readonly start: { readonly line: number; readonly character: number };
+    readonly end: { readonly line: number; readonly character: number };
+  };
+  readonly severity?: 1 | 2 | 3 | 4;
+  readonly code?: string | number;
+  readonly source?: string;
+  readonly message: string;
+  readonly data?: Record<string, unknown>;
+}
+
+export interface LspPublishDiagnosticsParams {
+  readonly uri: string;
+  readonly version?: number;
+  readonly diagnostics: LspDiagnosticItem[];
+}
+
 export interface LspServerRegistration {
   readonly id: string;
   readonly languageIds: string[];
   readonly priority?: number;
   readonly request: <TParams, TResult>(method: string, params: TParams) => Promise<TResult>;
   readonly notify: <TParams>(method: string, params: TParams) => void;
+  readonly onNotification?: <TParams>(method: string, handler: (params: TParams) => void) => Dispose;
   readonly largeFileDebounceMs?: number;
   readonly triggerCharacters?: string[];
 }
@@ -256,6 +275,10 @@ export interface LspRouterService {
     params: TParams,
   ): Promise<TResult | undefined>;
   notify<TParams>(languageId: string, method: string, params: TParams): void;
+  onNotification<TParams>(
+    method: string,
+    handler: (ev: { serverId: string; languageIds: string[]; params: TParams }) => void,
+  ): Dispose;
 }
 
 export interface UpstreamSourceMapping {
@@ -307,23 +330,35 @@ export interface PatchPreviewRequest {
   readonly verificationBadge?: PatchVerificationBadge;
 }
 
+export interface EditorDocumentState {
+  readonly uri: string;
+  readonly path: string;
+  readonly languageId: string;
+  readonly version: number;
+  readonly isDirty: boolean;
+  readonly lineCount: number;
+  readonly activeRange?: LspRange0Based;
+}
+
 export interface EditorService {
+  openFile(filePath: string, opts?: { focus?: boolean }): Promise<EditorDocumentState>;
   openSpan(
     span: SourceSpan1Based | LspRange0Based,
     opts?: { focus?: boolean; highlight?: boolean },
   ): Promise<void>;
+  updateBuffer(uri: string, text: string): EditorDocumentState;
+  saveDocument(uri: string): Promise<EditorDocumentState>;
+  closeDocument(uri: string): void;
+  getDocumentText(uri: string): string | undefined;
+  getDiagnosticsForUri(uri: string): ReadonlyArray<LspDiagnosticItem>;
+  getDecorations(uri: string): ReadonlyArray<EditorDecorationSpec>;
   previewPatchDiff(req: PatchPreviewRequest): Promise<'accepted' | 'rejected'>;
   registerInlayProvider(
     id: string,
     provider: (uri: string, range: LspRange0Based) => Promise<InlayHintItem[]>,
   ): Dispose;
   registerDecorationLayer(layerId: string, decorations: EditorDecorationSpec[]): Dispose;
-  getOpenDocuments(): ReadonlyArray<{
-    uri: string;
-    languageId: string;
-    version: number;
-    isDirty: boolean;
-  }>;
+  getOpenDocuments(): ReadonlyArray<EditorDocumentState>;
 }
 
 // ---------------- Contract 3: Diagnostics, RCA & Object-Waiver ----------------

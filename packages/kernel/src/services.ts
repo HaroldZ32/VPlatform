@@ -379,16 +379,53 @@ export class WorkspaceClientService extends Service implements WorkspaceService 
 
 export class LspRouterKernelService extends Service implements LspRouterService {
   private readonly servers = new Map<string, LspServerRegistration>();
+  private readonly notifListeners = new Map<
+    string,
+    Set<(ev: { serverId: string; languageIds: string[]; params: unknown }) => void>
+  >();
+  private readonly serverUnsubscribers = new Map<string, Map<string, Dispose>>();
 
   constructor(ctx: Context) {
     super(ctx, 'lsp');
   }
 
+  private bindServerMethod(reg: LspServerRegistration, method: string): void {
+    if (!reg.onNotification) return;
+    let byMethod = this.serverUnsubscribers.get(reg.id);
+    if (!byMethod) {
+      byMethod = new Map();
+      this.serverUnsubscribers.set(reg.id, byMethod);
+    }
+    if (byMethod.has(method)) return;
+    const off = reg.onNotification<unknown>(method, (params) => {
+      const set = this.notifListeners.get(method);
+      if (!set) return;
+      for (const fn of set) {
+        fn({ serverId: reg.id, languageIds: reg.languageIds, params });
+      }
+    });
+    byMethod.set(method, off);
+  }
+
   registerLanguageServer(reg: LspServerRegistration): Dispose {
     this.servers.set(reg.id, reg);
+    for (const method of this.notifListeners.keys()) {
+      this.bindServerMethod(reg, method);
+    }
+    this.ctx[Context.root].emit('lsp/serverRegistered', {
+      id: reg.id,
+      languageIds: reg.languageIds,
+    });
     return trackEffect(this.ctx, () => {
       if (this.servers.get(reg.id) === reg) {
         this.servers.delete(reg.id);
+        const byMethod = this.serverUnsubscribers.get(reg.id);
+        if (byMethod) {
+          for (const off of byMethod.values()) {
+            off();
+          }
+          this.serverUnsubscribers.delete(reg.id);
+        }
       }
     });
   }
@@ -422,6 +459,39 @@ export class LspRouterKernelService extends Service implements LspRouterService 
     const server = this.getActiveServer(languageId);
     if (!server) return;
     server.notify(method, params);
+  }
+
+  onNotification<TParams>(
+    method: string,
+    handler: (ev: { serverId: string; languageIds: string[]; params: TParams }) => void,
+  ): Dispose {
+    let set = this.notifListeners.get(method);
+    if (!set) {
+      set = new Set();
+      this.notifListeners.set(method, set);
+    }
+    const wrapped = handler as (ev: {
+      serverId: string;
+      languageIds: string[];
+      params: unknown;
+    }) => void;
+    set.add(wrapped);
+    for (const reg of this.servers.values()) {
+      this.bindServerMethod(reg, method);
+    }
+    return trackEffect(this.ctx, () => {
+      set?.delete(wrapped);
+      if (set && set.size === 0) {
+        this.notifListeners.delete(method);
+        for (const byMethod of this.serverUnsubscribers.values()) {
+          const off = byMethod.get(method);
+          if (off) {
+            off();
+            byMethod.delete(method);
+          }
+        }
+      }
+    });
   }
 }
 

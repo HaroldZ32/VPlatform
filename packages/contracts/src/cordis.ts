@@ -57,6 +57,7 @@ declare module 'cordis' {
       version: number;
       isDirty: boolean;
     }): void;
+    'lsp/serverRegistered'(ev: { id: string; languageIds: string[] }): void;
     'waveform/cursorChanged'(ev: { timePs: bigint; timescale: string }): void;
     'task/artifactProduced'(ev: {
       taskId: string;

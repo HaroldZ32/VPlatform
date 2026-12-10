@@ -1,0 +1,23 @@
+{
+  "name": "@vplatform/plugin-vedit",
+  "version": "0.1.0",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.json",
+    "test": "node --test tests/*_unit.test.mjs"
+  },
+  "dependencies": {
+    "@vplatform/contracts": "workspace:*",
+    "cordis": "^4.0.0-rc.15"
+  }
+}
