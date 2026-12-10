@@ -32,6 +32,8 @@ const STATIC_NEUTRAL_CODE_ROOTS = [
   'packages/kernel/src',
   'shells/micro-client/src',
   'shells/micro-client/web',
+  'shells/tauri/web',
+  'shells/tauri/src-tauri/src',
 ];
 
 function stripComments(source, ext) {

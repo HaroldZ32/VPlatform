@@ -18,6 +18,7 @@ import VEditEditorService from '@vplatform/plugin-vedit';
 import WaveformPlugin from '@vplatform/plugin-waveform';
 import WorkspacePlugin from '@vplatform/plugin-workspace';
 import { ZeroPortHostBridge } from '../src/host_bridge.mjs';
+import { buildSshCommandArgs, RemoteSshTunnelTransport } from '../src/ssh_transport.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1707,6 +1708,151 @@ test('M3-T2 Full-Stack 3-Window Zero-Port E2E: WaveformPlugin WCP + real vp-wave
       await ctx.fiber.dispose();
     } finally {
       await bridge.shutdown();
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('M3-T3 Remote SSH Multiplexed Stdio E2E: unmodified plugins (Workspace, VEdit, Schematic, Waveform, Terminal PTY) run over RemoteSshTunnelTransport (0 TCP ports)', async () => {
+  const hostBin = path.join(REPO_ROOT, 'target/release/vplatform-host');
+  assert.ok(fs.existsSync(hostBin), `Expected release binary at ${hostBin}`);
+
+  // 1. Validate SSH CLI construction & option-injection guards.
+  const sshArgs = buildSshCommandArgs({
+    host: 'eda-compute-01.internal',
+    user: 'icdev',
+    port: 2222,
+    remoteHostBinary: '/opt/vplatform/bin/vplatform-host',
+    remoteVpRoot: '/opt/vplatform',
+  });
+  assert.ok(sshArgs.includes('-T'));
+  assert.ok(sshArgs.includes('ClearAllForwardings=yes'));
+  assert.ok(sshArgs.includes('icdev@eda-compute-01.internal'));
+  assert.ok(
+    sshArgs[sshArgs.length - 1].includes("'/opt/vplatform/bin/vplatform-host' serve --stdio-mux --vp-root '/opt/vplatform'"),
+  );
+  assert.throws(() => buildSshCommandArgs({ host: '-oProxyCommand=evil' }), /Invalid SSH host/);
+  assert.throws(() => buildSshCommandArgs({ host: 'srv1', port: 99999 }), /Invalid SSH port/);
+  assert.throws(() => buildSshCommandArgs({ host: 'srv1', identityFile: '-oBad' }), /Invalid SSH identityFile/);
+
+  // 2. Run real `vplatform-host serve --stdio-mux` over RemoteSshTunnelTransport with UNMODIFIED plugins!
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vp-m3-t3-remote-ssh-e2e-'));
+  try {
+    const rtlFile = path.join(tmp, 'alu.sv');
+    const vcdFile = path.join(tmp, 'remote.vcd');
+    fs.writeFileSync(rtlFile, 'module alu(output logic [7:0] data); endmodule\n');
+    fs.writeFileSync(path.join(tmp, 'rtl.f'), 'alu.sv\n');
+    fs.writeFileSync(
+      path.join(tmp, 'vplatform.toml'),
+      '[project]\nname = "remote_demo"\ntop_module = "alu"\nfilelists = ["rtl.f"]\n',
+    );
+    fs.writeFileSync(
+      vcdFile,
+      [
+        '$timescale 1ns $end',
+        '$scope module tb $end',
+        '$scope module dut $end',
+        '$var wire 8 ! data [7:0] $end',
+        '$upscope $end',
+        '$upscope $end',
+        '$enddefinitions $end',
+        '#0',
+        'b10101100 !',
+        '#10',
+        'b11110000 !',
+        '',
+      ].join('\n'),
+    );
+
+    const transport = new RemoteSshTunnelTransport({
+      command: hostBin,
+      args: ['serve', '--stdio-mux'],
+      env: { ...process.env, VPLATFORM_DISABLE_AUTO_DISCOVERY: '1' },
+    });
+    assert.equal(transport.mode, 'remote-ssh-stdio');
+    transport.start();
+
+    try {
+      const ctx = await createWorkbenchKernel({ transport, vncCrisp: true });
+      const wsFiber = ctx.use(WorkspacePlugin, { openPanelsOnStart: false });
+      const edFiber = ctx.use(VEditEditorService, { openPanelsOnStart: false });
+      const schFiber = ctx.use(SchematicPlugin, {
+        scheduleFrame: (cb) => {
+          cb();
+          return () => {};
+        },
+      });
+      const waveFiber = ctx.use(WaveformPlugin, {
+        openPanelOnStart: false,
+        scheduleFrame: (cb) => {
+          cb();
+          return () => {};
+        },
+      });
+      const termFiber = ctx.use(TerminalPlugin, { openPanelOnStart: false });
+      await Promise.all([wsFiber, edFiber, schFiber, waveFiber, termFiber]);
+
+      // Workspace plugin works identically over --stdio-mux
+      await ctx.command.executeCommand('workspace.open', tmp);
+      assert.equal(ctx.workspace.getActiveSnapshot()?.topModule, 'alu');
+
+      // Waveform plugin receives VPW1 binary LOD over single multiplexed stdio pipe & annotates Schematic!
+      await ctx.waveform.openCounterexampleOrFailureTrace({
+        source: 'simulation',
+        wavePath: vcdFile,
+        focusTimePs: 10_000n,
+        keySignals: [{ hier_path: 'alu.data' }],
+        scopeMap: { rtlPrefix: 'alu', wavePrefix: 'tb.dut' },
+        originSpan: createSourceSpan1Based({
+          file: rtlFile,
+          start_line: 1,
+          start_col: 1,
+          end_line: 1,
+          end_col: 10,
+        }),
+      });
+      const waveState = await ctx.command.executeCommand('waveform.getState');
+      assert.equal(waveState.cursorValues['alu.data'], '0xF0');
+      assert.ok(waveState.lastLodByteLen > 32 && waveState.lastLodByteLen <= 32_768);
+      assert.equal(ctx.schematic.getLastAnnotations()?.values.get('alu.data'), '0xF0');
+
+      // Terminal PTY binary stream also flows cleanly over the exact same single multiplexed stdio pipe!
+      const ptySession = await ctx.command.executeCommand('terminal.spawn', {
+        shell: '/bin/sh',
+        cwd: tmp,
+        cols: 80,
+        rows: 24,
+      });
+      assert.ok(ptySession.pty_id);
+      assert.equal(ptySession.output_channel, 'binary');
+      await ctx.command.executeCommand(
+        'terminal.write',
+        ptySession.pty_id,
+        'echo REMOTE_MUX_OK; exit 0\n',
+      );
+      const deadline = Date.now() + 3000;
+      let termOut = '';
+      while (Date.now() < deadline) {
+        termOut = await ctx.command.executeCommand('terminal.getOutput', ptySession.pty_id);
+        if (termOut.includes('REMOTE_MUX_OK')) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.ok(termOut.includes('REMOTE_MUX_OK'), `PTY over --stdio-mux output was: ${termOut}`);
+
+      const ping = await transport.request('host/ping', {});
+      assert.equal(ping.tcp_listeners, 0);
+
+      await Promise.all([
+        termFiber.dispose(),
+        waveFiber.dispose(),
+        schFiber.dispose(),
+        edFiber.dispose(),
+        wsFiber.dispose(),
+      ]);
+      await ctx.fiber.dispose();
+    } finally {
+      await transport.shutdown();
     }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
