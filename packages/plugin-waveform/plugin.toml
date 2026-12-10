@@ -1,0 +1,30 @@
+schema_version = 1
+
+[plugin]
+id = "vp-plugin-waveform"
+name = "Waveform & WCP Control"
+version = "0.1.0"
+kind = "ui-panel"
+description = "Zero-privilege Waveform Control Protocol (WCP) bridge, VPW1 binary LOD canvas (0 FPS VNC idle), ScopePrefixMapper, 3-window cursor back-annotation (VEdit + Schematic), and unified counterexample/failure trace localization"
+license = "MIT"
+
+[engines]
+vplatform = ">=0.1.0 <1.0.0"
+
+[activation]
+events = ["onStartup", "onCommand:waveform.open", "onCommand:waveform.openTrace"]
+
+[web]
+entry = "dist/index.js"
+
+[[contributes.commands]]
+id = "waveform.open"
+title = "Waveform: Open Trace File (.vcd/.fst/.ghw/.fsdb)"
+
+[[contributes.commands]]
+id = "waveform.setCursor"
+title = "Waveform: Move Cursor & Back-Annotate VEdit/Schematic"
+
+[[contributes.commands]]
+id = "waveform.openTrace"
+title = "Waveform: Open Counterexample or Simulation Failure Trace"
