@@ -552,3 +552,211 @@ test('SchematicPlugin integrates ctx.schematic, ctx.sourcemap upstream jump, liv
   );
   await ctx.fiber.dispose();
 });
+
+test('Regression: registered feedback (seq_flop -> comb_op -> seq_flop) is NOT flagged as CombLoop', () => {
+  const syncFeedbackGraph = {
+    providerId: 'mock-engine',
+    revision: 1,
+    nodes: [
+      { id: 'acc_q', kind: 'seq_flop', label: 'acc_q', hier_path: 'top.acc_q' },
+      { id: 'adder', kind: 'comb_op', label: 'add_1', hier_path: 'top.add_1' },
+    ],
+    edges: [
+      { id: 'e_q_to_add', from: 'acc_q', to: 'adder', signal: 'acc_q', width: 8 },
+      { id: 'e_add_to_d', from: 'adder', to: 'acc_q', signal: 'acc_d', width: 8 },
+    ],
+  };
+
+  const loop = detectCombLoops(syncFeedbackGraph.nodes, syncFeedbackGraph.edges);
+  assert.equal(loop.loopNodeIds.size, 0, 'synchronous flip-flop breaks combinational loop');
+  assert.equal(loop.loopEdgeIds.size, 0);
+
+  const layout = computeSchematicLayout(syncFeedbackGraph);
+  assert.equal(layout.loopNodeCount, 0);
+  assert.equal(layout.loopEdgeCount, 0);
+  assert.equal(layout.nodes.length, 2);
+  assert.equal(layout.edges.length, 2);
+});
+
+test('Regression: layer-skipping bypass edge (A -> C over B) routes cleanly around intermediate node box B', () => {
+  const skipGraph = {
+    providerId: 'mock-engine',
+    revision: 1,
+    nodes: [
+      { id: 'A', kind: 'comb_op', label: 'node_A', hier_path: 'top.A' },
+      { id: 'B', kind: 'comb_op', label: 'node_B', hier_path: 'top.B' },
+      { id: 'C', kind: 'comb_op', label: 'node_C', hier_path: 'top.C' },
+    ],
+    edges: [
+      { id: 'e_ab', from: 'A', to: 'B', signal: 'ab', width: 8 },
+      { id: 'e_bc', from: 'B', to: 'C', signal: 'bc', width: 8 },
+      { id: 'e_ac', from: 'A', to: 'C', signal: 'bypass_ac', width: 8 },
+    ],
+  };
+
+  const layout = computeSchematicLayout(skipGraph);
+  const nodeB = layout.nodes.find((n) => n.id === 'B');
+  const bypass = layout.edges.find((e) => e.id === 'e_ac');
+  assert.ok(nodeB && bypass);
+  assert.ok(bypass.points.length >= 4, 'layer-skipping bypass must route around B via orthogonal detour');
+
+  for (let i = 0; i < bypass.points.length - 1; i += 1) {
+    const p1 = bypass.points[i];
+    const p2 = bypass.points[i + 1];
+    if (p1.y === p2.y) {
+      const minX = Math.min(p1.x, p2.x);
+      const maxX = Math.max(p1.x, p2.x);
+      const hitsB =
+        p1.y >= nodeB.y && p1.y <= nodeB.y + nodeB.height && maxX >= nodeB.x && minX <= nodeB.x + nodeB.width;
+      assert.equal(hitsB, false, `horizontal bypass segment ${i} must not cut through B`);
+    } else if (p1.x === p2.x) {
+      const minY = Math.min(p1.y, p2.y);
+      const maxY = Math.max(p1.y, p2.y);
+      const hitsB =
+        p1.x >= nodeB.x && p1.x <= nodeB.x + nodeB.width && maxY >= nodeB.y && minY <= nodeB.y + nodeB.height;
+      assert.equal(hitsB, false, `vertical bypass segment ${i} must not cut through B`);
+    }
+  }
+});
+
+test('Regression: live waveform values arriving while async layout is pending are reapplied on layout completion', async () => {
+  const ctx = new Context();
+  const commands = new Map();
+  let activeGraph;
+  let lastAnnotations;
+
+  class MockCommand extends Service {
+    constructor(c) {
+      super(c, 'command');
+    }
+    registerCommand(cmd) {
+      commands.set(cmd.id, cmd);
+      return () => commands.delete(cmd.id);
+    }
+    async executeCommand(id, ...args) {
+      return commands.get(id).handler(...args);
+    }
+    listCommands() {
+      return Array.from(commands.values());
+    }
+  }
+  class MockLayout extends Service {
+    constructor(c) {
+      super(c, 'layout');
+    }
+    registerPanelComponent() {
+      return () => {};
+    }
+    openPanel() {
+      return () => {};
+    }
+    closePanel() {}
+    listPanels() {
+      return [];
+    }
+    setVncCrispMode() {}
+    isVncCrispMode() {
+      return true;
+    }
+    exportLayoutJson() {
+      return {};
+    }
+    restoreLayoutJson() {}
+  }
+  class MockSchematic extends Service {
+    constructor(c) {
+      super(c, 'schematic');
+    }
+    registerDataProvider() {
+      return () => {};
+    }
+    listDataProviders() {
+      return [];
+    }
+    renderSubgraph(graph, opts) {
+      activeGraph = graph;
+      this.ctx[Context.root].emit('schematic/graphChanged', {
+        graph,
+        mode: opts?.mode ?? 'replace',
+        reason: opts?.reason ?? 'direct',
+      });
+    }
+    async openConeForDiagnostic() {
+      return undefined;
+    }
+    async openModuleBlock() {
+      return undefined;
+    }
+    async traceFanIn() {
+      return undefined;
+    }
+    async traceFanOut() {
+      return undefined;
+    }
+    async tracePathBetween() {
+      return undefined;
+    }
+    getActiveGraph() {
+      return activeGraph;
+    }
+    clear() {}
+    annotateLiveValues(timePs, valuesByHierPath) {
+      lastAnnotations = { timePs, values: new Map(valuesByHierPath) };
+      this.ctx[Context.root].emit('schematic/liveValuesUpdated', lastAnnotations);
+    }
+    getLastAnnotations() {
+      return lastAnnotations;
+    }
+  }
+
+  await ctx.use(MockCommand);
+  await ctx.use(MockLayout);
+  await ctx.use(MockSchematic);
+
+  let releaseLayout;
+  const delayedRunner = {
+    compute: async (graph, opts) => {
+      const preComputed = computeSchematicLayout(graph, opts);
+      await new Promise((r) => {
+        releaseLayout = r;
+      });
+      return preComputed;
+    },
+    dispose: () => {},
+  };
+
+  const mockCanvas = createMockCanvas2D();
+  const fork = ctx.plugin(SchematicPlugin, {
+    layoutRunner: delayedRunner,
+    canvasContext: mockCanvas.ctx,
+    scheduleFrame: (cb) => {
+      cb();
+      return () => {};
+    },
+  });
+  await Promise.resolve();
+
+  // Start async layout with empty liveValues.
+  const renderP = ctx.command.executeCommand('schematic.renderSubgraph', {
+    providerId: 'mock',
+    revision: 1,
+    nodes: [
+      { id: 'n1', kind: 'seq_flop', label: 'r1', hier_path: 'top.r1' },
+      { id: 'n2', kind: 'comb_op', label: 'c2', hier_path: 'top.c2' },
+    ],
+    edges: [{ id: 'e1', from: 'n1', to: 'n2', signal: 'sig_live', width: 8 }],
+  });
+
+  // Waveform cursor update arrives WHILE async layout worker is still computing!
+  ctx.schematic.annotateLiveValues(77700n, new Map([['sig_live', "8'hF0"]]));
+  releaseLayout();
+  const finalLayout = await renderP;
+
+  assert.equal(finalLayout.edges[0].liveValue, "8'hF0");
+  const st = await ctx.command.executeCommand('schematic.getState');
+  assert.equal(st.liveTimePs, 77700n);
+  assert.equal(st.layout.edges[0].liveValue, "8'hF0");
+
+  await fork.dispose();
+  await ctx.fiber.dispose();
+});

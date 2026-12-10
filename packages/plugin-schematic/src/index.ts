@@ -185,6 +185,23 @@ export function apply(ctx: Context, config: SchematicPluginConfig = {}): void {
     });
   };
 
+  const overlayLiveValues = (
+    layout: SchematicLayoutResult,
+    graph: ConeSubgraph,
+    values: ReadonlyMap<string, string>,
+  ): SchematicLayoutResult => {
+    const nodesById = new Map(graph.nodes.map((n) => [n.id, n]));
+    const updatedEdges = layout.edges.map((le) => {
+      const nextVal = resolveLiveValueForEdge(le.edge, nodesById, values);
+      return {
+        ...le,
+        liveValue: nextVal,
+        liveValueState: classifyLiveValue(nextVal),
+      };
+    });
+    return { ...layout, edges: updatedEdges };
+  };
+
   const applyGraph = async (
     graph: ConeSubgraph,
     mode: SchematicGraphChangeMode,
@@ -202,16 +219,20 @@ export function apply(ctx: Context, config: SchematicPluginConfig = {}): void {
       controller.setRevisionStale(false);
     }
 
-    const result = await layoutRunner.compute(graph, {
+    const rawResult = await layoutRunner.compute(graph, {
       anchors: useAnchors,
       hideGlobalClockResetWires,
       liveValues,
     });
     if (disposed || gen !== layoutGen) return undefined;
 
+    // Reapply the latest live-value snapshot so waveform updates arriving during async
+    // layout computation are never overwritten or dropped.
+    const result = overlayLiveValues(rawResult, graph, liveValues);
     activeGraph = graph;
     currentLayout = result;
     anchors = new Map(result.nodes.map((n) => [n.id, { x: n.x, y: n.y }]));
+    controller.setLiveTimestamp(liveTimePs, false);
     controller.setLayout(result, { autoFit: mode === 'replace' });
     mountedDom?.updateStatusBar(formatStatusText());
     return result;
@@ -230,16 +251,7 @@ export function apply(ctx: Context, config: SchematicPluginConfig = {}): void {
     }
 
     controller.setLiveTimestamp(timePs, false);
-    const nodesById = new Map(activeGraph.nodes.map((n) => [n.id, n]));
-    const updatedEdges = currentLayout.edges.map((le) => {
-      const nextVal = resolveLiveValueForEdge(le.edge, nodesById, liveValues);
-      return {
-        ...le,
-        liveValue: nextVal,
-        liveValueState: classifyLiveValue(nextVal),
-      };
-    });
-    currentLayout = { ...currentLayout, edges: updatedEdges };
+    currentLayout = overlayLiveValues(currentLayout, activeGraph, liveValues);
     controller.setLayout(currentLayout, { autoFit: false });
     mountedDom?.updateStatusBar(formatStatusText());
   };

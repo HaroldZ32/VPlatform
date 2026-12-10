@@ -583,6 +583,44 @@ function polylineBBox(points: ReadonlyArray<Point2D>): BBox {
   return { minX, minY, maxX, maxY };
 }
 
+function orthogonalSegmentHitsNode(a: Point2D, b: Point2D, node: LayoutNode, pad: number): boolean {
+  const left = node.x - pad;
+  const right = node.x + node.width + pad;
+  const top = node.y - pad;
+  const bottom = node.y + node.height + pad;
+  if (a.y === b.y) {
+    const minX = Math.min(a.x, b.x);
+    const maxX = Math.max(a.x, b.x);
+    return a.y >= top && a.y <= bottom && maxX >= left && minX <= right;
+  }
+  if (a.x === b.x) {
+    const minY = Math.min(a.y, b.y);
+    const maxY = Math.max(a.y, b.y);
+    return a.x >= left && a.x <= right && maxY >= top && minY <= bottom;
+  }
+  return false;
+}
+
+function findBlockingNodes(
+  points: ReadonlyArray<Point2D>,
+  nodes: ReadonlyArray<LayoutNode>,
+  fromNodeId: string,
+  toNodeId: string,
+  pad = 4,
+): LayoutNode[] {
+  const blockers: LayoutNode[] = [];
+  for (const node of nodes) {
+    if (node.id === fromNodeId || node.id === toNodeId) continue;
+    for (let i = 0; i < points.length - 1; i += 1) {
+      if (orthogonalSegmentHitsNode(points[i]!, points[i + 1]!, node, pad)) {
+        blockers.push(node);
+        break;
+      }
+    }
+  }
+  return blockers;
+}
+
 /**
  * Computes a deterministic, 100% MIT anchored layered schematic layout with orthogonal Manhattan
  * channel routing, `CombLoop` cycle highlighting, wide-bus & live-value metadata, and strict
@@ -712,6 +750,7 @@ export function computeSchematicLayout(
 
   const liveMap = opts.liveValues ?? new Map<string, string>();
   let loopLaneCounter = 0;
+  let bypassLaneCounter = 0;
 
   const layoutEdges: LayoutEdge[] = resolvedEdges.map((e) => {
     const srcNode = layoutNodeById.get(e.fromNodeId)!;
@@ -752,14 +791,69 @@ export function computeSchematicLayout(
       const frac = totalInGutter === 1 ? 0.5 : (trackIdx + 0.5) / totalInGutter;
       const midX = Math.round(srcPin.x + margin + frac * usable);
 
-      points =
+      const candidatePoints: Point2D[] =
         srcPin.y === dstPin.y
           ? [srcPin, dstPin]
           : [srcPin, { x: midX, y: srcPin.y }, { x: midX, y: dstPin.y }, dstPin];
-      labelPoint = {
-        x: Math.round((srcPin.x + midX) * 0.5),
-        y: srcPin.y - 6,
-      };
+
+      const blockers = findBlockingNodes(candidatePoints, layoutNodes, e.fromNodeId, e.toNodeId);
+      if (blockers.length === 0) {
+        points = candidatePoints;
+        labelPoint = {
+          x: Math.round((srcPin.x + midX) * 0.5),
+          y: srcPin.y - 6,
+        };
+      } else {
+        // Layer-skipping or obstructed forward edge: allocate a dedicated orthogonal bypass lane
+        // above or below all intermediate nodes spanning `(srcPin.x, dstPin.x)`.
+        const laneIdx = bypassLaneCounter++;
+        const stub = Math.min(20, Math.max(10, Math.round(layerGap * 0.25)));
+        const exitX = Math.round(srcPin.x + stub);
+        const entryX = Math.round(dstPin.x - stub);
+        const spanningNodes = layoutNodes.filter(
+          (n) =>
+            n.id !== e.fromNodeId &&
+            n.id !== e.toNodeId &&
+            n.x + n.width + 6 >= exitX &&
+            n.x - 6 <= entryX,
+        );
+        const obs = spanningNodes.length > 0 ? spanningNodes : blockers;
+        const minObsY = Math.min(...obs.map((n) => n.y), srcNode.y, dstNode.y);
+        const maxObsY = Math.max(
+          ...obs.map((n) => n.y + n.height),
+          srcNode.y + srcNode.height,
+          dstNode.y + dstNode.height,
+        );
+        const preferAbove = laneIdx % 2 === 0;
+        const laneOffset = 18 + Math.floor(laneIdx / 2) * 14;
+        let bypassY = Math.round(preferAbove ? minObsY - laneOffset : maxObsY + laneOffset);
+
+        const buildBypass = (y: number): Point2D[] => [
+          srcPin,
+          { x: exitX, y: srcPin.y },
+          { x: exitX, y },
+          { x: entryX, y },
+          { x: entryX, y: dstPin.y },
+          dstPin,
+        ];
+
+        let routed = buildBypass(bypassY);
+        for (let step = 1; step <= 16; step += 1) {
+          if (findBlockingNodes(routed, layoutNodes, e.fromNodeId, e.toNodeId).length === 0) {
+            break;
+          }
+          bypassY = Math.round(
+            preferAbove ? minObsY - laneOffset - step * 16 : maxObsY + laneOffset + step * 16,
+          );
+          routed = buildBypass(bypassY);
+        }
+
+        points = routed;
+        labelPoint = {
+          x: Math.round((exitX + entryX) * 0.5),
+          y: bypassY - 6,
+        };
+      }
     } else {
       // Backward, same-column, self-loop, or CombLoop feedback arc: route cleanly outside node boxes.
       const laneIdx = loopLaneCounter++;

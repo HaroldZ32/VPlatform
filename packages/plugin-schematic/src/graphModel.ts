@@ -33,15 +33,21 @@ export interface CombLoopReport {
 
 /**
  * Iterative Tarjan strongly-connected-component analysis (`O(V + E)`, zero recursion overflow)
- * detecting both multi-node combinational loops and direct self-loops.
+ * detecting combinational cycles (multi-node loops and self-loops) while excluding sequential
+ * flip-flop boundaries (`kind === 'seq_flop'`), which legally break combinational paths on a clock
+ * edge. Provider-supplied explicit `is_loop_edge` / `loop_member` annotations are always preserved.
  */
 export function detectCombLoops(
   nodes: ReadonlyArray<SchematicNode>,
   edges: ReadonlyArray<SchematicEdge>,
 ): CombLoopReport {
-  const knownNodeIds = new Set(nodes.map((n) => n.id));
+  const nodesById = new Map(nodes.map((n) => [n.id, n]));
+  const knownNodeIds = new Set(nodesById.keys());
+  const isSeqBoundary = (nodeId: string): boolean => nodesById.get(nodeId)?.kind === 'seq_flop';
+
+  const combNodes = nodes.filter((n) => n.kind !== 'seq_flop');
   const adj = new Map<string, Array<{ to: string; edgeId: string }>>();
-  for (const n of nodes) {
+  for (const n of combNodes) {
     adj.set(n.id, []);
   }
   const resolvedEdges: Array<{ id: string; from: string; to: string; explicitLoop: boolean }> = [];
@@ -49,8 +55,10 @@ export function detectCombLoops(
     const src = parsePortRef(e.from, knownNodeIds).nodeId;
     const dst = parsePortRef(e.to, knownNodeIds).nodeId;
     if (!knownNodeIds.has(src) || !knownNodeIds.has(dst)) continue;
-    adj.get(src)!.push({ to: dst, edgeId: e.id });
     resolvedEdges.push({ id: e.id, from: src, to: dst, explicitLoop: Boolean(e.is_loop_edge) });
+    if (!isSeqBoundary(src) && !isSeqBoundary(dst)) {
+      adj.get(src)!.push({ to: dst, edgeId: e.id });
+    }
   }
 
   let nextIndex = 0;
@@ -65,7 +73,7 @@ export function detectCombLoops(
     edgeIdx: number;
   }
 
-  for (const n of nodes) {
+  for (const n of combNodes) {
     if (indexOf.has(n.id)) continue;
     const callStack: Frame[] = [{ v: n.id, edgeIdx: 0 }];
     indexOf.set(n.id, nextIndex);
