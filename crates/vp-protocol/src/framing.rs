@@ -23,6 +23,16 @@ pub const FLAG_ERROR: u8 = 0x02;
 /// Binary frame flag: marks a zstd-compressed payload.
 pub const FLAG_COMPRESSED_ZSTD: u8 = 0x04;
 
+/// MIME Content-Type identifying a multiplexed binary frame on a single-stdio tunnel (`--stdio-mux`).
+pub const CONTENT_TYPE_BINARY: &str = "application/vnd.vplatform.binary";
+
+/// Multiplexed frame carried over single-channel stdio transports (e.g. `ssh -T ... serve --stdio-mux`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum MuxFrame {
+    Control(Value),
+    Binary(BinaryFrame),
+}
+
 /// 9-byte little-endian header for zero-copy binary streaming channels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BinaryFrameHeader {
@@ -221,6 +231,133 @@ pub fn write_binary_frame<W: Write>(writer: &mut W, frame: &BinaryFrame) -> io::
     writer.flush()
 }
 
+/// Reads a single multiplexed frame (`MuxFrame::Control` JSON-RPC or `MuxFrame::Binary`)
+/// framed by `Content-Length` + optional `Content-Type: application/vnd.vplatform.binary`.
+pub fn read_mux_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<MuxFrame>> {
+    let mut content_length: Option<usize> = None;
+    let mut is_binary = false;
+    let mut saw_any_header = false;
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            if !saw_any_header {
+                return Ok(None);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "EOF while reading multiplexed stdio headers",
+            ));
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            if saw_any_header {
+                break;
+            }
+            continue;
+        }
+        saw_any_header = true;
+        if let Some((name, value)) = trimmed.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("Content-Length") {
+                let parsed = value.trim().parse::<usize>().map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("invalid Content-Length '{}': {e}", value.trim()),
+                    )
+                })?;
+                content_length = Some(parsed);
+            } else if name.trim().eq_ignore_ascii_case("Content-Type") {
+                let mime = value.split(';').next().unwrap_or("").trim();
+                if mime.eq_ignore_ascii_case(CONTENT_TYPE_BINARY) {
+                    is_binary = true;
+                }
+            }
+        }
+    }
+
+    let len = content_length.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "missing Content-Length header in multiplexed stdio frame",
+        )
+    })?;
+
+    if is_binary {
+        let max_mux_bin = BINARY_HEADER_BYTES + MAX_BINARY_FRAME_BYTES;
+        if len < BINARY_HEADER_BYTES || len > max_mux_bin {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("multiplexed binary frame length {len} out of valid bounds"),
+            ));
+        }
+        let mut raw = vec![0u8; len];
+        reader.read_exact(&mut raw)?;
+        let hdr_bytes: [u8; BINARY_HEADER_BYTES] =
+            raw[..BINARY_HEADER_BYTES].try_into().expect("9 bytes");
+        let header = BinaryFrameHeader::from_bytes(hdr_bytes);
+        if (header.payload_len as usize) + BINARY_HEADER_BYTES != len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "multiplexed binary Content-Length {len} mismatches header payload_len {}",
+                    header.payload_len
+                ),
+            ));
+        }
+        return Ok(Some(MuxFrame::Binary(BinaryFrame {
+            header,
+            payload: raw[BINARY_HEADER_BYTES..].to_vec(),
+        })));
+    }
+
+    if len > MAX_JSONRPC_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("JSON-RPC frame length {len} exceeds max {MAX_JSONRPC_FRAME_BYTES}"),
+        ));
+    }
+    let mut body = vec![0u8; len];
+    reader.read_exact(&mut body)?;
+    let val: Value = serde_json::from_slice(&body).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid JSON-RPC payload: {e}"),
+        )
+    })?;
+    Ok(Some(MuxFrame::Control(val)))
+}
+
+/// Writes a control JSON-RPC message on a multiplexed stdio stream.
+pub fn write_mux_control<W: Write>(writer: &mut W, msg: &Value) -> io::Result<()> {
+    write_jsonrpc_frame(writer, msg)
+}
+
+/// Writes a binary frame on a multiplexed stdio stream using `Content-Type: application/vnd.vplatform.binary`.
+pub fn write_mux_binary<W: Write>(writer: &mut W, frame: &BinaryFrame) -> io::Result<()> {
+    if frame.payload.len() != frame.header.payload_len as usize {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "binary frame header payload_len mismatch",
+        ));
+    }
+    if frame.payload.len() > MAX_BINARY_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "binary frame exceeds MAX_BINARY_FRAME_BYTES",
+        ));
+    }
+    let total_len = BINARY_HEADER_BYTES + frame.payload.len();
+    write!(
+        writer,
+        "Content-Length: {total_len}\r\nContent-Type: {CONTENT_TYPE_BINARY}\r\n\r\n"
+    )?;
+    writer.write_all(&frame.header.to_bytes())?;
+    writer.write_all(&frame.payload)?;
+    writer.flush()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,5 +408,32 @@ mod tests {
         let mut cursor = Cursor::new(bad.to_vec());
         let err = read_binary_frame(&mut cursor).expect_err("must reject oversized frame");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn mux_stream_interleaves_control_and_binary_frames_losslessly() {
+        let mut wire = Vec::new();
+        let ctrl1 = json!({"jsonrpc": "2.0", "id": 1, "method": "host/ping", "params": {}});
+        let bin1 = BinaryFrame::new(20_001, FLAG_END_OF_STREAM, b"VPW1_PAYLOAD".to_vec()).unwrap();
+        let ctrl2 = json!({"jsonrpc": "2.0", "id": 1, "result": {"ok": true, "tcp_listeners": 0}});
+
+        write_mux_control(&mut wire, &ctrl1).unwrap();
+        write_mux_binary(&mut wire, &bin1).unwrap();
+        write_mux_control(&mut wire, &ctrl2).unwrap();
+
+        let mut cursor = Cursor::new(wire);
+        assert_eq!(
+            read_mux_frame(&mut cursor).unwrap(),
+            Some(MuxFrame::Control(ctrl1))
+        );
+        assert_eq!(
+            read_mux_frame(&mut cursor).unwrap(),
+            Some(MuxFrame::Binary(bin1))
+        );
+        assert_eq!(
+            read_mux_frame(&mut cursor).unwrap(),
+            Some(MuxFrame::Control(ctrl2))
+        );
+        assert_eq!(read_mux_frame(&mut cursor).unwrap(), None);
     }
 }

@@ -9,6 +9,30 @@ export const FLAG_END_OF_STREAM = 0x01;
 export const FLAG_ERROR = 0x02;
 export const FLAG_COMPRESSED_ZSTD = 0x04;
 
+export interface BinaryFrameHeader {
+  readonly streamId: number;
+  readonly flags: number;
+  readonly payloadLen: number;
+}
+
+export function decodeBinaryFrameHeader(bytes: Uint8Array): BinaryFrameHeader {
+  if (bytes.byteLength < BINARY_HEADER_BYTES) {
+    throw new RangeError(
+      `Binary frame header requires ${BINARY_HEADER_BYTES} bytes, got ${bytes.byteLength}`,
+    );
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, BINARY_HEADER_BYTES);
+  const streamId = view.getUint32(0, true);
+  const flags = view.getUint8(4);
+  const payloadLen = view.getUint32(5, true);
+  if (payloadLen > MAX_BINARY_FRAME_BYTES) {
+    throw new RangeError(
+      `Binary frame length ${payloadLen} exceeds max ${MAX_BINARY_FRAME_BYTES}`,
+    );
+  }
+  return { streamId, flags, payloadLen };
+}
+
 export interface BinaryFrame {
   readonly streamId: number;
   readonly flags: number;

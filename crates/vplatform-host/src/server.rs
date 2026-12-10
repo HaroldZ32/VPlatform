@@ -20,8 +20,9 @@ use vp_fim::{
     complete_with_transport,
 };
 use vp_protocol::{
-    BinaryFrame, BinaryFrameHeader, ExecEnvMode, FLAG_END_OF_STREAM, read_binary_frame,
-    read_jsonrpc_frame, write_binary_frame, write_jsonrpc_frame,
+    BinaryFrame, BinaryFrameHeader, ExecEnvMode, FLAG_END_OF_STREAM, MuxFrame, read_binary_frame,
+    read_jsonrpc_frame, read_mux_frame, write_binary_frame, write_jsonrpc_frame, write_mux_binary,
+    write_mux_control,
 };
 use vp_search::{TreeOptions, replace_in_files, search_tree};
 use vp_vcs::runner::{CommandOutput, CommandRunner, ensure_read_only};
@@ -1658,6 +1659,72 @@ where
         }
         if should_exit {
             break;
+        }
+    }
+
+    server.shutdown();
+    Ok(())
+}
+
+/// Runs the single-channel multiplexed stdio loop (`vplatform-host serve --stdio-mux`) designed
+/// for zero-port remote SSH tunnels (`ssh -T <host> vplatform-host serve --stdio-mux`) and Tauri
+/// IPC shells where only one bidirectional `stdin`/`stdout` pipe exists.
+///
+/// Reuses 100% of `HostServer` RPC handlers and Rust services with 0 plugin or service changes.
+pub fn serve_host_mux_loop<R, W>(
+    mut mux_in: R,
+    mux_out: W,
+    vp_root: Option<PathBuf>,
+) -> io::Result<()>
+where
+    R: BufRead,
+    W: Write + Send + 'static,
+{
+    let out_writer = Arc::new(Mutex::new(BufWriter::new(mux_out)));
+
+    let notify_writer = Arc::clone(&out_writer);
+    let notify_sink: NotifySink = Arc::new(move |msg: Value| {
+        if let Ok(mut w) = notify_writer.lock() {
+            let _ = write_mux_control(&mut *w, &msg);
+        }
+    });
+
+    let bin_writer = Arc::clone(&out_writer);
+    let binary_sink: BinarySink = Arc::new(move |frame: BinaryFrame| {
+        if let Ok(mut w) = bin_writer.lock() {
+            let _ = write_mux_binary(&mut *w, &frame);
+        }
+    });
+
+    let mut server = HostServer::new(vp_root, notify_sink, Some(Arc::clone(&binary_sink)));
+    let pty_mgr = server.pty_manager();
+
+    while let Some(frame) = read_mux_frame(&mut mux_in)? {
+        match frame {
+            MuxFrame::Control(msg) => {
+                let (resp_opt, should_exit) = server.handle_message(msg);
+                if let Some(resp) = resp_opt {
+                    let mut w = out_writer.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Err(err) = write_mux_control(&mut *w, &resp) {
+                        if err.kind() == io::ErrorKind::BrokenPipe {
+                            break;
+                        }
+                        server.shutdown();
+                        return Err(err);
+                    }
+                }
+                if should_exit {
+                    break;
+                }
+            }
+            MuxFrame::Binary(bin_frame) => {
+                if bin_frame.header.stream_id == 0 {
+                    binary_sink(bin_frame);
+                } else {
+                    let _ =
+                        pty_mgr.write_by_stream_id(bin_frame.header.stream_id, &bin_frame.payload);
+                }
+            }
         }
     }
 
