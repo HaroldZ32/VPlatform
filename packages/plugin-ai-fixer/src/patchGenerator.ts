@@ -115,6 +115,70 @@ function detectLineEnding(text: string): string {
   return text.includes('\r\n') ? '\r\n' : '\n';
 }
 
+function stripCommentsFromLine(line: string): string {
+  return line.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/, '');
+}
+
+function isBlankOrCommentOnly(text: string): boolean {
+  return stripCommentsFromLine(text).trim().length === 0;
+}
+
+/**
+ * Finds the closing line index of a single SystemVerilog procedural statement starting at
+ * `(startLineIdx, initialText)` where `initialText` is the portion of `startLineIdx` belonging
+ * to the statement. Returns `-1` if the layout cannot be bounded safely (e.g., trailing `else`
+ * or unclosed block).
+ */
+function findProceduralStatementEnd(
+  lines: ReadonlyArray<string>,
+  startLineIdx: number,
+  initialText: string,
+): number {
+  let blockDepth = 0;
+  let sawBlock = false;
+  const maxEnd = Math.min(lines.length - 1, startLineIdx + 30);
+
+  for (let i = startLineIdx; i <= maxEnd; i += 1) {
+    const raw = i === startLineIdx ? initialText : (lines[i] ?? '');
+    const code = stripCommentsFromLine(raw);
+    const tokens = code.match(/\b(?:begin|end|case|casex|casez|endcase|else)\b|;/g) ?? [];
+
+    for (let t = 0; t < tokens.length; t += 1) {
+      const tok = tokens[t]!;
+      if (tok === 'begin' || tok === 'case' || tok === 'casex' || tok === 'casez') {
+        blockDepth += 1;
+        sawBlock = true;
+      } else if (tok === 'end' || tok === 'endcase') {
+        blockDepth -= 1;
+        if (blockDepth < 0) return -1;
+        if (blockDepth === 0 && sawBlock) {
+          // Decline if followed by an `else` branch on the same or next non-blank line.
+          const remaining = tokens.slice(t + 1);
+          if (remaining.includes('else')) return -1;
+          for (let j = i + 1; j <= Math.min(maxEnd, i + 2); j += 1) {
+            const nextCode = stripCommentsFromLine(lines[j] ?? '').trim();
+            if (!nextCode) continue;
+            if (/^else\b/.test(nextCode)) return -1;
+            break;
+          }
+          return i;
+        }
+      } else if (tok === ';' && blockDepth === 0 && !sawBlock) {
+        const remaining = tokens.slice(t + 1);
+        if (remaining.includes('else')) return -1;
+        for (let j = i + 1; j <= Math.min(maxEnd, i + 2); j += 1) {
+          const nextCode = stripCommentsFromLine(lines[j] ?? '').trim();
+          if (!nextCode) continue;
+          if (/^else\b/.test(nextCode)) return -1;
+          break;
+        }
+        return i;
+      }
+    }
+  }
+  return -1;
+}
+
 function tryFixInferredLatch(packet: FixContextPacket): CandidatePatch | undefined {
   const ruleUpper = packet.finding.rule_id.toUpperCase();
   const msgLower = packet.finding.message.toLowerCase();
@@ -131,19 +195,44 @@ function tryFixInferredLatch(packet: FixContextPacket): CandidatePatch | undefin
 
   // Locate enclosing `always_comb` or `always @(*)` / `always @*` header above or on targetLineIdx.
   let alwaysIdx = -1;
+  let alwaysPrefix = '';
+  let alwaysTail = '';
+  const alwaysHeaderRe = /^(\s*(?:always_comb\b|always\s*@\s*\(\s*\*\s*\)|always\s*@\s*\*))(.*)$/;
   for (let i = targetLineIdx; i >= Math.max(0, targetLineIdx - 40); i -= 1) {
-    if (/\balways_comb\b|\balways\s*@\s*\(\s*\*\s*\)|\balways\s*@\s*\*/.test(lines[i] ?? '')) {
+    const m = alwaysHeaderRe.exec(lines[i] ?? '');
+    if (m) {
       alwaysIdx = i;
+      alwaysPrefix = m[1]!;
+      alwaysTail = m[2] ?? '';
       break;
     }
   }
   if (alwaysIdx < 0) return undefined;
 
-  // Locate the opening `begin` of the combinational block.
+  const hdrIndent = /^(\s*)/.exec(alwaysPrefix)?.[1] ?? '';
+  const innerIndent = `${hdrIndent}  `;
+
+  // Determine whether the `always` header directly opens a `begin` block (never confusing an inner
+  // `if (...) begin` on a following line for the `always` block's own `begin`).
   let beginIdx = -1;
-  for (let i = alwaysIdx; i <= Math.min(lines.length - 1, alwaysIdx + 3); i += 1) {
-    if (/\bbegin\b/.test(lines[i] ?? '')) {
-      beginIdx = i;
+  let beginHeaderPrefix = '';
+  let afterBegin = '';
+  const tailBeginRe = /^((?:\s|\/\*[\s\S]*?\*\/)*\bbegin(?:\s*:\s*[A-Za-z_][A-Za-z0-9_]*)?)\b(.*)$/;
+  const tailBeginMatch = tailBeginRe.exec(alwaysTail);
+  if (tailBeginMatch) {
+    beginIdx = alwaysIdx;
+    beginHeaderPrefix = `${alwaysPrefix}${tailBeginMatch[1]!}`;
+    afterBegin = tailBeginMatch[2] ?? '';
+  } else if (isBlankOrCommentOnly(alwaysTail)) {
+    for (let i = alwaysIdx + 1; i <= Math.min(lines.length - 1, alwaysIdx + 4); i += 1) {
+      const candidateLine = lines[i] ?? '';
+      if (isBlankOrCommentOnly(candidateLine)) continue;
+      const lineBeginMatch = tailBeginRe.exec(candidateLine);
+      if (lineBeginMatch) {
+        beginIdx = i;
+        beginHeaderPrefix = lineBeginMatch[1]!;
+        afterBegin = lineBeginMatch[2] ?? '';
+      }
       break;
     }
   }
@@ -152,7 +241,9 @@ function tryFixInferredLatch(packet: FixContextPacket): CandidatePatch | undefin
   let sig = packet.finding.signal?.trim();
   if (!sig) {
     for (let i = alwaysIdx; i <= Math.min(lines.length - 1, targetLineIdx + 6); i += 1) {
-      const m = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)/.exec(lines[i] ?? '');
+      const m = /(?:^|[;:])\s*([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)/.exec(
+        stripCommentsFromLine(lines[i] ?? ''),
+      );
       if (m) {
         sig = m[1];
         break;
@@ -163,29 +254,84 @@ function tryFixInferredLatch(packet: FixContextPacket): CandidatePatch | undefin
 
   const updated = [...lines];
   if (beginIdx >= 0) {
-    const bodyLine = lines[beginIdx + 1] ?? '';
-    const indentMatch = /^(\s*)/.exec(bodyLine);
-    const baseIndent = indentMatch?.[1] && indentMatch[1].length > 0 ? indentMatch[1] : '    ';
-    const defaultStmt = `${baseIndent}${sig} = '0;`;
-    // Avoid duplicating an identical default assignment if already present.
-    if ((lines[beginIdx + 1] ?? '').trim() === `${sig} = '0;`) {
-      return undefined;
+    if (!isBlankOrCommentOnly(afterBegin)) {
+      // `begin` shares a line with executable code (e.g. `always_comb begin if (en) y = a;`).
+      // Split the inline statement onto its own line AFTER the default assignment so the default
+      // executes first and never overwrites conditional assignments.
+      const trimmedAfter = afterBegin.trim();
+      if (trimmedAfter.startsWith(`${sig} = '0;`)) {
+        return undefined;
+      }
+      const nextLineIndent = /^(\s*)/.exec(lines[beginIdx + 1] ?? '')?.[1] ?? '';
+      const baseIndent = nextLineIndent.length > hdrIndent.length ? nextLineIndent : innerIndent;
+      updated.splice(
+        beginIdx,
+        1,
+        beginHeaderPrefix.trimEnd(),
+        `${baseIndent}${sig} = '0;`,
+        `${baseIndent}${trimmedAfter}`,
+      );
+    } else {
+      const bodyLine = lines[beginIdx + 1] ?? '';
+      const indentMatch = /^(\s*)/.exec(bodyLine);
+      const baseIndent =
+        indentMatch?.[1] && indentMatch[1].length > hdrIndent.length
+          ? indentMatch[1]
+          : innerIndent;
+      const defaultStmt = `${baseIndent}${sig} = '0;`;
+      if (bodyLine.trim() === `${sig} = '0;`) {
+        return undefined;
+      }
+      updated.splice(beginIdx + 1, 0, defaultStmt);
     }
-    updated.splice(beginIdx + 1, 0, defaultStmt);
+  } else if (!isBlankOrCommentOnly(alwaysTail)) {
+    // Single-line or inline-statement `always_comb if (en) y = a;` — split header from inline
+    // statement and wrap both the default assignment and original statement in `begin ... end`.
+    const trimmedTail = alwaysTail.trim();
+    const stmtEnd = findProceduralStatementEnd(lines, alwaysIdx, alwaysTail);
+    if (stmtEnd < alwaysIdx) return undefined;
+
+    if (stmtEnd === alwaysIdx) {
+      updated.splice(
+        alwaysIdx,
+        1,
+        `${alwaysPrefix} begin`,
+        `${innerIndent}${sig} = '0;`,
+        `${innerIndent}${trimmedTail}`,
+        `${hdrIndent}end`,
+      );
+    } else {
+      updated.splice(
+        alwaysIdx,
+        1,
+        `${alwaysPrefix} begin`,
+        `${innerIndent}${sig} = '0;`,
+        `${innerIndent}${trimmedTail}`,
+      );
+      // Replacing 1 line with 3 lines shifts subsequent indices by +2.
+      updated.splice(stmtEnd + 3, 0, `${hdrIndent}end`);
+    }
   } else {
-    // Wrap single-statement `always_comb if (...) sig = ...;` in `begin ... end` with default init.
-    const hdr = lines[alwaysIdx]!;
-    const hdrIndent = /^(\s*)/.exec(hdr)?.[1] ?? '';
-    const innerIndent = `${hdrIndent}  `;
-    let stmtEnd = targetLineIdx;
-    for (let i = targetLineIdx; i < Math.min(lines.length, targetLineIdx + 8); i += 1) {
-      if ((lines[i] ?? '').includes(';')) {
-        stmtEnd = i;
+    // Header stands on its own line (`always_comb\n  if (en) y = a;`) with no enclosing `begin`.
+    let firstBodyIdx = -1;
+    for (let i = alwaysIdx + 1; i <= Math.min(lines.length - 1, alwaysIdx + 4); i += 1) {
+      if (!isBlankOrCommentOnly(lines[i] ?? '')) {
+        firstBodyIdx = i;
         break;
       }
     }
-    updated[alwaysIdx] = `${hdr.trimEnd()} begin`;
-    updated.splice(alwaysIdx + 1, 0, `${innerIndent}${sig} = '0;`);
+    if (firstBodyIdx < 0) return undefined;
+    const stmtEnd = findProceduralStatementEnd(lines, firstBodyIdx, lines[firstBodyIdx] ?? '');
+    if (stmtEnd < firstBodyIdx) return undefined;
+
+    const bodyIndentMatch = /^(\s*)/.exec(lines[firstBodyIdx] ?? '');
+    const baseIndent =
+      bodyIndentMatch?.[1] && bodyIndentMatch[1].length > hdrIndent.length
+        ? bodyIndentMatch[1]
+        : innerIndent;
+    const commentSuffix = alwaysTail.trim().length > 0 ? ` ${alwaysTail.trim()}` : '';
+    updated[alwaysIdx] = `${alwaysPrefix} begin${commentSuffix}`;
+    updated.splice(alwaysIdx + 1, 0, `${baseIndent}${sig} = '0;`);
     updated.splice(stmtEnd + 2, 0, `${hdrIndent}end`);
   }
 

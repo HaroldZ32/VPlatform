@@ -72,6 +72,7 @@ export interface EvaluatedCandidate {
 export type FixAttemptStatus =
   | 'applied'
   | 'rejected'
+  | 'stale-source'
   | 'ready-for-review'
   | 'verification-failed'
   | 'unverified'
@@ -426,6 +427,28 @@ export function apply(ctx: Context, config: AiFixerPluginConfig = {}): void {
     if (editor.getDocumentText(packet.uri) === undefined) {
       await editor.openFile(packet.filePath, { focus: true }).catch(() => {});
     }
+
+    // Reject stale full-file replacements if the user edited the document while candidate
+    // generation or sandbox verification was awaiting completion.
+    const liveBeforePreview = editor.getDocumentText(packet.uri);
+    if (liveBeforePreview !== undefined && liveBeforePreview !== packet.originalText) {
+      return recordAttempt({
+        attemptId,
+        findingId: finding.id,
+        ruleId: finding.rule_id,
+        uri: packet.uri,
+        status: 'stale-source',
+        candidate: best.candidate,
+        verificationBadge: badge,
+        evaluatedCandidates: evaluated,
+        cluster: packet.cluster,
+        coneNodeCount,
+        coneEdgeCount,
+        upstreamMapping: packet.upstreamMapping,
+        message: `Document '${packet.filePath}' changed while generating/verifying patch; refusing to preview stale full-file replacement.`,
+      });
+    }
+
     const decision = await editor.previewPatchDiff({
       title: `${best.candidate.title} (${finding.rule_id})`,
       uri: packet.uri,
@@ -434,8 +457,33 @@ export function apply(ctx: Context, config: AiFixerPluginConfig = {}): void {
       verificationBadge: badge,
     });
 
-    if (decision === 'accepted' && editor.getDocumentText(packet.uri) !== best.candidate.proposedText) {
-      editor.updateBuffer(packet.uri, best.candidate.proposedText);
+    if (decision === 'accepted') {
+      const liveAfterPreview = editor.getDocumentText(packet.uri);
+      if (
+        liveAfterPreview !== undefined &&
+        liveAfterPreview !== packet.originalText &&
+        liveAfterPreview !== best.candidate.proposedText
+      ) {
+        return recordAttempt({
+          attemptId,
+          findingId: finding.id,
+          ruleId: finding.rule_id,
+          uri: packet.uri,
+          status: 'stale-source',
+          decision: 'rejected',
+          candidate: best.candidate,
+          verificationBadge: badge,
+          evaluatedCandidates: evaluated,
+          cluster: packet.cluster,
+          coneNodeCount,
+          coneEdgeCount,
+          upstreamMapping: packet.upstreamMapping,
+          message: `Document '${packet.filePath}' changed while Diff approval was open; refusing to overwrite newer edits.`,
+        });
+      }
+      if (liveAfterPreview !== best.candidate.proposedText) {
+        editor.updateBuffer(packet.uri, best.candidate.proposedText);
+      }
     }
 
     return recordAttempt({

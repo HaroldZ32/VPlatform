@@ -435,3 +435,233 @@ test('AiFixerPlugin verifies candidate patches in sandbox, presents PatchVerific
   );
   await ctx.fiber.dispose();
 });
+
+test('tryFixInferredLatch handles inline begin statements, single-line always_comb, and unbraced inner begin blocks cleanly', async () => {
+  const baseFinding = {
+    id: 'd-latch-inline',
+    providerId: 'synth-lint',
+    rule_id: 'RTL-LATCH-01',
+    rule_name: 'Inferred Latch',
+    tier: 'L2',
+    severity: 'Error',
+    message: "Signal 'y' infers a latch",
+    hier_path: 'top.u_x',
+    signal: 'y',
+    ast_fingerprint: 'fp-inline',
+    ref_tags: [],
+    has_quick_fix: true,
+  };
+
+  // Case 1 (P1): `begin` shares a line with `if (en) y = a;` — default MUST execute BEFORE `if (en) y = a;`.
+  const inlineBeginRtl = [
+    'module m1(input logic en, input logic a, output logic y);',
+    '  always_comb begin if (en) y = a;',
+    '  end',
+    'endmodule',
+    '',
+  ].join('\n');
+  const p1 = await deterministicRtlPatchGenerator.generate({
+    finding: {
+      ...baseFinding,
+      span: createSourceSpan1Based({ file: '/proj/m1.sv', start_line: 2, start_col: 21, end_line: 2, end_col: 34 }),
+    },
+    uri: 'file:///proj/m1.sv',
+    filePath: '/proj/m1.sv',
+    languageId: 'systemverilog',
+    originalText: inlineBeginRtl,
+    snippet: inlineBeginRtl,
+  });
+  assert.equal(p1.length, 1);
+  const idxDefault1 = p1[0].proposedText.indexOf("y = '0;");
+  const idxIf1 = p1[0].proposedText.indexOf('if (en) y = a;');
+  assert.ok(idxDefault1 > 0 && idxIf1 > idxDefault1, `default must precede inline if:\n${p1[0].proposedText}`);
+
+  // Case 2 (P2): single-line `always_comb if (en) y = a;` — split header from statement cleanly.
+  const singleLineRtl = [
+    'module m2(input logic en, input logic a, output logic y);',
+    '  always_comb if (en) y = a;',
+    'endmodule',
+    '',
+  ].join('\n');
+  const p2 = await deterministicRtlPatchGenerator.generate({
+    finding: {
+      ...baseFinding,
+      span: createSourceSpan1Based({ file: '/proj/m2.sv', start_line: 2, start_col: 15, end_line: 2, end_col: 28 }),
+    },
+    uri: 'file:///proj/m2.sv',
+    filePath: '/proj/m2.sv',
+    languageId: 'systemverilog',
+    originalText: singleLineRtl,
+    snippet: singleLineRtl,
+  });
+  assert.equal(p2.length, 1);
+  assert.equal(
+    p2[0].proposedText,
+    [
+      'module m2(input logic en, input logic a, output logic y);',
+      '  always_comb begin',
+      "    y = '0;",
+      '    if (en) y = a;',
+      '  end',
+      'endmodule',
+      '',
+    ].join('\n'),
+  );
+
+  // Case 3: unbraced `always_comb` whose body is `if (en) begin ... end` must NOT insert inside `if`.
+  const unbracedInnerBeginRtl = [
+    'module m3(input logic en, input logic a, output logic y);',
+    '  always_comb',
+    '    if (en) begin',
+    '      y = a;',
+    '    end',
+    'endmodule',
+    '',
+  ].join('\n');
+  const p3 = await deterministicRtlPatchGenerator.generate({
+    finding: {
+      ...baseFinding,
+      span: createSourceSpan1Based({ file: '/proj/m3.sv', start_line: 4, start_col: 7, end_line: 4, end_col: 12 }),
+    },
+    uri: 'file:///proj/m3.sv',
+    filePath: '/proj/m3.sv',
+    languageId: 'systemverilog',
+    originalText: unbracedInnerBeginRtl,
+    snippet: unbracedInnerBeginRtl,
+  });
+  assert.equal(p3.length, 1);
+  const idxDefault3 = p3[0].proposedText.indexOf("y = '0;");
+  const idxIf3 = p3[0].proposedText.indexOf('if (en) begin');
+  assert.ok(idxDefault3 > 0 && idxIf3 > idxDefault3, `default must precede inner if begin:\n${p3[0].proposedText}`);
+  assert.ok(p3[0].proposedText.includes('  always_comb begin\n'));
+});
+
+test('AiFixerPlugin rejects stale snapshots when live editor text changes during verification or preview', async () => {
+  const ctx = new Context();
+  const commands = new Map();
+  const uri = 'file:///proj/rtl/alu_ctrl.sv';
+  const docs = new Map([[uri, LATCH_RTL]]);
+  let previewCalls = 0;
+  let mutateDuringVerify = false;
+  let mutateDuringPreview = false;
+
+  const finding = {
+    id: 'diag-stale-1',
+    providerId: 'mock-engine',
+    rule_id: 'RTL-LATCH-01',
+    rule_name: 'Inferred Latch',
+    tier: 'L2',
+    severity: 'Error',
+    message: "Signal 'y' infers a latch in always_comb",
+    span: createSourceSpan1Based({
+      file: '/proj/rtl/alu_ctrl.sv',
+      start_line: 8,
+      start_col: 7,
+      end_line: 8,
+      end_col: 13,
+    }),
+    hier_path: 'soc_top.u_alu_ctrl',
+    signal: 'y',
+    ast_fingerprint: 'fp-stale-1',
+    ref_tags: [],
+    has_quick_fix: true,
+  };
+
+  class MockDiag extends Service {
+    constructor(c) { super(c, 'diagnostics'); }
+    registerProvider() { return () => {}; }
+    listProviders() { return []; }
+    async queryDiagnostics() { return { total: 1, items: [finding] }; }
+    async getRootCauseClusters() { return []; }
+  }
+  class MockSchematic extends Service {
+    constructor(c) { super(c, 'schematic'); }
+    registerDataProvider() { return () => {}; }
+    listDataProviders() { return []; }
+  }
+  class MockAi extends Service {
+    constructor(c) { super(c, 'ai'); }
+    registerPatchSandboxVerifier() { return () => {}; }
+    async verifyCandidatePatch(_lang, _uri, _text, targetRuleIds) {
+      if (mutateDuringVerify) {
+        docs.set(uri, `${LATCH_RTL}// user edit while verifying\n`);
+      }
+      return {
+        verifierId: 'mock-sandbox',
+        verifierName: 'Mock Sandbox',
+        revision: 1,
+        passed: true,
+        resolvedRuleIds: targetRuleIds ?? [],
+        newErrorCount: 0,
+      };
+    }
+  }
+  class MockEditor extends Service {
+    constructor(c) { super(c, 'editor'); }
+    async openFile() { return { uri, path: '/proj/rtl/alu_ctrl.sv', languageId: 'systemverilog', version: 1, isDirty: false, lineCount: 11 }; }
+    getDocumentText(u) { return docs.get(u.startsWith('file://') ? u : `file://${u}`); }
+    updateBuffer(u, text) {
+      const norm = u.startsWith('file://') ? u : `file://${u}`;
+      docs.set(norm, text);
+      return { uri: norm, path: norm.slice(7), languageId: 'systemverilog', version: 2, isDirty: true, lineCount: text.split('\n').length };
+    }
+    async previewPatchDiff() {
+      previewCalls += 1;
+      if (mutateDuringPreview) {
+        docs.set(uri, `${docs.get(uri)}// user edit while modal open\n`);
+      }
+      return 'accepted';
+    }
+  }
+  class MockLayout extends Service {
+    constructor(c) { super(c, 'layout'); }
+    registerPanelComponent() { return () => {}; }
+    openPanel() { return () => {}; }
+    closePanel() {}
+    listPanels() { return []; }
+    setVncCrispMode() {}
+    isVncCrispMode() { return true; }
+    exportLayoutJson() { return {}; }
+    restoreLayoutJson() {}
+  }
+  class MockCommand extends Service {
+    constructor(c) { super(c, 'command'); }
+    registerCommand(cmd) {
+      commands.set(cmd.id, cmd);
+      const off = () => commands.delete(cmd.id);
+      this.ctx.effect(() => off);
+      return off;
+    }
+    async executeCommand(id, ...args) { return commands.get(id).handler(...args); }
+    listCommands() { return Array.from(commands.values()); }
+  }
+
+  await ctx.use(MockDiag);
+  await ctx.use(MockSchematic);
+  await ctx.use(MockAi);
+  await ctx.use(MockEditor);
+  await ctx.use(MockLayout);
+  await ctx.use(MockCommand);
+
+  const fork = ctx.plugin(AiFixerPlugin);
+  await Promise.resolve();
+
+  // 1. Mutation during verification must abort BEFORE opening previewPatchDiff.
+  mutateDuringVerify = true;
+  const res1 = await ctx.command.executeCommand('aiFixer.proposeFix', 'diag-stale-1');
+  assert.equal(res1.status, 'stale-source');
+  assert.equal(previewCalls, 0);
+  assert.ok(docs.get(uri).includes('// user edit while verifying'));
+
+  // 2. Mutation while preview modal is open must refuse to overwrite newer user edits.
+  mutateDuringVerify = false;
+  mutateDuringPreview = true;
+  const res2 = await ctx.command.executeCommand('aiFixer.proposeFix', 'diag-stale-1');
+  assert.equal(res2.status, 'stale-source');
+  assert.equal(previewCalls, 1);
+  assert.ok(docs.get(uri).includes('// user edit while modal open'));
+  assert.ok(!docs.get(uri).includes("y = '0;"));
+
+  await fork.dispose();
+  await ctx.fiber.dispose();
+});
