@@ -9,6 +9,7 @@ import { createSourceSpan1Based } from '@vplatform/contracts';
 import { createWorkbenchKernel } from '@vplatform/kernel';
 import ChipInsightPlugin from '@vplatform/plugin-chipinsight';
 import FimPlugin from '@vplatform/plugin-fim';
+import SchematicPlugin from '@vplatform/plugin-schematic';
 import SearchPlugin from '@vplatform/plugin-search';
 import TerminalPlugin from '@vplatform/plugin-terminal';
 import VcsPlugin from '@vplatform/plugin-vcs';
@@ -764,6 +765,161 @@ test('M1-T4 E2E: Search CJK jump/replace, real Git VCS, HostCleanEnv binary-pipe
 
       await edFiber.dispose();
       await wsFiber.dispose();
+      await ctx.fiber.dispose();
+    } finally {
+      await bridge.shutdown();
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('M2-T1 E2E: Schematic cone layout (<80ms), CombLoop, anchored fan-in, live X/Z values, and upstream SourceMap CJK jump (0 TCP ports)', async () => {
+  const hostBin = path.join(REPO_ROOT, 'target/release/vplatform-host');
+  assert.ok(fs.existsSync(hostBin), `Expected release binary at ${hostBin}`);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vp-m2-t1-schematic-'));
+  try {
+    const rtlDir = path.join(tmp, 'build');
+    const scalaDir = path.join(tmp, 'src');
+    fs.mkdirSync(rtlDir, { recursive: true });
+    fs.mkdirSync(scalaDir, { recursive: true });
+
+    const genSv = path.join(rtlDir, 'Alu.sv');
+    const upScala = path.join(scalaDir, 'Alu.scala');
+    fs.writeFileSync(genSv, 'module Alu(input logic a, output logic y);\n  assign y = a;\nendmodule\n');
+    // Line 2 has CJK comment before `io.y := io.a`:
+    // "// 中文上游 " -> 3 + 12 + 1 = 16 UTF-8 bytes -> byte col 17 = UTF-16 char col 8
+    fs.writeFileSync(upScala, 'class Alu extends Module {\n// 中文上游 io.y := io.a\n}\n');
+
+    const bridge = new ZeroPortHostBridge({ hostBinary: hostBin });
+    bridge.start();
+    try {
+      const ctx = await createWorkbenchKernel({
+        transport: wrapBridgeAsHostTransport(bridge),
+        vncCrisp: true,
+      });
+
+      const edFiber = ctx.use(VEditEditorService);
+      const schFiber = ctx.use(SchematicPlugin, {
+        scheduleFrame: (cb) => {
+          cb();
+          return () => {};
+        },
+      });
+      await Promise.all([edFiber, schFiber]);
+
+      const genSpan = createSourceSpan1Based({
+        file: genSv,
+        start_line: 2,
+        start_col: 3,
+        end_line: 2,
+        end_col: 15,
+      });
+      const upstreamSpan = createSourceSpan1Based({
+        file: upScala,
+        start_line: 2,
+        start_col: 17,
+        end_line: 2,
+        end_col: 28,
+      });
+
+      ctx.sourcemap.registerProvider({
+        id: 'synth-scala-sourcemap',
+        supportsGeneratedFile: (p) => p === genSv,
+        mapToUpstream: async () => ({
+          generator: 'chisel-firtool',
+          generatedSpan: genSpan,
+          upstreamSpan,
+        }),
+      });
+
+      ctx.schematic.registerDataProvider({
+        id: 'synth-cone-provider',
+        getConeForDiagnostic: async (diagId) => ({
+          providerId: 'synth-cone-provider',
+          revision: 1,
+          diagnostic_id: diagId,
+          rule_id: 'COMB_LOOP',
+          nodes: [
+            {
+              id: 'u_alu',
+              kind: 'comb_op',
+              label: 'AluComb',
+              hier_path: 'soc_top.u_alu',
+              span: genSpan,
+              highlight: 'root_cause',
+            },
+            {
+              id: 'u_fb',
+              kind: 'comb_op',
+              label: 'FbMux',
+              hier_path: 'soc_top.u_fb',
+            },
+          ],
+          edges: [
+            { id: 'e_fwd', from: 'u_alu', to: 'u_fb', signal: 'alu_y', width: 8 },
+            { id: 'e_back', from: 'u_fb', to: 'u_alu', signal: 'fb_loop', width: 8 },
+          ],
+        }),
+        traceFanIn: async () => ({
+          providerId: 'synth-cone-provider',
+          revision: 1,
+          nodes: [
+            { id: 'u_src', kind: 'seq_flop', label: 'in_q', hier_path: 'soc_top.in_q' },
+            { id: 'u_alu', kind: 'comb_op', label: 'AluComb', hier_path: 'soc_top.u_alu', span: genSpan },
+          ],
+          edges: [{ id: 'e_in', from: 'u_src', to: 'u_alu', signal: 'in_a', width: 8 }],
+        }),
+      });
+
+      // 1. Open fault cone via neutral SchematicService -> detects CombLoop cleanly.
+      const layout1 = await ctx.command.executeCommand(
+        'schematic.openCone',
+        'synth-cone-provider',
+        'diag-loop-1',
+      );
+      assert.equal(layout1.nodes.length, 2);
+      assert.equal(layout1.loopNodeCount, 2);
+      assert.equal(layout1.loopEdgeCount, 2);
+      assert.ok(layout1.layoutDurationMs < 80);
+      const aluAnchor = layout1.nodes.find((n) => n.id === 'u_alu');
+
+      // 2. Incremental fan-in preserves u_alu coordinates verbatim (0 px jump).
+      const layout2 = await ctx.command.executeCommand('schematic.expandFanIn', 'u_alu');
+      assert.equal(layout2.nodes.length, 3);
+      const aluAfter = layout2.nodes.find((n) => n.id === 'u_alu');
+      assert.equal(aluAfter.x, aluAnchor.x);
+      assert.equal(aluAfter.y, aluAnchor.y);
+
+      // 3. Waveform cursor live value annotation marks X-propagation edge cleanly.
+      ctx.schematic.annotateLiveValues(99000n, new Map([['in_a', "8'hX5"]]));
+      const st = await ctx.command.executeCommand('schematic.getState');
+      const inEdge = st.layout.edges.find((e) => e.id === 'e_in');
+      assert.equal(inEdge?.liveValue, "8'hX5");
+      assert.equal(inEdge?.liveValueState, 'x');
+
+      // 4. Jump from schematic node resolves upstream Scala file + CJK 0-offset UTF-16 column via VEdit!
+      const jumpRes = await ctx.command.executeCommand('schematic.jumpToNodeSource', 'u_alu', {
+        preferUpstream: true,
+      });
+      assert.equal(jumpRes.jumped, true);
+      assert.equal(jumpRes.usedUpstream, true);
+      const openedScala = ctx.editor.getOpenDocuments().find((d) => d.path === upScala);
+      assert.ok(openedScala, 'VEdit must open upstream Scala file via host/fs.readText');
+      assert.equal(openedScala.activeRange?.start.line, 1);
+      assert.equal(openedScala.activeRange?.start.character, 8);
+
+      // 5. Verify 0 TCP listening ports & clean LIFO unmount!
+      const ping = await bridge.request('host/ping', {});
+      assert.equal(ping.tcp_listeners, 0);
+
+      await schFiber.dispose();
+      assert.equal(
+        ctx.command.listCommands().filter((c) => c.id.startsWith('schematic.')).length,
+        0,
+      );
+      await edFiber.dispose();
       await ctx.fiber.dispose();
     } finally {
       await bridge.shutdown();

@@ -54,6 +54,15 @@ importers:
         specifier: ^4.0.0-rc.15
         version: 4.0.0-rc.15
 
+  packages/plugin-schematic:
+    dependencies:
+      '@vplatform/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      cordis:
+        specifier: ^4.0.0-rc.15
+        version: 4.0.0-rc.15
+
   packages/plugin-search:
     dependencies:
       '@vplatform/contracts':
@@ -122,6 +131,9 @@ importers:
       '@vplatform/plugin-fim':
         specifier: workspace:*
         version: link:../../packages/plugin-fim
+      '@vplatform/plugin-schematic':
+        specifier: workspace:*
+        version: link:../../packages/plugin-schematic
       '@vplatform/plugin-search':
         specifier: workspace:*
         version: link:../../packages/plugin-search

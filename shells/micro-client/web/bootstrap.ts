@@ -2,6 +2,7 @@ import type { DiscoveredPluginRecord, HostTransport } from '@vplatform/contracts
 import { InMemoryHostTransport, createWorkbenchKernel } from '@vplatform/kernel';
 import ChipInsightPlugin from '@vplatform/plugin-chipinsight';
 import FimPlugin from '@vplatform/plugin-fim';
+import SchematicPlugin from '@vplatform/plugin-schematic';
 import SearchPlugin from '@vplatform/plugin-search';
 import TerminalPlugin from '@vplatform/plugin-terminal';
 import VcsPlugin from '@vplatform/plugin-vcs';
@@ -37,6 +38,7 @@ async function main(): Promise<void> {
   await ctx.use(WorkspacePlugin);
   await ctx.use(VEditEditorService);
   await ctx.use(ChipInsightPlugin);
+  await ctx.use(SchematicPlugin);
   await ctx.use(SearchPlugin, { openPanelOnStart: true });
   await ctx.use(VcsPlugin, { openPanelOnStart: true });
   await ctx.use(TerminalPlugin, { openPanelOnStart: true });
