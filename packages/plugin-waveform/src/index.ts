@@ -190,7 +190,7 @@ export function apply(ctx: Context, config: WaveformPluginConfig = {}): void {
   let lodGen = 0;
 
   let latestCursorValues = new Map<string, string>();
-  let latestValuesByLeaf = new Map<string, string>();
+  let unambiguousValuesByLeaf = new Map<string, string>();
   let lastLodByteLen = 0;
   let lastLodFrame: DecodedLodFrame | undefined;
 
@@ -199,6 +199,19 @@ export function apply(ctx: Context, config: WaveformPluginConfig = {}): void {
   let bannerEl: HTMLElement | undefined;
   let canvasEl: HTMLCanvasElement | undefined;
   let activeDecoDispose: (() => void) | undefined;
+
+  const ensurePanelOpen = (): void => {
+    if (disposed) return;
+    if (ctx.layout.listPanels().some((p) => p.id === 'vp-waveform-panel')) {
+      return;
+    }
+    ctx.layout.openPanel({
+      id: 'vp-waveform-panel',
+      title: 'Waveform',
+      component: 'waveform-panel',
+      location: 'bottom',
+    });
+  };
 
   const toDisplayMeta = (): WaveTrackDisplayMeta[] =>
     tracked.map((t) => ({
@@ -236,25 +249,42 @@ export function apply(ctx: Context, config: WaveformPluginConfig = {}): void {
     }
   };
 
+  const isDocumentEligibleForLiveValues = (
+    docPath: string,
+    docText: string,
+  ): boolean => {
+    const activeInst = ctx.get('hierarchy')?.getActiveInstance();
+    if (activeInst?.moduleName) {
+      const escaped = activeInst.moduleName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const hasMatchingModule = new RegExp(`\\bmodule\\s+${escaped}\\b`).test(docText);
+      const isOriginFile = activeTraceJump?.originSpan?.file === docPath;
+      return hasMatchingModule || isOriginFile;
+    }
+    if (activeTraceJump?.originSpan?.file) {
+      return docPath === activeTraceJump.originSpan.file;
+    }
+    return true;
+  };
+
   const lookupLiveValueForIdent = (ident: string): string | undefined => {
     const activeHier = ctx.get('hierarchy')?.getActiveInstance()?.activeHierPath?.trim();
     if (activeHier) {
-      const scoped = latestCursorValues.get(`${activeHier}.${ident}`);
-      if (scoped !== undefined) return scoped;
+      // Strictly scope to the active instance; never fall back to another instance's leaf value!
+      return latestCursorValues.get(`${activeHier}.${ident}`);
     }
-    return latestValuesByLeaf.get(ident);
+    return unambiguousValuesByLeaf.get(ident);
   };
 
   const refreshEditorDecorations = (): void => {
     clearEditorDecorations();
-    if (disposed || (latestCursorValues.size === 0 && latestValuesByLeaf.size === 0)) return;
+    if (disposed || (latestCursorValues.size === 0 && unambiguousValuesByLeaf.size === 0)) return;
     const editor = ctx.get('editor');
     if (!editor) return;
 
     const specs: EditorDecorationSpec[] = [];
     for (const doc of editor.getOpenDocuments()) {
       const text = editor.getDocumentText(doc.uri);
-      if (!text) continue;
+      if (!text || !isDocumentEligibleForLiveValues(doc.path, text)) continue;
       const lines = text.split(/\r?\n/);
       for (let lineIdx = 0; lineIdx < lines.length && specs.length < 200; lineIdx += 1) {
         const line = lines[lineIdx]!;
@@ -291,11 +321,16 @@ export function apply(ctx: Context, config: WaveformPluginConfig = {}): void {
       subCtx.editor.registerInlayProvider(
         'vp-plugin-waveform-values',
         async (uri: string, range: LspRange0Based): Promise<InlayHintItem[]> => {
-          if (disposed || !sessionId || (latestCursorValues.size === 0 && latestValuesByLeaf.size === 0)) {
+          if (
+            disposed ||
+            !sessionId ||
+            (latestCursorValues.size === 0 && unambiguousValuesByLeaf.size === 0)
+          ) {
             return [];
           }
           const text = subCtx.editor.getDocumentText(uri);
-          if (!text) return [];
+          const docPath = uri.startsWith('file://') ? uri.slice('file://'.length) : uri;
+          if (!text || !isDocumentEligibleForLiveValues(docPath, text)) return [];
           const lines = text.split(/\r?\n/);
           const startLine = Math.max(0, range.start.line);
           const endLine = Math.min(lines.length - 1, range.end.line);
@@ -333,7 +368,7 @@ export function apply(ctx: Context, config: WaveformPluginConfig = {}): void {
     lastLodFrame = undefined;
     lastLodByteLen = 0;
     latestCursorValues.clear();
-    latestValuesByLeaf.clear();
+    unambiguousValuesByLeaf.clear();
     clearEditorDecorations();
     if (prev) {
       try {
@@ -474,7 +509,8 @@ export function apply(ctx: Context, config: WaveformPluginConfig = {}): void {
     }
 
     const nextByPath = new Map<string, string>();
-    const nextByLeaf = new Map<string, string>();
+    const leafOwners = new Map<string, Set<string>>();
+    const leafValueCandidate = new Map<string, string>();
     for (const [k, v] of Object.entries(values)) {
       nextByPath.set(k, v);
       const base = stripBitSlice(k);
@@ -486,13 +522,27 @@ export function apply(ctx: Context, config: WaveformPluginConfig = {}): void {
         nextByPath.set(rtlMapped, v);
       }
       const leaf = leafSignalName(rtlMapped);
-      if (leaf && !nextByLeaf.has(leaf)) {
-        nextByLeaf.set(leaf, v);
+      const canonicalBase = stripBitSlice(rtlMapped);
+      if (leaf) {
+        let owners = leafOwners.get(leaf);
+        if (!owners) {
+          owners = new Set();
+          leafOwners.set(leaf, owners);
+        }
+        owners.add(canonicalBase);
+        leafValueCandidate.set(leaf, v);
+      }
+    }
+    const nextUnambiguousLeaf = new Map<string, string>();
+    for (const [leaf, owners] of leafOwners) {
+      if (owners.size === 1) {
+        const val = leafValueCandidate.get(leaf);
+        if (val !== undefined) nextUnambiguousLeaf.set(leaf, val);
       }
     }
 
     latestCursorValues = nextByPath;
-    latestValuesByLeaf = nextByLeaf;
+    unambiguousValuesByLeaf = nextUnambiguousLeaf;
 
     // 1. Back-annotate Schematic live values (including X/Z highlights).
     ctx.schematic.annotateLiveValues(timePs, nextByPath);
@@ -539,6 +589,7 @@ export function apply(ctx: Context, config: WaveformPluginConfig = {}): void {
     cursorTimePs = minTimePs;
     activeTraceJump = undefined;
 
+    ensurePanelOpen();
     await fetchViewportLod();
     if (disposed || myLoadGen !== loadGen) return;
     if (tracked.length > 0) {
@@ -647,6 +698,8 @@ export function apply(ctx: Context, config: WaveformPluginConfig = {}): void {
       originSpan: spec.originSpan,
     };
 
+    ensurePanelOpen();
+
     // 2. Add all key signals from counterexample / simulation assertion without redundant intermediate LOD fetch.
     if (spec.keySignals.length > 0) {
       for (const anchor of spec.keySignals) {
@@ -713,18 +766,58 @@ export function apply(ctx: Context, config: WaveformPluginConfig = {}): void {
         color: t.color,
       })),
     addVariables: (variables) => addSignalPaths(variables),
-    addScope: async (scope) => {
+    addScope: async (scope, recursive) => {
       if (!sessionId) return [];
-      const res = await ctx.transport.request<
-        Record<string, unknown>,
-        { signals?: Array<{ full_path: string }> }
-      >('host/wave.listSignals', {
-        session_id: sessionId,
-        scope_path: scope,
-        offset: 0,
-        limit: 128,
-      });
-      return addSignalPaths((res.signals ?? []).map((s) => s.full_path));
+      const activeSid = sessionId;
+      const queue: string[] = [scope];
+      const visited = new Set<string>();
+      const collectedPaths: string[] = [];
+      const pageSize = 256;
+
+      while (queue.length > 0) {
+        const curScope = queue.shift()!;
+        if (visited.has(curScope)) continue;
+        visited.add(curScope);
+
+        let offset = 0;
+        while (true) {
+          const res = await ctx.transport.request<
+            Record<string, unknown>,
+            { total?: number; signals?: Array<{ full_path: string }> }
+          >('host/wave.listSignals', {
+            session_id: activeSid,
+            scope_path: curScope,
+            offset,
+            limit: pageSize,
+          });
+          const batch = res.signals ?? [];
+          for (const sig of batch) {
+            collectedPaths.push(sig.full_path);
+          }
+          offset += batch.length;
+          const total = res.total ?? offset;
+          if (batch.length === 0 || offset >= total) {
+            break;
+          }
+        }
+
+        if (recursive) {
+          const childRes = await ctx.transport.request<
+            Record<string, unknown>,
+            { scopes?: Array<{ full_path: string }> }
+          >('host/wave.listScopes', {
+            session_id: activeSid,
+            parent_path: curScope,
+          });
+          for (const child of childRes.scopes ?? []) {
+            if (!visited.has(child.full_path)) {
+              queue.push(child.full_path);
+            }
+          }
+        }
+      }
+
+      return addSignalPaths(collectedPaths);
     },
     removeItems: async (ids) => {
       const drop = new Set(ids);
@@ -826,13 +919,34 @@ export function apply(ctx: Context, config: WaveformPluginConfig = {}): void {
     canvas.className = 'vp-waveform-canvas';
     canvas.addEventListener('click', (ev) => {
       const rect = canvas.getBoundingClientRect();
-      const clickedPs = canvasCtrl.pixelToTimePs(ev.clientX - rect.left);
+      const logicalX =
+        rect.width > 0
+          ? ((ev.clientX - rect.left) * canvasCtrl.getWidth()) / rect.width
+          : ev.clientX - rect.left;
+      const clickedPs = canvasCtrl.pixelToTimePs(logicalX);
       if (clickedPs !== undefined) {
         void setCursor(clickedPs);
       }
     });
     canvasEl = canvas;
     stage.append(canvas);
+
+    let resizeObserver: ResizeObserver | undefined;
+    const syncStageSize = () => {
+      const w = stage.clientWidth;
+      const h = stage.clientHeight;
+      if (w > 0 && h > 0) {
+        const prevPlotW = canvasCtrl.getPlotWidth();
+        canvasCtrl.resize(w, h);
+        if (sessionId && tracked.length > 0 && Math.abs(canvasCtrl.getPlotWidth() - prevPlotW) >= 32) {
+          void fetchViewportLod();
+        }
+      }
+    };
+    if (typeof globalThis.ResizeObserver === 'function') {
+      resizeObserver = new globalThis.ResizeObserver(() => syncStageSize());
+      resizeObserver.observe(stage);
+    }
 
     const status = document.createElement('div');
     status.className = 'vp-waveform-status';
@@ -842,10 +956,12 @@ export function apply(ctx: Context, config: WaveformPluginConfig = {}): void {
     el.append(root);
 
     canvasCtrl.setVncCrispMode(ctx.layout.isVncCrispMode());
+    syncStageSize();
     canvasCtrl.attach(canvas);
     updatePanelStatus();
 
     return () => {
+      resizeObserver?.disconnect();
       if (panelContainer === el) {
         canvasCtrl.detach();
         panelContainer = undefined;

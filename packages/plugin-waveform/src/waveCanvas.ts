@@ -117,6 +117,10 @@ export class WaveCanvasController {
     return this.paintCount;
   }
 
+  getWidth(): number {
+    return this.width;
+  }
+
   getPlotWidth(): number {
     return Math.max(64, this.width - LABEL_COL_WIDTH - 12);
   }

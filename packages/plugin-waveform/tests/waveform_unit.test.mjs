@@ -433,3 +433,214 @@ test('WaveformPlugin delivers WCP control, 3-window cursor back-annotation (VEdi
 
   await ctx.fiber.dispose();
 });
+
+test('Regression: WaveformPlugin auto-opens panel on load, paginates recursive add_scope, and blocks cross-instance value leaks', async () => {
+  const ctx = new Context();
+  const commands = new Map();
+  const openedPanels = [];
+  const inlayProviders = new Map();
+  const decorationLayers = new Map();
+
+  const ubUri = 'file:///proj/rtl/u_b.sv';
+  const ubText = 'module u_b(input logic [7:0] data);\nendmodule\n';
+  const otherUri = 'file:///proj/rtl/other.sv';
+  const otherText = 'module other(input logic [7:0] data);\nendmodule\n';
+
+  // Generate 300 signals in parent scope (requiring 2 pages of 256) + 2 in child scope.
+  const parentSignals = Array.from({ length: 300 }, (_, i) => ({
+    handle_id: i + 1,
+    name: `sig_${i}`,
+    full_path: `top.u_a.sig_${i}`,
+    width: 1,
+    var_type: 'Wire',
+  }));
+  const childSignals = [
+    { handle_id: 401, name: 'data', full_path: 'top.u_a.sub.data', width: 8, var_type: 'Wire' },
+    { handle_id: 402, name: 'valid', full_path: 'top.u_a.sub.valid', width: 1, var_type: 'Wire' },
+  ];
+
+  class MockTransport extends Service {
+    constructor(c) {
+      super(c, 'transport');
+      this.mode = 'mock';
+    }
+    async request(method, params) {
+      if (method === 'host/wave.open') {
+        return {
+          session_id: 'wave-reg',
+          path: params.path,
+          format: 'vcd',
+          backend_id: 'builtin-wellen',
+          timescale: '1ns',
+          timescale_fs: 1_000_000,
+          timescale_ps: 1_000,
+          min_time_ps: 0,
+          max_time_ps: 10_000,
+          scope_count: 2,
+          signal_count: 302,
+          index_ms: 1,
+        };
+      }
+      if (method === 'host/wave.listScopes') {
+        return {
+          scopes:
+            params.parent_path === 'top.u_a'
+              ? [{ name: 'sub', full_path: 'top.u_a.sub', kind: 'Module', children_count: 0, signal_count: 2 }]
+              : [],
+        };
+      }
+      if (method === 'host/wave.listSignals') {
+        const list = params.scope_path === 'top.u_a' ? parentSignals : params.scope_path === 'top.u_a.sub' ? childSignals : [];
+        return {
+          total: list.length,
+          signals: list.slice(params.offset, params.offset + params.limit),
+        };
+      }
+      if (method === 'host/wave.queryValuesAtTime') {
+        return {
+          session_id: params.session_id,
+          time_ps: Number(params.time_ps),
+          values: { 'top.u_a.data': '0xAA' },
+        };
+      }
+      if (method === 'host/wave.queryViewportLod') {
+        return {
+          session_id: params.session_id,
+          stream_id: params.stream_id,
+          delivered_via_binary_pipe: false,
+          byte_len: 0,
+          payload_bytes: Array.from(buildSyntheticVpw1Bytes()),
+        };
+      }
+      return {};
+    }
+    notify() {}
+    onNotification() { return () => {}; }
+    openBinaryStream() { return { write() {}, close() {} }; }
+  }
+
+  class MockWaveform extends Service {
+    constructor(c) { super(c, 'waveform'); this.provider = undefined; }
+    registerProvider(p) { this.provider = p; return () => { this.provider = undefined; }; }
+    getProvider() { return this.provider; }
+    async loadWaveform(p, sm) { return this.provider.loadWaveform(p, sm); }
+    async addSignals(a) { return this.provider.addSignals(a); }
+    async setCursor(t) { return this.provider.setCursor(t); }
+    async queryValuesAtTime(h, t) { return this.provider.queryValuesAtTime(h, t); }
+    async openCounterexampleOrFailureTrace(s) { return this.provider.openCounterexampleOrFailureTrace(s); }
+  }
+
+  class MockSchematic extends Service {
+    constructor(c) { super(c, 'schematic'); }
+    registerDataProvider() { return () => {}; }
+    listDataProviders() { return []; }
+    getActiveGraph() { return undefined; }
+    annotateLiveValues() {}
+  }
+
+  class MockHierarchy extends Service {
+    constructor(c) { super(c, 'hierarchy'); }
+    registerProvider() { return () => {}; }
+    async getTree() { return []; }
+    getActiveInstance() {
+      // Active instance is `top.u_b`, while waveform only has `top.u_a.data`!
+      return {
+        providerId: 'mock',
+        revision: 1,
+        activeHierPath: 'top.u_b',
+        moduleName: 'u_b',
+        resolvedParams: {},
+      };
+    }
+    setActiveInstance() {}
+  }
+
+  class MockEditor extends Service {
+    constructor(c) { super(c, 'editor'); }
+    getOpenDocuments() {
+      return [
+        { uri: ubUri, path: '/proj/rtl/u_b.sv', languageId: 'systemverilog', version: 1, isDirty: false, lineCount: 2 },
+        { uri: otherUri, path: '/proj/rtl/other.sv', languageId: 'systemverilog', version: 1, isDirty: false, lineCount: 2 },
+      ];
+    }
+    getDocumentText(uri) {
+      if (uri === ubUri) return ubText;
+      if (uri === otherUri) return otherText;
+      return undefined;
+    }
+    async openSpan() {}
+    registerInlayProvider(id, fn) { inlayProviders.set(id, fn); return () => inlayProviders.delete(id); }
+    registerDecorationLayer(id, specs) { decorationLayers.set(id, specs); return () => decorationLayers.delete(id); }
+  }
+
+  class MockLayout extends Service {
+    constructor(c) { super(c, 'layout'); }
+    registerPanelComponent() { return () => {}; }
+    openPanel(spec) {
+      openedPanels.push(spec);
+      return () => {};
+    }
+    closePanel() {}
+    listPanels() { return openedPanels; }
+    setVncCrispMode() {}
+    isVncCrispMode() { return true; }
+    exportLayoutJson() { return {}; }
+    restoreLayoutJson() {}
+  }
+
+  class MockCommand extends Service {
+    constructor(c) { super(c, 'command'); }
+    registerCommand(cmd) { commands.set(cmd.id, cmd); return () => commands.delete(cmd.id); }
+    async executeCommand(id, ...args) { return commands.get(id).handler(...args); }
+    listCommands() { return Array.from(commands.values()); }
+  }
+
+  await ctx.use(MockTransport);
+  await ctx.use(MockWaveform);
+  await ctx.use(MockSchematic);
+  await ctx.use(MockHierarchy);
+  await ctx.use(MockEditor);
+  await ctx.use(MockLayout);
+  await ctx.use(MockCommand);
+
+  // Mount with openPanelOnStart: false (matching micro-client bootstrap).
+  const fork = ctx.plugin(WaveformPlugin, {
+    openPanelOnStart: false,
+    scheduleFrame: (cb) => { cb(); return () => {}; },
+  });
+  await Promise.resolve();
+  assert.equal(openedPanels.length, 0);
+
+  // 1. Opening a waveform automatically opens vp-waveform-panel!
+  await ctx.waveform.loadWaveform('/proj/sim/reg.vcd');
+  assert.ok(openedPanels.some((p) => p.id === 'vp-waveform-panel'));
+
+  // 2. Recursive WCP add_scope paginates ALL 300 parent signals + 2 child scope signals (= 302).
+  const addScopeRes = await ctx.command.executeCommand('waveform.wcpDispatch', {
+    type: 'command',
+    command: 'add_scope',
+    scope: 'top.u_a',
+    recursive: true,
+  });
+  assert.equal(addScopeRes.type, 'response');
+  assert.equal(addScopeRes.ids.length, 302);
+
+  // 3. Scoped lookup miss (`top.u_b.data` absent while `top.u_a.data = 0xAA` present)
+  //    must NOT leak `top.u_a.data` into `u_b.sv` or unrelated `other.sv`!
+  await ctx.waveform.setCursor(5_000n);
+  const inlayFn = inlayProviders.get('vp-plugin-waveform-values');
+  const ubHints = await inlayFn(
+    ubUri,
+    createLspRange0Based({ uri: ubUri, start: { line: 0, character: 0 }, end: { line: 1, character: 0 } }),
+  );
+  const otherHints = await inlayFn(
+    otherUri,
+    createLspRange0Based({ uri: otherUri, start: { line: 0, character: 0 }, end: { line: 1, character: 0 } }),
+  );
+  assert.equal(ubHints.length, 0, 'u_b must not inherit top.u_a.data on scoped miss');
+  assert.equal(otherHints.length, 0, 'unrelated module other.sv must not be annotated');
+  assert.equal(decorationLayers.size, 0, 'no cross-instance decorations should be registered');
+
+  await fork.dispose();
+  await ctx.fiber.dispose();
+});
