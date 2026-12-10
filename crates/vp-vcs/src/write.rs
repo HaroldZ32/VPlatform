@@ -500,6 +500,10 @@ impl WriteRequest {
                     .ok_or_else(|| WriteError::Invalid("branch name required".to_string()))?;
                 validate_ref(name, "branch").map_err(WriteError::Invalid)?;
                 args.push(name.to_string());
+                // Trailing `--` disambiguates `<branch>` as a tree-ish ref (Git 1.5+ / CentOS 7
+                // compatible) so Git never falls back to `git checkout <file>` and silently
+                // discards unstaged edits to a tracked file sharing the same name.
+                args.push("--".to_string());
             }
             WriteOp::GitBranchDelete => {
                 let name = self

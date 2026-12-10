@@ -9,7 +9,7 @@
 //! - Supports `dry_run` preview and pre-write verified atomic replacement preserving Unix modes.
 #![forbid(unsafe_code)]
 
-use regex::RegexBuilder;
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io;
@@ -556,18 +556,9 @@ pub fn replace_in_files(
                 (segment, "")
             };
 
-            let line_matches = matcher
-                .find_iter(body)
-                .filter(|m| m.start() != m.end())
-                .count();
+            let (replaced_line, line_matches) =
+                replace_non_empty_matches(&matcher, body, replacement, options.regex);
             if line_matches > 0 {
-                let replaced_line = if options.regex {
-                    matcher.replace_all(body, replacement).into_owned()
-                } else {
-                    matcher
-                        .replace_all(body, regex::NoExpand(replacement))
-                        .into_owned()
-                };
                 if sample_before.is_empty() {
                     sample_before = snippet_of(body);
                     sample_after = snippet_of(&replaced_line);
@@ -631,6 +622,48 @@ pub fn replace_in_files(
         skipped_binary,
         skipped_too_large,
     })
+}
+
+/// Replaces strictly non-empty regex matches in a single pass so replacement counts and
+/// resulting text always stay in exact lockstep (even for patterns like `foo|$`).
+fn replace_non_empty_matches(
+    matcher: &Regex,
+    body: &str,
+    replacement: &str,
+    expand_regex: bool,
+) -> (String, usize) {
+    let mut out = String::with_capacity(body.len());
+    let mut last_end = 0usize;
+    let mut count = 0usize;
+    if expand_regex {
+        for caps in matcher.captures_iter(body) {
+            let Some(m) = caps.get(0) else {
+                continue;
+            };
+            if m.start() == m.end() {
+                continue;
+            }
+            out.push_str(&body[last_end..m.start()]);
+            caps.expand(replacement, &mut out);
+            last_end = m.end();
+            count += 1;
+        }
+    } else {
+        for m in matcher.find_iter(body) {
+            if m.start() == m.end() {
+                continue;
+            }
+            out.push_str(&body[last_end..m.start()]);
+            out.push_str(replacement);
+            last_end = m.end();
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return (String::new(), 0);
+    }
+    out.push_str(&body[last_end..]);
+    (out, count)
 }
 
 fn atomic_write_preserving_perms(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -800,5 +833,58 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o750);
         }
+    }
+
+    #[test]
+    fn replace_skips_zero_width_alternatives_consistently_with_count() {
+        let dir = TempDir::new().expect("tempdir");
+        let sv = dir.path().join("zero_width.sv");
+        std::fs::write(&sv, "foo bar\nwire sig_1, sig_2;\n").expect("write");
+
+        let opts = TreeOptions {
+            regex: true,
+            ..TreeOptions::default()
+        };
+        let res = replace_in_files(dir.path(), "foo|$", "X", &opts, false, Some(1))
+            .expect("replace foo|$");
+        assert_eq!(res.total_replacements, 1);
+        assert_eq!(res.files_modified, 1);
+        assert_eq!(
+            std::fs::read_to_string(&sv).expect("read after foo|$"),
+            "X bar\nwire sig_1, sig_2;\n",
+            "zero-width `$` alternative must NOT be replaced when excluded from match count"
+        );
+
+        // Regex capture-group expansion still works in the unified single-pass replacer.
+        let cap_res = replace_in_files(
+            dir.path(),
+            r"(sig)_(\d+)",
+            "${1}_v${2}",
+            &opts,
+            false,
+            Some(2),
+        )
+        .expect("replace captures");
+        assert_eq!(cap_res.total_replacements, 2);
+        assert_eq!(
+            std::fs::read_to_string(&sv).expect("read after capture replace"),
+            "X bar\nwire sig_v1, sig_v2;\n"
+        );
+
+        // Literal (non-regex) replace must NOT expand `$1` tokens.
+        let lit_res = replace_in_files(
+            dir.path(),
+            "sig_v1",
+            "$1_literal",
+            &TreeOptions::default(),
+            false,
+            Some(1),
+        )
+        .expect("literal replace");
+        assert_eq!(lit_res.total_replacements, 1);
+        assert_eq!(
+            std::fs::read_to_string(&sv).expect("read after literal replace"),
+            "X bar\nwire $1_literal, sig_v2;\n"
+        );
     }
 }

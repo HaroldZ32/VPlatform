@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use vp_fim::{
@@ -29,6 +30,8 @@ use vp_vcs::write::{
 };
 use vp_workspace::{Env as WorkspaceEnv, WorkspaceSession};
 
+const MAX_FIM_IN_FLIGHT: usize = 4;
+
 /// Core engine-neutral host state handling JSON-RPC requests over `stdin/stdout`.
 pub struct HostServer {
     vp_root: Option<PathBuf>,
@@ -41,6 +44,9 @@ pub struct HostServer {
     pty: Arc<PtyManager>,
     workspace: Option<WorkspaceSession>,
     fim_settings: FimSettings,
+    fim_generation: Arc<AtomicU64>,
+    fim_in_flight: Arc<AtomicUsize>,
+    shutting_down: Arc<AtomicBool>,
 }
 
 impl HostServer {
@@ -76,6 +82,9 @@ impl HostServer {
             pty,
             workspace: None,
             fim_settings: FimSettings::disabled(),
+            fim_generation: Arc::new(AtomicU64::new(0)),
+            fim_in_flight: Arc::new(AtomicUsize::new(0)),
+            shutting_down: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -261,10 +270,7 @@ impl HostServer {
                 let res = self.on_fim_status();
                 (reply_opt(id, res), false)
             }
-            "host/fim.complete" => {
-                let res = self.on_fim_complete(&params);
-                (reply_opt(id, res), false)
-            }
+            "host/fim.complete" => (self.dispatch_fim_complete(id, &params), false),
             "host/pty.spawn" => {
                 let res = serde_json::from_value::<PtySpawnRequest>(params)
                     .map_err(|e| (-32602, format!("invalid host/pty.spawn params: {e}")))
@@ -311,6 +317,8 @@ impl HostServer {
 
     /// Gracefully terminates all supervised daemons, PTY sessions, and task process groups.
     pub fn shutdown(&mut self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        self.fim_generation.fetch_add(1, Ordering::SeqCst);
         self.pty.shutdown_all();
         self.tasks.shutdown_all();
         self.supervisor.shutdown_all();
@@ -959,6 +967,8 @@ impl HostServer {
                 };
             }
         }
+        // Invalidate any in-flight FIM HTTP completions against the previous configuration.
+        self.fim_generation.fetch_add(1, Ordering::SeqCst);
         self.on_fim_status()
     }
 
@@ -977,20 +987,129 @@ impl HostServer {
         }))
     }
 
-    fn on_fim_complete(&self, params: &Value) -> Result<Value, (i32, String)> {
-        let prefix = params.get("prefix").and_then(Value::as_str).unwrap_or("");
-        let suffix = params.get("suffix").and_then(Value::as_str).unwrap_or("");
-        let req = CompletionRequest::new(prefix, suffix);
-        match complete_with_transport(&self.fim_settings, &req, &HttpTransport) {
-            Ok(completion) => Ok(json!({
-                "ok": true,
-                "completion": completion,
-            })),
-            Err(err) => Ok(json!({
-                "ok": false,
-                "error_reason": err.reason(),
-            })),
+    /// Dispatches `host/fim.complete` off the serial JSON-RPC loop so slow or unresponsive FIM
+    /// endpoints never block `host/ping`, `host/fs.*`, `host/pty.*`, or `host/shutdown`.
+    ///
+    /// Preserves the zero-thread default-off invariant by returning synchronously whenever FIM is
+    /// disabled or incomplete.
+    fn dispatch_fim_complete(&self, id: Option<Value>, params: &Value) -> Option<Value> {
+        let req_id = id?;
+        if let Some(err) = self.fim_settings.unavailable() {
+            return reply_opt(
+                Some(req_id),
+                Ok(json!({
+                    "ok": false,
+                    "error_reason": err.reason(),
+                })),
+            );
         }
+
+        // Bound concurrent in-flight HTTP threads against hung upstream servers.
+        let prev = self.fim_in_flight.fetch_add(1, Ordering::SeqCst);
+        if prev >= MAX_FIM_IN_FLIGHT {
+            self.fim_in_flight.fetch_sub(1, Ordering::SeqCst);
+            return reply_opt(
+                Some(req_id),
+                Ok(json!({
+                    "ok": false,
+                    "error_reason": "too many concurrent FIM requests",
+                })),
+            );
+        }
+
+        let my_gen = self.fim_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let prefix = params
+            .get("prefix")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let suffix = params
+            .get("suffix")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let settings = self.fim_settings.clone();
+        let generation = Arc::clone(&self.fim_generation);
+        let in_flight = Arc::clone(&self.fim_in_flight);
+        let shutting_down = Arc::clone(&self.shutting_down);
+        let notify = Arc::clone(&self.notify_sink);
+
+        let worker_id = req_id.clone();
+        let spawned = thread::Builder::new()
+            .name(format!("vp-fim-{my_gen}"))
+            .spawn(move || {
+                struct InFlightGuard(Arc<AtomicUsize>);
+                impl Drop for InFlightGuard {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
+                let _guard = InFlightGuard(in_flight);
+
+                if generation.load(Ordering::SeqCst) != my_gen {
+                    if !shutting_down.load(Ordering::SeqCst) {
+                        notify(json!({
+                            "jsonrpc": "2.0",
+                            "id": worker_id,
+                            "result": {
+                                "ok": false,
+                                "cancelled": true,
+                                "error_reason": "superseded",
+                            },
+                        }));
+                    }
+                    return;
+                }
+
+                let req = CompletionRequest::new(&prefix, &suffix);
+                let result = complete_with_transport(&settings, &req, &HttpTransport);
+
+                if shutting_down.load(Ordering::SeqCst) {
+                    return;
+                }
+                if generation.load(Ordering::SeqCst) != my_gen {
+                    notify(json!({
+                        "jsonrpc": "2.0",
+                        "id": worker_id,
+                        "result": {
+                            "ok": false,
+                            "cancelled": true,
+                            "error_reason": "superseded",
+                        },
+                    }));
+                    return;
+                }
+
+                let payload = match result {
+                    Ok(completion) => json!({
+                        "ok": true,
+                        "completion": completion,
+                    }),
+                    Err(err) => json!({
+                        "ok": false,
+                        "error_reason": err.reason(),
+                    }),
+                };
+                notify(json!({
+                    "jsonrpc": "2.0",
+                    "id": worker_id,
+                    "result": payload,
+                }));
+            });
+
+        if let Err(err) = spawned {
+            self.fim_in_flight.fetch_sub(1, Ordering::SeqCst);
+            return reply_opt(
+                Some(req_id),
+                Ok(json!({
+                    "ok": false,
+                    "error_reason": format!("failed to spawn FIM worker: {err}"),
+                })),
+            );
+        }
+
+        // Response will be delivered asynchronously via `notify_sink` under the shared stdout lock.
+        None
     }
 
     fn on_pty_write(&self, params: &Value) -> Result<Value, (i32, String)> {

@@ -10,6 +10,7 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::net::TcpListener;
 use std::process::{Command, Stdio};
 use std::thread;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use vp_protocol::{read_jsonrpc_frame, write_jsonrpc_frame};
 
@@ -282,7 +283,8 @@ fn host_search_vcs_pty_host_clean_and_fim_e2e() {
     assert_eq!(fim_default["result"]["enabled"], false);
     assert_eq!(fim_default["result"]["available"], false);
 
-    // Ephemeral mock HTTP server owned by this test (NOT vplatform-host!) to exercise real ureq transport.
+    // Ephemeral mock HTTP server owned by this test (NOT vplatform-host!) to exercise real ureq
+    // transport AND prove slow FIM HTTP requests do NOT block the serial JSON-RPC loop.
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock fim");
     let port = listener.local_addr().expect("addr").port();
     let server_thread = thread::spawn(move || {
@@ -292,6 +294,7 @@ fn host_search_vcs_pty_host_clean_and_fim_e2e() {
             let req_str = String::from_utf8_lossy(&req_buf[..n]);
             assert!(req_str.contains("POST /v1/completions"));
             assert!(req_str.contains("Bearer sk-host-secret-123"));
+            thread::sleep(Duration::from_millis(450));
             let body = r#"{"choices":[{"text":" <= a ^ b;"}]}"#;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -323,23 +326,77 @@ fn host_search_vcs_pty_host_clean_and_fim_e2e() {
         "FIM configure response must never echo plaintext api_key"
     );
 
-    let fim_comp = send_req(
+    // Send slow `host/fim.complete` (id=14) and immediately pipeline `host/ping` (id=15);
+    // `host/ping` MUST return first and well before the 450ms FIM server delay finishes!
+    let t0 = Instant::now();
+    write_jsonrpc_frame(
         &mut writer,
-        &mut reader,
-        14,
-        "host/fim.complete",
-        json!({ "prefix": "assign y", "suffix": "\nendmodule" }),
-        &mut notifs,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "host/fim.complete",
+            "params": { "prefix": "assign y", "suffix": "\nendmodule" },
+        }),
+    )
+    .expect("write fim.complete");
+    write_jsonrpc_frame(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 15,
+            "method": "host/ping",
+            "params": {},
+        }),
+    )
+    .expect("write concurrent ping");
+
+    let mut first_resp: Option<Value> = None;
+    let mut second_resp: Option<Value> = None;
+    let mut ping_elapsed = Duration::MAX;
+    while first_resp.is_none() || second_resp.is_none() {
+        let msg = read_jsonrpc_frame(&mut reader)
+            .expect("read concurrent rpc")
+            .expect("eof waiting for fim + ping");
+        let msg_id = msg.get("id").and_then(Value::as_u64);
+        if msg_id == Some(15) {
+            ping_elapsed = t0.elapsed();
+            if first_resp.is_none() {
+                first_resp = Some(msg);
+            } else {
+                second_resp = Some(msg);
+            }
+        } else if msg_id == Some(14) {
+            if first_resp.is_none() {
+                first_resp = Some(msg);
+            } else {
+                second_resp = Some(msg);
+            }
+        } else {
+            notifs.push(msg);
+        }
+    }
+
+    let first = first_resp.expect("first resp");
+    let second = second_resp.expect("second resp");
+    assert_eq!(
+        first["id"], 15,
+        "host/ping (id=15) must bypass slow in-flight host/fim.complete (id=14)"
     );
-    assert_eq!(fim_comp["result"]["ok"], true);
-    assert_eq!(fim_comp["result"]["completion"], " <= a ^ b;");
+    assert!(
+        ping_elapsed < Duration::from_millis(350),
+        "host/ping should reply immediately while FIM HTTP is in flight, took {ping_elapsed:?}"
+    );
+    assert_eq!(first["result"]["tcp_listeners"], 0);
+    assert_eq!(second["id"], 14);
+    assert_eq!(second["result"]["ok"], true);
+    assert_eq!(second["result"]["completion"], " <= a ^ b;");
     server_thread.join().expect("mock fim thread");
 
     // 5. Confirm vplatform-host STILL has 0 TCP listening sockets!
     let ping = send_req(
         &mut writer,
         &mut reader,
-        15,
+        16,
         "host/ping",
         json!({}),
         &mut notifs,
@@ -349,7 +406,7 @@ fn host_search_vcs_pty_host_clean_and_fim_e2e() {
     let _ = send_req(
         &mut writer,
         &mut reader,
-        16,
+        17,
         "host/shutdown",
         json!({}),
         &mut notifs,

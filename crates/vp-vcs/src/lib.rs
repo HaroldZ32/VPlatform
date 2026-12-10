@@ -171,14 +171,21 @@ pub fn status_with<R: CommandRunner>(root: &Path, command_runner: &R) -> RepoSta
     match backend {
         Backend::Git => {
             let args = vec![
+                "-c".to_string(),
+                "core.quotepath=false".to_string(),
                 "status".to_string(),
                 "--porcelain".to_string(),
                 "--branch".to_string(),
                 "-uall".to_string(),
+                "-z".to_string(),
             ];
             match command_runner.run("git", &working_tree, &args) {
                 Ok(out) if out.success => {
-                    let (branch, changes) = parse_git_status(&out.stdout);
+                    let (branch, changes) = if out.stdout.contains('\0') {
+                        parse_git_status_z(&out.stdout)
+                    } else {
+                        parse_git_status(&out.stdout)
+                    };
                     RepoStatus {
                         backend,
                         working_tree: Some(working_tree),
@@ -259,7 +266,13 @@ pub fn file_diff_with<R: CommandRunner>(
     let (prog, args) = match backend {
         Backend::Git => (
             "git",
-            vec!["diff".to_string(), "--".to_string(), rel_path.to_string()],
+            vec![
+                "-c".to_string(),
+                "core.quotepath=false".to_string(),
+                "diff".to_string(),
+                "--".to_string(),
+                rel_path.to_string(),
+            ],
         ),
         Backend::Svn => ("svn", vec!["diff".to_string(), rel_path.to_string()]),
         Backend::None => unreachable!(),
@@ -476,23 +489,119 @@ pub fn run_write_with<R: WriteRunner>(
     execute_write(req, runner)
 }
 
+fn parse_git_branch_header(header: &str) -> Option<String> {
+    let trimmed = header
+        .strip_prefix("No commits yet on ")
+        .or_else(|| header.strip_prefix("Initial commit on "))
+        .unwrap_or(header);
+    let name = trimmed.split("...").next().unwrap_or(trimmed).trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+fn decode_git_quoted_path(raw: &str) -> String {
+    let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return raw.to_string();
+    };
+    let bytes = inner.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let next = bytes[i + 1];
+            if (b'0'..=b'7').contains(&next)
+                && i + 3 < bytes.len()
+                && (b'0'..=b'7').contains(&bytes[i + 2])
+                && (b'0'..=b'7').contains(&bytes[i + 3])
+            {
+                let oct = u16::from(next - b'0') * 64
+                    + u16::from(bytes[i + 2] - b'0') * 8
+                    + u16::from(bytes[i + 3] - b'0');
+                if oct <= 0xFF {
+                    out.push(oct as u8);
+                    i += 4;
+                    continue;
+                }
+            }
+            let unescaped = match next {
+                b'a' => b'\x07',
+                b'b' => b'\x08',
+                b'f' => b'\x0c',
+                b'n' => b'\n',
+                b'r' => b'\r',
+                b't' => b'\t',
+                b'v' => b'\x0b',
+                b'\\' => b'\\',
+                b'"' => b'"',
+                other => other,
+            };
+            out.push(unescaped);
+            i += 2;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Parses NUL-delimited `git status --porcelain --branch -z` output without path quoting.
+#[must_use]
+pub fn parse_git_status_z(text: &str) -> (Option<String>, Vec<Change>) {
+    let mut branch = None;
+    let mut changes = Vec::new();
+    let mut entries = text.split('\0');
+    while let Some(entry) = entries.next() {
+        if entry.is_empty() {
+            continue;
+        }
+        if let Some(header) = entry.strip_prefix("## ") {
+            if let Some(name) = parse_git_branch_header(header) {
+                branch = Some(name);
+            }
+            continue;
+        }
+        let bytes = entry.as_bytes();
+        if bytes.len() < 4
+            || bytes[2] != b' '
+            || !entry.is_char_boundary(2)
+            || !entry.is_char_boundary(3)
+        {
+            continue;
+        }
+        let code = &entry[..2];
+        let x = bytes[0] as char;
+        let y = bytes[1] as char;
+        let path = &entry[3..];
+        // In `-z` porcelain mode, renames/copies (`R`/`C`) emit `XY <dest>\0<orig>\0`.
+        if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
+            let _ = entries.next();
+        }
+        let staged = x != ' ' && x != '?';
+        changes.push(Change {
+            path: path.to_string(),
+            kind: ChangeKind::from_git_pair(code),
+            staged,
+        });
+    }
+    (branch, changes)
+}
+
 #[must_use]
 pub fn parse_git_status(text: &str) -> (Option<String>, Vec<Change>) {
     let mut branch = None;
     let mut changes = Vec::new();
     for line in text.lines() {
         if let Some(header) = line.strip_prefix("## ") {
-            let trimmed = header
-                .strip_prefix("No commits yet on ")
-                .or_else(|| header.strip_prefix("Initial commit on "))
-                .unwrap_or(header);
-            let name = trimmed.split("...").next().unwrap_or(trimmed).trim();
-            if !name.is_empty() {
-                branch = Some(name.to_string());
+            if let Some(name) = parse_git_branch_header(header) {
+                branch = Some(name);
             }
             continue;
         }
-        if line.len() < 4 {
+        if line.len() < 4 || !line.is_char_boundary(2) || !line.is_char_boundary(3) {
             continue;
         }
         let code = &line[..2];
@@ -503,7 +612,7 @@ pub fn parse_git_status(text: &str) -> (Option<String>, Vec<Change>) {
         let x = code.chars().next().unwrap_or(' ');
         let staged = x != ' ' && x != '?';
         changes.push(Change {
-            path: path.trim_matches('"').to_string(),
+            path: decode_git_quoted_path(path),
             kind: ChangeKind::from_git_pair(code),
             staged,
         });
@@ -782,6 +891,114 @@ mod tests {
             std::fs::read_to_string(dir.path().join("alu.sv")).expect("read"),
             "module alu; endmodule\n"
         );
+
+        // Regression (P1): GitBranchSwitch MUST NOT fall back to file checkout and overwrite
+        // unstaged edits when no branch matches `<name>` but a tracked file has that name.
+        std::fs::write(dir.path().join("topic"), "original\n").expect("write topic");
+        let mut stage_topic = WriteRequest::new(dir.path(), WriteOp::GitStage);
+        stage_topic.paths = vec!["topic".to_string()];
+        assert!(
+            run_write_with(&stage_topic, &SystemWriteRunner)
+                .expect("stage topic")
+                .success
+        );
+        let mut commit_topic = WriteRequest::new(dir.path(), WriteOp::GitCommit);
+        commit_topic.message = Some("add topic file".to_string());
+        assert!(
+            run_write_with(&commit_topic, &SystemWriteRunner)
+                .expect("commit topic")
+                .success
+        );
+        std::fs::write(dir.path().join("topic"), "unsaved local edits\n").expect("edit topic");
+
+        let mut bad_switch = WriteRequest::new(dir.path(), WriteOp::GitBranchSwitch);
+        bad_switch.name = Some("topic".to_string());
+        let bad_out = run_write_with(&bad_switch, &SystemWriteRunner).expect("run switch");
+        assert!(
+            !bad_out.success,
+            "switching to non-existent branch 'topic' must fail instead of discarding file 'topic'"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("topic")).expect("read topic"),
+            "unsaved local edits\n",
+            "unstaged edits to tracked file 'topic' must remain intact"
+        );
+
+        // Switching to a real branch still succeeds and preserves unstaged edits.
+        let mut create_br = WriteRequest::new(dir.path(), WriteOp::GitBranchCreate);
+        create_br.name = Some("feat-branch".to_string());
+        assert!(
+            run_write_with(&create_br, &SystemWriteRunner)
+                .expect("create branch")
+                .success
+        );
+        let mut ok_switch = WriteRequest::new(dir.path(), WriteOp::GitBranchSwitch);
+        ok_switch.name = Some("feat-branch".to_string());
+        assert!(
+            run_write_with(&ok_switch, &SystemWriteRunner)
+                .expect("switch branch")
+                .success
+        );
+        assert_eq!(status(dir.path()).branch.as_deref(), Some("feat-branch"));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("topic")).expect("read topic after switch"),
+            "unsaved local edits\n"
+        );
+
+        // Regression (P2): non-ASCII / CJK filenames must survive `status`, `stage`, `diff`, and `discard` unquoted.
+        let cjk_name = "中文模块.sv";
+        std::fs::write(dir.path().join(cjk_name), "module zh; endmodule\n").expect("write cjk");
+        let st_cjk = status(dir.path());
+        assert!(
+            st_cjk.changes.iter().any(|c| c.path == cjk_name),
+            "expected unquoted CJK filename '{cjk_name}', got: {:?}",
+            st_cjk.changes
+        );
+        let mut stage_cjk = WriteRequest::new(dir.path(), WriteOp::GitStage);
+        stage_cjk.paths = vec![cjk_name.to_string()];
+        assert!(
+            run_write_with(&stage_cjk, &SystemWriteRunner)
+                .expect("stage cjk")
+                .success
+        );
+        let mut commit_cjk = WriteRequest::new(dir.path(), WriteOp::GitCommit);
+        commit_cjk.message = Some("add cjk module".to_string());
+        assert!(
+            run_write_with(&commit_cjk, &SystemWriteRunner)
+                .expect("commit cjk")
+                .success
+        );
+        std::fs::write(
+            dir.path().join(cjk_name),
+            "module zh; // 中文修改\nendmodule\n",
+        )
+        .expect("modify cjk");
+        let cjk_diff = file_diff_with(dir.path(), cjk_name, &SystemRunner);
+        assert!(cjk_diff.patch.contains("// 中文修改"));
+        assert!(cjk_diff.patch.contains(cjk_name));
+    }
+
+    #[test]
+    fn parse_git_status_handles_nul_renames_and_octal_quoted_paths() {
+        let z_out = "## main\0R  new_rtl.sv\0old_rtl.sv\0 M 中文模块.sv\0?? 带 空格.sv\0";
+        let (branch, changes) = parse_git_status_z(z_out);
+        assert_eq!(branch.as_deref(), Some("main"));
+        assert_eq!(changes.len(), 3);
+        assert_eq!(changes[0].path, "new_rtl.sv");
+        assert_eq!(changes[0].kind, ChangeKind::Renamed);
+        assert!(changes[0].staged);
+        assert_eq!(changes[1].path, "中文模块.sv");
+        assert_eq!(changes[1].kind, ChangeKind::Modified);
+        assert!(!changes[1].staged);
+        assert_eq!(changes[2].path, "带 空格.sv");
+        assert_eq!(changes[2].kind, ChangeKind::Added);
+
+        // Fallback newline parser also decodes Git C-style octal-escaped UTF-8 paths.
+        let quoted = "## main\n M \"\\344\\270\\255\\346\\226\\207.sv\"\n";
+        let (b2, c2) = parse_git_status(quoted);
+        assert_eq!(b2.as_deref(), Some("main"));
+        assert_eq!(c2.len(), 1);
+        assert_eq!(c2[0].path, "中文.sv");
     }
 
     #[test]
