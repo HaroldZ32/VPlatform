@@ -435,9 +435,19 @@ export class VEditEditorService extends Service implements EditorService {
   }
 
   async previewPatchDiff(req: PatchPreviewRequest): Promise<'accepted' | 'rejected'> {
+    const targetUri = normalizeUri(req.uri);
+    const existingBefore = this.docs.get(targetUri);
+    if (existingBefore && existingBefore.text !== req.originalText) {
+      return 'rejected';
+    }
+
     if (this.cfg.diffReviewer) {
       const decision = await this.cfg.diffReviewer(req);
-      if (decision === 'accepted' && this.docs.has(normalizeUri(req.uri))) {
+      const existingAfter = this.docs.get(targetUri);
+      if (decision === 'accepted' && existingAfter) {
+        if (existingAfter.text !== req.originalText) {
+          return 'rejected';
+        }
         this.updateBuffer(req.uri, req.proposedText);
       }
       return decision;
@@ -455,11 +465,17 @@ export class VEditEditorService extends Service implements EditorService {
         req,
         resolve: (decision) => {
           this.pendingDiff = undefined;
-          if (decision === 'accepted' && this.docs.has(normalizeUri(req.uri))) {
-            this.updateBuffer(req.uri, req.proposedText);
+          const existingAfter = this.docs.get(targetUri);
+          let finalDecision = decision;
+          if (decision === 'accepted' && existingAfter) {
+            if (existingAfter.text !== req.originalText) {
+              finalDecision = 'rejected';
+            } else {
+              this.updateBuffer(req.uri, req.proposedText);
+            }
           }
           this.rerender();
-          resolve(decision);
+          resolve(finalDecision);
         },
       };
       this.rerender();

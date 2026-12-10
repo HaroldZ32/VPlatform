@@ -36,6 +36,15 @@ importers:
         specifier: ^4.0.0
         version: 4.13.1
 
+  packages/plugin-ai-fixer:
+    dependencies:
+      '@vplatform/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      cordis:
+        specifier: ^4.0.0-rc.15
+        version: 4.0.0-rc.15
+
   packages/plugin-chipinsight:
     dependencies:
       '@vplatform/contracts':
@@ -125,6 +134,9 @@ importers:
       '@vplatform/kernel':
         specifier: workspace:*
         version: link:../../packages/kernel
+      '@vplatform/plugin-ai-fixer':
+        specifier: workspace:*
+        version: link:../../packages/plugin-ai-fixer
       '@vplatform/plugin-chipinsight':
         specifier: workspace:*
         version: link:../../packages/plugin-chipinsight
