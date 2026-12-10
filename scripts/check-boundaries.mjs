@@ -284,7 +284,7 @@ function runAudit() {
     let role = null;
     if (pkgDir === 'contracts') role = 'contracts';
     else if (pkgDir === 'kernel') role = 'kernel';
-    else if (pkgDir.startsWith('plugin-')) role = 'plugin';
+    else if (pkgDir.startsWith('plugin-') || pkgDir === 'create-vp-plugin') role = 'plugin';
 
     if (role) {
       violations.push(
@@ -347,7 +347,9 @@ function runAudit() {
   const neutralRoots = [
     ...STATIC_NEUTRAL_CODE_ROOTS,
     ...crates.map((c) => `crates/${c}/src`),
-    ...packages.filter((p) => p.startsWith('plugin-')).map((p) => `packages/${p}/src`),
+    ...packages
+      .filter((p) => p.startsWith('plugin-') || p === 'create-vp-plugin')
+      .map((p) => `packages/${p}/src`),
   ];
 
   for (const relRoot of neutralRoots) {

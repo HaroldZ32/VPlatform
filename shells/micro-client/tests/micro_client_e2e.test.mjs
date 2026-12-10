@@ -1876,3 +1876,100 @@ test('M3-T3 Remote SSH Multiplexed Stdio E2E: unmodified plugins (Workspace, VEd
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('M4-T1 Out-of-Tree SDK E2E: scaffold -> offline build -> .vpext pack/unpack -> vplatform-host & Cordis dynamic mount (0 TCP ports)', async () => {
+  const hostBin = path.join(REPO_ROOT, 'target/release/vplatform-host');
+  assert.ok(fs.existsSync(hostBin), `Expected release binary at ${hostBin}`);
+  const sdkCli = path.join(REPO_ROOT, 'packages/create-vp-plugin/bin/create-vp-plugin.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vp-m4-sdk-e2e-'));
+  try {
+    const pluginSrcDir = path.join(tmp, 'src-repo', 'vp-ext-m4-smoke');
+    const archivePath = path.join(tmp, 'dist', 'vp-ext-m4-smoke-0.1.0.vpext');
+    const sharedPluginsDir = path.join(tmp, 'shared-nfs-plugins');
+    const wsDir = path.join(tmp, 'rtl-ws');
+    fs.mkdirSync(wsDir, { recursive: true });
+    fs.writeFileSync(path.join(wsDir, 'top.sv'), 'module top(input logic clk); endmodule\n');
+    fs.writeFileSync(path.join(wsDir, 'files.f'), 'top.sv\n');
+    fs.writeFileSync(
+      path.join(wsDir, 'vplatform.toml'),
+      '[project]\nname = "sdk-demo"\ntop_module = "top"\nfilelists = ["files.f"]\n',
+    );
+
+    // 1. Out-of-tree scaffold, zero-dependency offline build, validate, pack .vpext, unpack into shared NFS dir.
+    execFileSync(
+      process.execPath,
+      [sdkCli, 'init', 'vp-ext-m4-smoke', '--dir', pluginSrcDir, '--with-sourcemap', '--with-task', '--with-waveform'],
+      { encoding: 'utf8' },
+    );
+    execFileSync(process.execPath, ['scripts/build.mjs'], { cwd: pluginSrcDir, encoding: 'utf8' });
+    execFileSync(process.execPath, [sdkCli, 'validate', pluginSrcDir], { encoding: 'utf8' });
+    execFileSync(process.execPath, [sdkCli, 'pack', pluginSrcDir, '--out', archivePath], {
+      encoding: 'utf8',
+    });
+    execFileSync(process.execPath, [sdkCli, 'unpack', archivePath, '--dest', sharedPluginsDir], {
+      encoding: 'utf8',
+    });
+
+    // 2. Launch real vplatform-host discovering the unpacked .vpext strictly via $VPLATFORM_PLUGIN_PATH.
+    const bridge = new ZeroPortHostBridge({
+      hostBinary: hostBin,
+      vpRoot: path.join(tmp, 'empty-vproot'),
+      extraEnv: { VPLATFORM_PLUGIN_PATH: sharedPluginsDir },
+    });
+    bridge.start();
+
+    try {
+      const report = await bridge.request('host/plugins.list', { refresh: true });
+      const rec = report.active.find((p) => p.id === 'vp-ext-m4-smoke');
+      assert.ok(rec, 'unpacked .vpext plugin must be discovered via $VPLATFORM_PLUGIN_PATH');
+      assert.equal(rec.tier, 'shared-path');
+      assert.deepEqual(rec.manifest.services?.consume, [
+        'workspace',
+        'command',
+        'layout',
+        'sourcemap',
+        'waveform',
+        'task',
+      ]);
+
+      const ctx = await createWorkbenchKernel({
+        transport: wrapBridgeAsHostTransport(bridge),
+        pluginResolver: async (discovered) => {
+          const entryPath = path.join(discovered.root_dir, discovered.manifest.web.entry);
+          const mod = await import(pathToFileURL(entryPath).href);
+          return mod.default;
+        },
+      });
+      const wsFiber = ctx.use(WorkspacePlugin, { openPanelsOnStart: false });
+      await wsFiber;
+
+      await ctx.command.executeCommand('workspace.open', wsDir);
+      ctx.pluginLoader.registerDiscovered(report.active);
+      await ctx.pluginLoader.activateForEvent('onProfile:rtl-dev');
+
+      const statuses = ctx.pluginLoader.listStatuses();
+      const plugStatus = statuses.find((s) => s.id === 'vp-ext-m4-smoke');
+      assert.equal(plugStatus?.state, 'active', `expected active, got ${JSON.stringify(plugStatus)}`);
+
+      // Execute command contributed by the out-of-tree plugin against real WorkspaceService snapshot!
+      const summary = await ctx.command.executeCommand('m4Smoke.status');
+      assert.equal(summary.pluginId, 'vp-ext-m4-smoke');
+      assert.equal(summary.topModule, 'top');
+      assert.equal(summary.sourceCount, 1);
+
+      // Hot-unmount cleans up all commands/effects cleanly.
+      await ctx.pluginLoader.unmountPlugin('vp-ext-m4-smoke');
+      await assert.rejects(() => ctx.command.executeCommand('m4Smoke.status'), /Command not found/);
+
+      const ping = await bridge.request('host/ping', {});
+      assert.equal(ping.tcp_listeners, 0);
+
+      await wsFiber.dispose();
+      await ctx.fiber.dispose();
+    } finally {
+      await bridge.shutdown();
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

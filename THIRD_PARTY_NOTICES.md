@@ -14,7 +14,10 @@ This repository enforces strict license boundaries via `deny.toml` (`cargo-deny`
 | `thiserror` | MIT OR Apache-2.0 | Structured error types |
 | `toml` | MIT OR Apache-2.0 | `plugin.toml` manifest parsing |
 | `semver` | MIT OR Apache-2.0 | `engines.vplatform` SemVer constraint validation |
-| `libc` | MIT OR Apache-2.0 | Audited Unix FD validation (`fcntl`) and process-group signaling (`killpg`) |
+| `regex` | MIT OR Apache-2.0 | Linear-time workspace search & replacement (`vp-search`) |
+| `ureq` / `rustls` | MIT OR Apache-2.0 / ISC | Zero-OpenSSL intranet FIM HTTP/TLS client (`vp-fim`) |
+| `wellen` | BSD-3-Clause | Pure-Rust lazy VCD/FST/GHW waveform reader (`vp-wave`) |
+| `libc` | MIT OR Apache-2.0 | Audited Unix FD validation (`fcntl`), PTY, and process-group signaling (`killpg`) |
 | `tempfile` (dev) | MIT OR Apache-2.0 | Clean-room test sandboxes |
 
 ## 2. Direct TypeScript Workspace Dependencies (`package.json`)
@@ -26,6 +29,7 @@ This repository enforces strict license boundaries via `deny.toml` (`cargo-deny`
 | `esbuild` (dev) | MIT | Fast reproducible frontend ESM bundling |
 | `typescript` (dev) | Apache-2.0 | Static type checking and declaration emit |
 | `@types/node` (dev) | MIT | Node.js TypeScript definitions for host bridge and tests |
+| `@vplatform/create-vp-plugin` | MIT | Standalone offline external plugin SDK scaffolder, validator, and `.vpext` packager (zero external runtime dependencies) |
 
 ## 3. Portable High-Version Linux Runtime Closure (`packaging/runtime/`)
 

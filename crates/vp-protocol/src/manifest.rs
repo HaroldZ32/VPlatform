@@ -92,6 +92,14 @@ pub struct ActivationSpec {
     pub events: Vec<String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServicesSpec {
+    #[serde(default)]
+    pub provide: Vec<String>,
+    #[serde(default)]
+    pub consume: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebEntrySpec {
     pub entry: String,
@@ -177,6 +185,8 @@ pub struct PluginManifest {
     pub engines: EnginesSpec,
     #[serde(default)]
     pub activation: ActivationSpec,
+    #[serde(default)]
+    pub services: ServicesSpec,
     #[serde(default)]
     pub web: Option<WebEntrySpec>,
     #[serde(default)]
@@ -311,6 +321,10 @@ vplatform = ">=0.1.0, <1.0.0"
 [activation]
 events = ["onLanguage:python"]
 
+[services]
+provide = []
+consume = ["workspace", "command", "layout"]
+
 [web]
 entry = "web/index.mjs"
 
@@ -324,6 +338,10 @@ transport = "unix-socket"
         let host = Version::parse("0.1.0").expect("host ver");
         let parsed = PluginManifest::parse_and_validate(raw, &host).expect("valid");
         assert_eq!(parsed.plugin.id, "vp-ext-mock");
+        assert_eq!(
+            parsed.services.consume,
+            vec!["workspace", "command", "layout"]
+        );
         assert_eq!(parsed.daemons.len(), 1);
         assert_eq!(parsed.daemons[0].env_mode, ExecEnvMode::PlatformBundled);
     }

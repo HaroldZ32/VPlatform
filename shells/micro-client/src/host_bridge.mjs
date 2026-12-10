@@ -19,6 +19,7 @@ export class ZeroPortHostBridge {
   #pending = new Map();
   #notifHandlers = new Set();
   #binaryHandlers = new Set();
+  #errorHandlers = new Set();
   #controlBuf = Buffer.alloc(0);
   #binaryDecoder = new BinaryFrameStreamDecoder();
   #binaryIn = null;
@@ -54,6 +55,19 @@ export class ZeroPortHostBridge {
       }
     });
 
+    child.on('error', (err) => {
+      const wrapped = new Error(`Failed to spawn vplatform-host '${this.hostBinary}': ${err.message}`);
+      for (const [, waiter] of this.#pending) {
+        waiter.reject(wrapped);
+      }
+      this.#pending.clear();
+      this.#child = null;
+      this.#binaryIn = null;
+      for (const fn of this.#errorHandlers) {
+        fn(wrapped);
+      }
+    });
+
     child.on('exit', (code, signal) => {
       for (const [, waiter] of this.#pending) {
         waiter.reject(new Error(`vplatform-host exited (code=${code}, signal=${signal})`));
@@ -76,6 +90,11 @@ export class ZeroPortHostBridge {
   onBinaryFrame(handler) {
     this.#binaryHandlers.add(handler);
     return () => this.#binaryHandlers.delete(handler);
+  }
+
+  onError(handler) {
+    this.#errorHandlers.add(handler);
+    return () => this.#errorHandlers.delete(handler);
   }
 
   request(method, params = {}) {
@@ -106,7 +125,15 @@ export class ZeroPortHostBridge {
   async shutdown() {
     const child = this.#child;
     if (!child) return;
-    const exitPromise = new Promise((resolve) => child.once('exit', () => resolve()));
+    const exitPromise = new Promise((resolve) => {
+      const done = () => {
+        child.off('exit', done);
+        child.off('error', done);
+        resolve();
+      };
+      child.once('exit', done);
+      child.once('error', done);
+    });
     try {
       child.stdin.end();
       this.#binaryIn?.end();

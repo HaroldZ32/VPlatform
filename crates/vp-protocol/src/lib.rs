@@ -20,6 +20,6 @@ pub use framing::{
 pub use manifest::{
     ActivationSpec, CommandContribution, ContributesSpec, DaemonFramingKind, DaemonManifest,
     DaemonTransportKind, EnginesSpec, ExecEnvMode, LanguageContribution, ManifestError,
-    PLUGIN_MANIFEST_SCHEMA_VERSION, PluginKind, PluginManifest, PluginMeta, ToolManifest,
-    WebEntrySpec,
+    PLUGIN_MANIFEST_SCHEMA_VERSION, PluginKind, PluginManifest, PluginMeta, ServicesSpec,
+    ToolManifest, WebEntrySpec,
 };

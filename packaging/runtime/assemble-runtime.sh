@@ -18,6 +18,37 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
 cd "${REPO_ROOT}"
 
+ELECTRON_DIR="${VPLATFORM_ELECTRON_DIR:-}"
+EXTRA_PLUGINS=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --with-electron)
+            if [[ $# -lt 2 ]]; then
+                echo "error: --with-electron requires a directory path" >&2
+                exit 2
+            fi
+            ELECTRON_DIR="$2"
+            shift 2
+            ;;
+        --with-plugin)
+            if [[ $# -lt 2 ]]; then
+                echo "error: --with-plugin requires a plugin dir or .vpext path" >&2
+                exit 2
+            fi
+            EXTRA_PLUGINS+=("$2")
+            shift 2
+            ;;
+        -h|--help)
+            echo "Usage: $0 [--with-electron <electron-dist-dir>] [--with-plugin <dir-or-.vpext> ...]" >&2
+            exit 0
+            ;;
+        *)
+            echo "error: unknown argument: $1" >&2
+            exit 2
+            ;;
+    esac
+done
+
 VERSION="$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)"
 if [[ -z "${VERSION}" ]]; then
     echo "error: failed to read workspace version from Cargo.toml" >&2
@@ -33,6 +64,7 @@ BUNDLE_DIR="${OUT_ROOT}/${BUNDLE_NAME}"
 
 HOST_BIN="${REPO_ROOT}/target/release/vplatform-host"
 WEB_DIST="${REPO_ROOT}/shells/micro-client/dist/web"
+SHELL_DIST="${REPO_ROOT}/shells/micro-client/dist/shell"
 CONTRACTS_DIST="${REPO_ROOT}/packages/contracts/dist"
 
 if [[ ! -x "${HOST_BIN}" ]]; then
@@ -40,8 +72,8 @@ if [[ ! -x "${HOST_BIN}" ]]; then
     cargo build --release -p vplatform-host
 fi
 
-if [[ ! -f "${WEB_DIST}/index.html" || ! -f "${CONTRACTS_DIST}/index.js" ]]; then
-    echo "==> Building TypeScript workspace & Micro-Client web bundle..."
+if [[ ! -f "${WEB_DIST}/index.html" || ! -f "${SHELL_DIST}/main.mjs" || ! -f "${SHELL_DIST}/preload.cjs" || ! -f "${CONTRACTS_DIST}/index.js" ]]; then
+    echo "==> Building TypeScript workspace & Micro-Client web/shell bundles..."
     pnpm -r build
 fi
 
@@ -171,10 +203,35 @@ cat > "${BUNDLE_DIR}/runtime/etc/fonts/fonts.conf" <<'EOF'
 </fontconfig>
 EOF
 
-# 4. Copy Micro-Client renderer web assets, Electron thin shell scripts, bundled MIT plugin adapters, and notices.
+# 4. Copy Micro-Client renderer web assets, self-contained shell bundles, bundled MIT plugin adapters, and notices.
 cp -a "${WEB_DIST}/." "${BUNDLE_DIR}/web/"
-cp -a "${REPO_ROOT}/shells/micro-client/src/." "${BUNDLE_DIR}/shell/"
+cp -a "${SHELL_DIST}/." "${BUNDLE_DIR}/shell/"
 touch "${BUNDLE_DIR}/plugins/.keep" "${BUNDLE_DIR}/tools/packs/.keep"
+
+# Optional: embed Electron runtime + transitive shared libs for turnkey offline GUI launch.
+if [[ -n "${ELECTRON_DIR}" ]]; then
+    if [[ ! -x "${ELECTRON_DIR}/electron" ]]; then
+        echo "error: --with-electron directory missing executable 'electron': ${ELECTRON_DIR}" >&2
+        exit 1
+    fi
+    echo "==> Embedding Electron runtime from ${ELECTRON_DIR}..."
+    mkdir -p "${BUNDLE_DIR}/shell/electron"
+    cp -a "${ELECTRON_DIR}/." "${BUNDLE_DIR}/shell/electron/"
+    while IFS= read -r line; do
+        if [[ "${line}" == *"=>"* ]]; then
+            soname="$(echo "${line}" | awk '{print $1}')"
+            resolved="$(echo "${line}" | awk '{print $3}')"
+            if [[ -n "${resolved}" && "${resolved}" != "not" && -r "${resolved}" ]]; then
+                # Skip shared libs already co-located inside shell/electron/.
+                if [[ -f "${BUNDLE_DIR}/shell/electron/${soname}" ]]; then
+                    continue
+                fi
+                bundle_so "${soname}" "${resolved}"
+            fi
+        fi
+    done < <(LD_LIBRARY_PATH="${ELECTRON_DIR}" ldd "${ELECTRON_DIR}/electron" 2>/dev/null || true)
+fi
+
 if [[ -d "${REPO_ROOT}/plugins" ]]; then
     for plug_dir in "${REPO_ROOT}/plugins"/*; do
         if [[ -f "${plug_dir}/plugin.toml" && -f "${plug_dir}/web/index.mjs" ]]; then
@@ -188,6 +245,21 @@ if [[ -d "${REPO_ROOT}/plugins" ]]; then
         fi
     done
 fi
+
+for extra_plug in "${EXTRA_PLUGINS[@]}"; do
+    if [[ -f "${extra_plug}" && "${extra_plug}" == *.vpext ]]; then
+        node "${REPO_ROOT}/packages/create-vp-plugin/bin/create-vp-plugin.mjs" \
+            unpack "${extra_plug}" --dest "${BUNDLE_DIR}/plugins" --overwrite
+    elif [[ -d "${extra_plug}" && -f "${extra_plug}/plugin.toml" ]]; then
+        plug_name="$(basename -- "${extra_plug}")"
+        rm -rf "${BUNDLE_DIR}/plugins/${plug_name}"
+        cp -a "${extra_plug}" "${BUNDLE_DIR}/plugins/${plug_name}"
+    else
+        echo "error: --with-plugin path must be a plugin directory or .vpext archive: ${extra_plug}" >&2
+        exit 1
+    fi
+done
+
 cp "${REPO_ROOT}/LICENSE" "${BUNDLE_DIR}/LICENSE"
 cp "${REPO_ROOT}/THIRD_PARTY_NOTICES.md" "${BUNDLE_DIR}/THIRD_PARTY_NOTICES.md"
 
@@ -218,34 +290,50 @@ VP_LOADER="${VP_RUNTIME_ROOT}/ld-linux-x86-64.so.2"
 VP_LIB_DIR="${VP_RUNTIME_ROOT}/lib"
 VP_HOST_BIN="${VP_ROOT}/bin/vplatform-host"
 
-exec_bundled_host() {
-    # Insulate the modern bundled host from ambient legacy host LD_LIBRARY_PATH/LD_PRELOAD
-    # while preserving VP_ORIG_* for HostCleanEnv subprocess restoration.
-    exec env -u LD_LIBRARY_PATH -u LD_PRELOAD \
-        "${VP_LOADER}" --library-path "${VP_LIB_DIR}" \
-        "${VP_HOST_BIN}" --vp-root "${VP_ROOT}" "$@"
+has_vp_root_flag() {
+    local arg
+    for arg in "$@"; do
+        if [[ "${arg}" == "--vp-root" ]]; then
+            return 0
+        fi
+    done
+    return 1
 }
 
 if [[ $# -ge 1 ]]; then
     case "$1" in
         --selfcheck|selfcheck)
             shift
-            exec env -u LD_LIBRARY_PATH -u LD_PRELOAD \
-                "${VP_LOADER}" --library-path "${VP_LIB_DIR}" \
-                "${VP_HOST_BIN}" selfcheck --vp-root "${VP_ROOT}" "$@"
+            if has_vp_root_flag "$@"; then
+                exec env -u LD_LIBRARY_PATH -u LD_PRELOAD \
+                    "${VP_LOADER}" --library-path "${VP_LIB_DIR}" \
+                    "${VP_HOST_BIN}" selfcheck "$@"
+            else
+                exec env -u LD_LIBRARY_PATH -u LD_PRELOAD \
+                    "${VP_LOADER}" --library-path "${VP_LIB_DIR}" \
+                    "${VP_HOST_BIN}" selfcheck --vp-root "${VP_ROOT}" "$@"
+            fi
             ;;
         --headless|serve)
             shift
-            exec env -u LD_LIBRARY_PATH -u LD_PRELOAD \
-                "${VP_LOADER}" --library-path "${VP_LIB_DIR}" \
-                "${VP_HOST_BIN}" serve --vp-root "${VP_ROOT}" "$@"
+            if has_vp_root_flag "$@"; then
+                exec env -u LD_LIBRARY_PATH -u LD_PRELOAD \
+                    "${VP_LOADER}" --library-path "${VP_LIB_DIR}" \
+                    "${VP_HOST_BIN}" serve "$@"
+            else
+                exec env -u LD_LIBRARY_PATH -u LD_PRELOAD \
+                    "${VP_LOADER}" --library-path "${VP_LIB_DIR}" \
+                    "${VP_HOST_BIN}" serve --vp-root "${VP_ROOT}" "$@"
+            fi
             ;;
         -h|--help)
             echo "VPlatform Portable Launcher (Zero-Port, High-Version Private Runtime)"
             echo "Usage:"
-            echo "  ./vplatform                  Launch Micro-Client workbench (requires bundled/configured Electron)"
-            echo "  ./vplatform --selfcheck      Verify private loader, libc isolation, 0 TCP ports & HostCleanEnv"
-            echo "  ./vplatform --headless [...] Run vplatform-host serve over zero-port stdio/fd pipes"
+            echo "  ./vplatform [workspace-dir]      Launch Micro-Client workbench GUI"
+            echo "  ./vplatform --workspace <dir>    Launch Micro-Client and open workspace"
+            echo "  ./vplatform --selfcheck          Verify private loader, libc isolation, 0 TCP ports & HostCleanEnv"
+            echo "  ./vplatform --headless [...]     Run vplatform-host serve over zero-port stdio/fd pipes"
+            echo "  ./vplatform serve --stdio-mux    Run single-stdio multiplexed remote SSH host"
             exit 0
             ;;
     esac
@@ -257,16 +345,23 @@ if [[ -z "${ELECTRON_BIN}" && -x "${VP_ROOT}/shell/electron/electron" ]]; then
 fi
 
 if [[ -n "${ELECTRON_BIN}" && -x "${ELECTRON_BIN}" ]]; then
+    ELECTRON_DIR="$(cd -- "$(dirname -- "${ELECTRON_BIN}")" && pwd)"
+    export VP_HOST_BIN="${VP_ROOT}/vplatform"
+    export VP_WEB_ROOT="${VP_ROOT}/web"
     export VPLATFORM_HOST_BIN="${VP_ROOT}/vplatform"
     export VPLATFORM_WEB_DIR="${VP_ROOT}/web"
     export VPLATFORM_ROOT="${VP_ROOT}"
-    exec "${VP_LOADER}" --library-path "${VP_LIB_DIR}" \
+    exec env -u LD_LIBRARY_PATH -u LD_PRELOAD \
+        "${VP_LOADER}" --library-path "${VP_LIB_DIR}:${ELECTRON_DIR}" \
         "${ELECTRON_BIN}" "${VP_ROOT}/shell/main.mjs" "$@"
 fi
 
-echo "VPlatform Micro-Client runtime bundle is ready at: ${VP_ROOT}" >&2
-echo "No Electron binary bundled in this M0 build (set VPLATFORM_ELECTRON_BIN=/path/to/electron for GUI)." >&2
-echo "Run './vplatform --selfcheck' or './vplatform --headless' for zero-port verification." >&2
+echo "VPlatform portable runtime bundle is ready at: ${VP_ROOT}" >&2
+echo "No Electron binary bundled in this headless runtime archive." >&2
+echo "Options:" >&2
+echo "  1. Local GUI:  VPLATFORM_ELECTRON_BIN=/path/to/electron ./vplatform [workspace-dir]" >&2
+echo "  2. Remote SSH: connect with Tauri/Micro-Client using './vplatform serve --stdio-mux'" >&2
+echo "  3. Self-check: ./vplatform --selfcheck" >&2
 exit 2
 EOF
 chmod 0755 "${BUNDLE_DIR}/vplatform"
@@ -283,7 +378,7 @@ HOST_GLIBC_VER="$(ldd --version 2>&1 | awk 'NR==1')"
     echo "# SHA-256 inventory (sorted)"
     (
         cd "${BUNDLE_DIR}"
-        LC_ALL=C find bin runtime web shell -type f | LC_ALL=C sort | xargs sha256sum
+        LC_ALL=C find bin runtime web shell -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum
     )
 } > "${BUNDLE_DIR}/runtime-manifest.txt"
 
