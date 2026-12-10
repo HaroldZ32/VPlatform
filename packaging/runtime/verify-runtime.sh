@@ -59,7 +59,7 @@ assert_no_runtime_leak() {
 echo "==> [verify 1/4] Private dynamic loader & libc isolation (/proc/<pid>/maps)"
 SC_OUT="$("${CANON_BUNDLE}/vplatform" --selfcheck)"
 {
-    echo "host_glibc=$(ldd --version 2>&1 | head -n 1 || echo unknown)"
+    echo "host_glibc=$(ldd --version 2>&1 | awk 'NR==1')"
     echo "bundle_dir=${CANON_BUNDLE}"
     echo "selfcheck_output=${SC_OUT}"
 } > "${EVIDENCE_DIR}/01-proc-maps.log"

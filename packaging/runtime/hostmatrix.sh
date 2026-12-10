@@ -67,11 +67,16 @@ run_distro_check() {
 
     echo "==> [hostmatrix] Testing portable bundle inside ${image} (${label})..."
     docker run --rm --network=none \
+        --user "$(id -u):$(id -g)" \
+        -e HOME=/tmp \
         -v "${EXTRACTED_BUNDLE}:/opt/vplatform:ro" \
         "${image}" \
         bash -euo pipefail -c '
-            echo "container_os=$(cat /etc/os-release | grep PRETTY_NAME | head -n 1 || uname -a)"
-            echo "container_glibc=$(ldd --version 2>&1 | head -n 1 || echo unknown)"
+            echo "container_uid=$(id -u) container_gid=$(id -g)"
+            echo "container_os=$(awk -F= "/^PRETTY_NAME=/{print \$2}" /etc/os-release)"
+            echo "container_glibc=$(ldd --version 2>&1 | awk "NR==1")"
+
+            # 1. Verify private dynamic loader, bundled libc, and 0 TCP ports via --selfcheck.
             OUT="$(/opt/vplatform/vplatform --selfcheck)"
             echo "selfcheck=${OUT}"
             echo "${OUT}" | grep -q "VP-SELFCHECK ok=1"
@@ -79,6 +84,7 @@ run_distro_check() {
             echo "${OUT}" | grep -q "loader=/opt/vplatform/runtime/"
             echo "${OUT}" | grep -q "libc=/opt/vplatform/runtime/lib/"
 
+            # 2. Verify HostCleanEnv restores sentinel host LD_LIBRARY_PATH with zero runtime leak.
             SENTINEL="/opt/eda/legacy/lib"
             CLEAN_OUT="$(LD_LIBRARY_PATH="${SENTINEL}" /opt/vplatform/vplatform --selfcheck)"
             echo "clean_selfcheck=${CLEAN_OUT}"
@@ -87,6 +93,29 @@ run_distro_check() {
                 echo "FAIL: runtime path leaked into HostCleanEnv" >&2
                 exit 1
             fi
+
+            # 3. Verify headless JSON-RPC: host/ping + PlatformBundled modern ELF task + HostClean native task.
+            send_frame() {
+                local body="$1"
+                printf "Content-Length: %d\r\n\r\n%s" "${#body}" "${body}"
+            }
+            PING_BODY="{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"host/ping\",\"params\":{}}"
+            BUNDLED_TASK="{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"host/task.spawn\",\"params\":{\"task_id\":\"t-bundled\",\"label\":\"modern-elf\",\"owner_plugin_id\":\"vp-smoke\",\"command\":\"/opt/vplatform/bin/vplatform-host\",\"args\":[\"selfcheck\"],\"env_mode\":\"platform-bundled\"}}"
+            CLEAN_TASK="{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"host/task.spawn\",\"params\":{\"task_id\":\"t-clean\",\"label\":\"host-native\",\"owner_plugin_id\":\"vp-smoke\",\"command\":\"/usr/bin/env\",\"args\":[],\"env_mode\":\"host-clean\"}}"
+
+            RPC_OUT="$({
+                send_frame "${PING_BODY}"
+                send_frame "${BUNDLED_TASK}"
+                send_frame "${CLEAN_TASK}"
+                sleep 1
+            } | LD_LIBRARY_PATH="${SENTINEL}" /opt/vplatform/vplatform --headless)"
+            echo "headless_rpc_bytes=${#RPC_OUT}"
+            echo "${RPC_OUT}" | grep -q "\"ok\":true"
+            echo "${RPC_OUT}" | grep -q "\"tcp_listeners\":0"
+            echo "${RPC_OUT}" | grep -Eq "\"exit_code\":0.*\"state\":\"exited\".*\"task_id\":\"t-bundled\""
+            echo "${RPC_OUT}" | grep -Eq "\"exit_code\":0.*\"state\":\"exited\".*\"task_id\":\"t-clean\""
+            echo "${RPC_OUT}" | grep -Eq "\"task_id\":\"t-bundled\".*VP-SELFCHECK ok=1"
+            echo "${RPC_OUT}" | grep -Eq "\"task_id\":\"t-clean\".*LD_LIBRARY_PATH=/opt/eda/legacy/lib"
             echo "HOSTMATRIX_PASS=1"
         ' | tee "${log_file}"
 }

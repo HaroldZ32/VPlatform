@@ -259,7 +259,7 @@ EOF
 chmod 0755 "${BUNDLE_DIR}/vplatform"
 
 # 6. Write deterministic runtime manifest.
-HOST_GLIBC_VER="$(ldd --version 2>&1 | head -n 1 || echo unknown)"
+HOST_GLIBC_VER="$(ldd --version 2>&1 | awk 'NR==1')"
 {
     echo "# VPlatform High-Version Private Runtime Manifest"
     echo "version=${VERSION}"
