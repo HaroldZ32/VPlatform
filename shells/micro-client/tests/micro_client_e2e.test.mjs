@@ -15,6 +15,7 @@ import SearchPlugin from '@vplatform/plugin-search';
 import TerminalPlugin from '@vplatform/plugin-terminal';
 import VcsPlugin from '@vplatform/plugin-vcs';
 import VEditEditorService from '@vplatform/plugin-vedit';
+import WaveformPlugin from '@vplatform/plugin-waveform';
 import WorkspacePlugin from '@vplatform/plugin-workspace';
 import { ZeroPortHostBridge } from '../src/host_bridge.mjs';
 
@@ -1531,6 +1532,179 @@ test('M3-T1 Zero-Port 5-FD E2E: host/wave.* indexes VCD via wellen and streams <
 
       const closed = await bridge.request('host/wave.close', { session_id: opened.session_id });
       assert.equal(closed.closed, true);
+    } finally {
+      await bridge.shutdown();
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('M3-T2 Full-Stack 3-Window Zero-Port E2E: WaveformPlugin WCP + real vp-wave fd 4 LOD back-annotates VEdit & Schematic on Formal/cocotb failure trace', async () => {
+  const hostBin = path.join(REPO_ROOT, 'target/release/vplatform-host');
+  assert.ok(fs.existsSync(hostBin), `Expected release binary at ${hostBin}`);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vp-m3-t2-waveform-e2e-'));
+  try {
+    const rtlFile = path.join(tmp, 'alu.sv');
+    const vcdFile = path.join(tmp, 'cex_trace.vcd');
+    fs.writeFileSync(
+      rtlFile,
+      [
+        'module alu(',
+        '  input  logic clk,',
+        '  output logic [7:0] data,',
+        '  output logic err',
+        ');',
+        '  // formal assertion line 6',
+        'endmodule',
+        '',
+      ].join('\n'),
+    );
+    fs.writeFileSync(
+      vcdFile,
+      [
+        '$date Dec 10 2026 $end',
+        '$version VPlatform M3-T2 $end',
+        '$timescale 1ns $end',
+        '$scope module tb_top $end',
+        '$var wire 1 ! clk $end',
+        '$scope module dut $end',
+        '$var wire 8 " data [7:0] $end',
+        '$var wire 1 # err $end',
+        '$upscope $end',
+        '$upscope $end',
+        '$enddefinitions $end',
+        '#0',
+        '0!',
+        'bxxxxxxxx "',
+        'x#',
+        '#10',
+        '1!',
+        'b10100101 "',
+        '0#',
+        '#15',
+        '0!',
+        'b1111zzzz "',
+        '1#',
+        '#20',
+        '1!',
+        'b00001111 "',
+        '0#',
+        '',
+      ].join('\n'),
+    );
+
+    const bridge = new ZeroPortHostBridge({
+      hostBinary: hostBin,
+      env: { ...process.env, VPLATFORM_DISABLE_AUTO_DISCOVERY: '1' },
+    });
+    bridge.start();
+    try {
+      const ctx = await createWorkbenchKernel({
+        transport: wrapBridgeAsHostTransport(bridge),
+        vncCrisp: true,
+      });
+
+      const edFiber = ctx.use(VEditEditorService, { openPanelsOnStart: false });
+      const schFiber = ctx.use(SchematicPlugin, {
+        scheduleFrame: (cb) => {
+          cb();
+          return () => {};
+        },
+      });
+      const waveFiber = ctx.use(WaveformPlugin, {
+        openPanelOnStart: false,
+        scheduleFrame: (cb) => {
+          cb();
+          return () => {};
+        },
+      });
+      await Promise.all([edFiber, schFiber, waveFiber]);
+
+      // Register a synthetic logic cone on Schematic so cursor moves back-annotate Schematic live values!
+      ctx.schematic.registerDataProvider({
+        id: 'synth-cone',
+        getConeForDiagnostic: async (diagId) => ({
+          providerId: 'synth-cone',
+          revision: 1,
+          diagnostic_id: diagId,
+          nodes: [
+            { id: 'u_data', kind: 'comb_op', label: 'data', hier_path: 'soc_top.data' },
+            { id: 'u_err', kind: 'port_out', label: 'err', hier_path: 'soc_top.err' },
+          ],
+          edges: [{ id: 'e_1', from: 'u_data', to: 'u_err', signal: 'soc_top.data', width: 8 }],
+        }),
+      });
+      await ctx.command.executeCommand('schematic.openCone', 'synth-cone', 'FORMAL-CEX-1');
+
+      // 1. Trigger unified Formal / cocotb failure trace jump @ 15_000ps (15ns: data=0xFZ, err=1).
+      const cursorEvents = [];
+      ctx.on('waveform/cursorChanged', (ev) => cursorEvents.push(ev));
+
+      await ctx.waveform.openCounterexampleOrFailureTrace({
+        source: 'formal',
+        wavePath: vcdFile,
+        focusTimePs: 15_000n,
+        keySignals: [
+          { hier_path: 'soc_top.data' },
+          { hier_path: 'soc_top.err' },
+        ],
+        scopeMap: { rtlPrefix: 'soc_top', wavePrefix: 'tb_top.dut' },
+        originSpan: createSourceSpan1Based({
+          file: rtlFile,
+          start_line: 6,
+          start_col: 3,
+          end_line: 6,
+          end_col: 30,
+        }),
+        diagnosticId: 'FORMAL-CEX-1',
+      });
+
+      // Verify Waveform state & real fd 4 VPW1 LOD delivery (< 32KB)
+      const waveState = await ctx.command.executeCommand('waveform.getState');
+      assert.equal(waveState.format, 'vcd');
+      assert.equal(waveState.cursorTimePs, 15_000n);
+      assert.ok(waveState.lastLodByteLen > 32 && waveState.lastLodByteLen <= 32_768);
+      assert.equal(waveState.cursorValues['soc_top.data'], '0xFZ');
+      assert.equal(waveState.cursorValues['soc_top.err'], '1');
+      assert.ok(cursorEvents.some((e) => e.timePs === 15_000n));
+
+      // Verify Window 2: Schematic received live X/Z values at 15_000ps!
+      const schAnn = ctx.schematic.getLastAnnotations();
+      assert.equal(schAnn?.timePs, 15_000n);
+      assert.equal(schAnn?.values.get('soc_top.data'), '0xFZ');
+      assert.equal(schAnn?.values.get('soc_top.err'), '1');
+
+      // Verify Window 3: VEdit opened originSpan & provides live inlay hints + cursor decorations!
+      const openDocs = ctx.editor.getOpenDocuments();
+      assert.ok(openDocs.some((d) => d.path === rtlFile));
+      const decos = ctx.editor.getDecorations(`file://${rtlFile}`);
+      assert.ok(
+        decos.some((d) => d.hoverMessage?.includes('data = 0xFZ')),
+        'VEdit must display live cursor decoration for data = 0xFZ',
+      );
+
+      // 2. Drag cursor via WCP command to 10_000ps (data=0xA5, err=0) -> all 3 windows update in lockstep!
+      const wcpResp = await ctx.command.executeCommand('waveform.wcpDispatch', {
+        type: 'command',
+        command: 'set_cursor',
+        timestamp: '10000',
+      });
+      assert.equal(wcpResp.type, 'event');
+      assert.equal(wcpResp.event, 'cursor_set');
+      assert.equal(ctx.schematic.getLastAnnotations()?.values.get('soc_top.data'), '0xA5');
+      assert.equal(ctx.schematic.getLastAnnotations()?.values.get('soc_top.err'), '0');
+
+      const ping = await bridge.request('host/ping', {});
+      assert.equal(ping.tcp_listeners, 0);
+
+      // 3. Clean LIFO unmount removes all waveform.* commands and provider.
+      await waveFiber.dispose();
+      assert.equal(ctx.waveform.getProvider(), undefined);
+      assert.equal(ctx.command.listCommands().filter((c) => c.id.startsWith('waveform.')).length, 0);
+      await Promise.all([schFiber.dispose(), edFiber.dispose()]);
+      await ctx.fiber.dispose();
     } finally {
       await bridge.shutdown();
     }

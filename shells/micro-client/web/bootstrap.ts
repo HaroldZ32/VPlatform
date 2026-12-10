@@ -8,6 +8,7 @@ import SearchPlugin from '@vplatform/plugin-search';
 import TerminalPlugin from '@vplatform/plugin-terminal';
 import VcsPlugin from '@vplatform/plugin-vcs';
 import VEditEditorService from '@vplatform/plugin-vedit';
+import WaveformPlugin from '@vplatform/plugin-waveform';
 import WorkspacePlugin from '@vplatform/plugin-workspace';
 
 interface PreloadBridge extends HostTransport {
@@ -45,6 +46,7 @@ async function main(): Promise<void> {
   await ctx.use(TerminalPlugin, { openPanelOnStart: true });
   await ctx.use(FimPlugin);
   await ctx.use(AiFixerPlugin);
+  await ctx.use(WaveformPlugin);
 
   const updateVncLabel = () => {
     if (vncBtn) {
