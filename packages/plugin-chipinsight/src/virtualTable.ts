@@ -125,8 +125,16 @@ export class VirtualDiagnosticStore {
     return this.generation;
   }
 
+  needsClientIndex(): boolean {
+    return this.filter.severity !== 'All' || this.filter.groupByCluster;
+  }
+
+  getClientFilteredItems(): ReadonlyArray<EvaluatedDiagnostic> {
+    return this.filteredItems ?? [];
+  }
+
   getTotalCount(): number {
-    if (this.filter.severity !== 'All') {
+    if (this.needsClientIndex()) {
       return this.filteredItems?.length ?? 0;
     }
     return this.serverTotal;
@@ -235,7 +243,7 @@ export class VirtualDiagnosticStore {
         if (gen !== this.generation) return;
         total = Math.max(0, res.total);
         for (const item of res.items) {
-          if (item.severity === targetSeverity) {
+          if (targetSeverity === 'All' || item.severity === targetSeverity) {
             matched.push(item);
           }
         }
@@ -260,7 +268,7 @@ export class VirtualDiagnosticStore {
    * Loads page 0 (to learn `total`) and any pages overlapping `[startIndex, endIndex)`.
    */
   async ensureRangeLoaded(startIndex: number, endIndex: number): Promise<void> {
-    if (this.filter.severity !== 'All') {
+    if (this.needsClientIndex()) {
       await this.ensureFilteredIndexLoaded();
       return;
     }
@@ -291,7 +299,7 @@ export class VirtualDiagnosticStore {
    */
   getRow(index: number): EvaluatedDiagnostic | undefined {
     if (index < 0) return undefined;
-    if (this.filter.severity !== 'All') {
+    if (this.needsClientIndex()) {
       return this.filteredItems?.[index];
     }
     const pageIdx = Math.floor(index / this.pageSize);
@@ -309,7 +317,7 @@ export class VirtualDiagnosticStore {
     readonly item: EvaluatedDiagnostic | undefined;
   }> {
     const out: Array<{ readonly index: number; readonly item: EvaluatedDiagnostic | undefined }> = [];
-    if (this.filter.severity !== 'All') {
+    if (this.needsClientIndex()) {
       if (this.filteredItems === undefined) return out;
       const limit = Math.min(endIndex, this.filteredItems.length);
       for (let idx = startIndex; idx < limit; idx += 1) {

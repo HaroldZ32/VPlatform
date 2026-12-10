@@ -11,6 +11,12 @@ import {
   type HierarchyTreeNodeView,
 } from './hierarchyModel.js';
 import {
+  buildRcaFoldedRows,
+  type RcaFoldedResult,
+  type RcaFoldedRow,
+  type RcaFoldedRowKind,
+} from './rcaModel.js';
+import {
   disposeFindingsScaffold,
   getFindingsViewportHeight,
   renderFindingsPanel,
@@ -26,6 +32,12 @@ import {
 } from './virtualTable.js';
 
 export { buildHierarchyTree, type HierarchyTreeNodeView } from './hierarchyModel.js';
+export {
+  buildRcaFoldedRows,
+  type RcaFoldedResult,
+  type RcaFoldedRow,
+  type RcaFoldedRowKind,
+} from './rcaModel.js';
 export {
   disposeFindingsScaffold,
   getFindingsViewportHeight,
@@ -112,10 +124,13 @@ export interface ChipInsightStateSnapshot {
   readonly revision: number;
   readonly filter: DiagnosticFilterState;
   readonly findingsTotal: number;
+  readonly hiddenDerivedCount: number;
+  readonly expandedClusterIds: ReadonlyArray<string>;
   readonly virtualWindow: VirtualWindow;
   readonly visibleRows: ReadonlyArray<{
     readonly index: number;
     readonly item: EvaluatedDiagnostic | undefined;
+    readonly rca?: RcaFoldedRow;
   }>;
   readonly clusters: ReadonlyArray<RootCauseCluster>;
   readonly hierarchyTree: ReadonlyArray<HierarchyTreeNodeView>;
@@ -155,6 +170,7 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
 
   let scrollTop = 0;
   let clusters: RootCauseCluster[] = [];
+  const expandedClusterIds = new Set<string>();
   let hierarchyRaw: HierarchyNodeSummary[] = [];
   let hierarchyFilter = '';
   let activeHierPath: string | undefined = ctx.hierarchy.getActiveInstance()?.activeHierPath;
@@ -190,14 +206,85 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
     return typeof h === 'number' && h > 80 ? Math.max(100, h - 80) : defaultViewportHeight;
   };
 
+  const getRcaFolded = (): RcaFoldedResult | undefined => {
+    if (!store.getFilter().groupByCluster) return undefined;
+    return buildRcaFoldedRows(store.getClientFilteredItems(), clusters, expandedClusterIds);
+  };
+
+  const getEffectiveTotalCount = (): number => {
+    const folded = getRcaFolded();
+    return folded ? folded.rows.length : store.getTotalCount();
+  };
+
   const getCurrentWindow = (): VirtualWindow =>
     computeVirtualWindow({
-      totalCount: store.getTotalCount(),
+      totalCount: getEffectiveTotalCount(),
       scrollTop,
       viewportHeight: currentViewportHeight(),
       rowHeight,
       overscan,
     });
+
+  const getVisibleRowsForWindow = (
+    win: VirtualWindow,
+  ): Array<{
+    readonly index: number;
+    readonly item: EvaluatedDiagnostic | undefined;
+    readonly rca?: RcaFoldedRow;
+  }> => {
+    const folded = getRcaFolded();
+    if (!folded) {
+      return store.getLoadedRowsInRange(win.startIndex, win.endIndex);
+    }
+    const out: Array<{
+      readonly index: number;
+      readonly item: EvaluatedDiagnostic | undefined;
+      readonly rca?: RcaFoldedRow;
+    }> = [];
+    const limit = Math.min(win.endIndex, folded.rows.length);
+    for (let idx = win.startIndex; idx < limit; idx += 1) {
+      const rca = folded.rows[idx]!;
+      out.push({ index: idx, item: rca.item, rca });
+    }
+    return out;
+  };
+
+  const clampScrollAfterFoldChange = (): void => {
+    const maxScroll = Math.max(0, getEffectiveTotalCount() * rowHeight - currentViewportHeight());
+    if (scrollTop > maxScroll) {
+      scrollTop = maxScroll;
+    }
+  };
+
+  const toggleCluster = (clusterId: string): void => {
+    const cid = clusterId.trim();
+    if (!cid) return;
+    if (expandedClusterIds.has(cid)) {
+      expandedClusterIds.delete(cid);
+    } else {
+      expandedClusterIds.add(cid);
+    }
+    clampScrollAfterFoldChange();
+    rerenderFindings();
+  };
+
+  const collapseAllClusters = (): void => {
+    expandedClusterIds.clear();
+    clampScrollAfterFoldChange();
+    rerenderFindings();
+  };
+
+  const expandAllClusters = (): void => {
+    for (const c of clusters) {
+      expandedClusterIds.add(c.cluster_id);
+    }
+    for (const item of store.getClientFilteredItems()) {
+      if (item.cluster_id?.trim()) {
+        expandedClusterIds.add(item.cluster_id.trim());
+      }
+    }
+    rerenderFindings();
+  };
 
   const resolveWaiverProvider = (providerId?: string) => {
     const requested = providerId ?? selectedWaiverProviderId;
@@ -208,6 +295,7 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
 
   const rerenderFindings = (): void => {
     if (disposed || !findingsContainer) return;
+    const folded = getRcaFolded();
     const win = getCurrentWindow();
     renderFindingsPanel(
       findingsContainer,
@@ -219,8 +307,9 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
         scrollTop,
         viewportHeight: currentViewportHeight(),
         window: win,
-        visibleRows: store.getLoadedRowsInRange(win.startIndex, win.endIndex),
+        visibleRows: getVisibleRowsForWindow(win),
         clusters,
+        hiddenDerivedCount: folded?.hiddenDerivedCount ?? 0,
         quickWaiveTarget,
         statusMessage,
       },
@@ -233,6 +322,15 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
         },
         onViewportResize: () => {
           void handleScroll(scrollTop);
+        },
+        onToggleCluster: (clusterId) => {
+          toggleCluster(clusterId);
+        },
+        onCollapseAllClusters: () => {
+          collapseAllClusters();
+        },
+        onExpandAllClusters: () => {
+          expandAllClusters();
         },
         onJumpToFinding: (item) => {
           void jumpToFinding(item, false);
@@ -346,7 +444,7 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
       if (disposed || gen !== refreshGen) return;
 
       // Clamp scrollTop if total findings shrank below the previous scroll offset.
-      const maxScroll = Math.max(0, store.getTotalCount() * rowHeight - currentViewportHeight());
+      const maxScroll = Math.max(0, getEffectiveTotalCount() * rowHeight - currentViewportHeight());
       if (scrollTop > maxScroll) {
         scrollTop = maxScroll;
         const clampedWin = getCurrentWindow();
@@ -430,7 +528,10 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
     scrollTop = 0;
     store.setFilter(patch);
     const gen = ++refreshGen;
-    await loadVisibleFindings(gen);
+    await Promise.all([
+      loadVisibleFindings(gen),
+      patch.groupByCluster ? refreshClusters(gen) : Promise.resolve(),
+    ]);
     if (!disposed && gen === refreshGen) {
       rerenderFindings();
     }
@@ -741,6 +842,7 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
   };
 
   const getStateSnapshot = (): ChipInsightStateSnapshot => {
+    const folded = getRcaFolded();
     const win = getCurrentWindow();
     const usagesObj: Record<string, number> = {};
     for (const [k, v] of waiverUsages) {
@@ -749,9 +851,11 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
     return {
       revision: localRevision,
       filter: store.getFilter(),
-      findingsTotal: store.getTotalCount(),
+      findingsTotal: getEffectiveTotalCount(),
+      hiddenDerivedCount: folded?.hiddenDerivedCount ?? 0,
+      expandedClusterIds: Array.from(expandedClusterIds),
       virtualWindow: win,
-      visibleRows: store.getLoadedRowsInRange(win.startIndex, win.endIndex),
+      visibleRows: getVisibleRowsForWindow(win),
       clusters,
       hierarchyTree: buildHierarchyTree(hierarchyRaw, hierarchyFilter),
       activeHierPath,
@@ -783,6 +887,39 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
         throw new Error('chipinsight.setFilter requires a filter patch object');
       }
       await applyFilter(patch as Partial<DiagnosticFilterState>);
+      return getStateSnapshot();
+    },
+  });
+
+  ctx.command.registerCommand({
+    id: 'chipinsight.toggleCluster',
+    title: 'ChipInsight: Toggle Graph-RCA Root-Cause Cluster Expansion',
+    category: 'ChipInsight',
+    handler: (clusterId: unknown) => {
+      if (typeof clusterId !== 'string' || !clusterId.trim()) {
+        throw new Error('chipinsight.toggleCluster requires a clusterId string');
+      }
+      toggleCluster(clusterId);
+      return getStateSnapshot();
+    },
+  });
+
+  ctx.command.registerCommand({
+    id: 'chipinsight.collapseAllClusters',
+    title: 'ChipInsight: Collapse All Graph-RCA Derived Alerts',
+    category: 'ChipInsight',
+    handler: () => {
+      collapseAllClusters();
+      return getStateSnapshot();
+    },
+  });
+
+  ctx.command.registerCommand({
+    id: 'chipinsight.expandAllClusters',
+    title: 'ChipInsight: Expand All Graph-RCA Clusters',
+    category: 'ChipInsight',
+    handler: () => {
+      expandAllClusters();
       return getStateSnapshot();
     },
   });

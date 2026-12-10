@@ -5,6 +5,7 @@ import type {
   WaiverEntry,
 } from '@vplatform/contracts';
 import type { HierarchyTreeNodeView } from './hierarchyModel.js';
+import type { RcaFoldedRow } from './rcaModel.js';
 import type { DiagnosticFilterState, VirtualWindow } from './virtualTable.js';
 
 export interface FindingsPanelRenderModel {
@@ -16,8 +17,10 @@ export interface FindingsPanelRenderModel {
   readonly visibleRows: ReadonlyArray<{
     readonly index: number;
     readonly item: EvaluatedDiagnostic | undefined;
+    readonly rca?: RcaFoldedRow;
   }>;
   readonly clusters: ReadonlyArray<RootCauseCluster>;
+  readonly hiddenDerivedCount?: number;
   readonly quickWaiveTarget?: EvaluatedDiagnostic;
   readonly statusMessage?: string;
 }
@@ -26,6 +29,9 @@ export interface FindingsPanelCallbacks {
   onFilterChange(patch: Partial<DiagnosticFilterState>): void;
   onScroll(scrollTop: number): void;
   onViewportResize?(height: number): void;
+  onToggleCluster?(clusterId: string): void;
+  onCollapseAllClusters?(): void;
+  onExpandAllClusters?(): void;
   onJumpToFinding(item: EvaluatedDiagnostic): void;
   onJumpUpstream(item: EvaluatedDiagnostic): void;
   onInspectCone(item: EvaluatedDiagnostic): void;
@@ -37,6 +43,7 @@ export interface FindingsPanelCallbacks {
 
 interface RecycledFindingRow {
   readonly root: HTMLElement;
+  readonly rcaBtn: HTMLButtonElement;
   readonly sevSpan: HTMLElement;
   readonly tierSpan: HTMLElement;
   readonly ruleSpan: HTMLElement;
@@ -48,6 +55,7 @@ interface RecycledFindingRow {
   readonly waiveBtn: HTMLButtonElement;
   readonly coneBtn: HTMLButtonElement;
   item?: EvaluatedDiagnostic;
+  clusterId?: string;
 }
 
 interface FindingsDomScaffold {
@@ -98,6 +106,11 @@ function createRecycledRow(scaffold: FindingsDomScaffold): RecycledFindingRow {
   const root = document.createElement('div');
   root.className = 'vp-ci-row';
 
+  const rcaBtn = document.createElement('button');
+  rcaBtn.type = 'button';
+  rcaBtn.className = 'vp-ci-rca-toggle';
+  rcaBtn.style.display = 'none';
+
   const sevSpan = document.createElement('span');
   sevSpan.className = 'vp-ci-sev';
   const tierSpan = document.createElement('span');
@@ -123,10 +136,11 @@ function createRecycledRow(scaffold: FindingsDomScaffold): RecycledFindingRow {
   coneBtn.textContent = 'Cone';
   actions.append(upstreamBtn, waiveBtn, coneBtn);
 
-  root.append(sevSpan, tierSpan, ruleSpan, hierSpan, locSpan, msgSpan, provSpan, actions);
+  root.append(rcaBtn, sevSpan, tierSpan, ruleSpan, hierSpan, locSpan, msgSpan, provSpan, actions);
 
   const rec: RecycledFindingRow = {
     root,
+    rcaBtn,
     sevSpan,
     tierSpan,
     ruleSpan,
@@ -139,6 +153,10 @@ function createRecycledRow(scaffold: FindingsDomScaffold): RecycledFindingRow {
     coneBtn,
   };
 
+  rcaBtn.addEventListener('click', (ev) => {
+    ev.stopPropagation?.();
+    if (rec.clusterId) scaffold.callbacks.onToggleCluster?.(rec.clusterId);
+  });
   root.addEventListener('click', () => {
     if (rec.item) scaffold.callbacks.onJumpToFinding(rec.item);
   });
@@ -343,10 +361,14 @@ export function renderFindingsPanel(
   const { window: win } = model;
   const shownFrom = win.totalCount > 0 ? win.startIndex + 1 : 0;
   const shownTo = win.endIndex;
+  const foldedSuffix =
+    model.filter.groupByCluster && (model.hiddenDerivedCount ?? 0) > 0
+      ? ` (${model.hiddenDerivedCount} derived folded)`
+      : '';
   const statusSuffix = model.statusMessage ? ` | ${model.statusMessage}` : '';
   s.summaryEl.textContent =
     win.totalCount > 0
-      ? `Findings ${shownFrom}–${shownTo} / ${win.totalCount}${statusSuffix}`
+      ? `Findings ${shownFrom}–${shownTo} / ${win.totalCount}${foldedSuffix}${statusSuffix}`
       : `0 Findings (${model.providers.length} provider(s))${statusSuffix}`;
 
   // Sync provider dropdown options only when list or selection changes.
@@ -383,12 +405,25 @@ export function renderFindingsPanel(
   s.waivedCheckbox.checked = model.filter.includeWaived;
   s.clusterCheckbox.checked = model.filter.groupByCluster;
 
-  // Render RCA cluster pills when enabled.
+  // Render RCA cluster folding bar & cluster pills when enabled.
   s.clusterBar.innerHTML = '';
-  if (model.filter.groupByCluster && model.clusters.length > 0) {
+  if (model.filter.groupByCluster) {
     s.clusterBar.style.display = '';
+    const foldAllBtn = document.createElement('button');
+    foldAllBtn.type = 'button';
+    foldAllBtn.className = 'vp-ci-cluster-pill';
+    foldAllBtn.textContent = 'Fold All Derived';
+    foldAllBtn.addEventListener('click', () => s.callbacks.onCollapseAllClusters?.());
+    const expandAllBtn = document.createElement('button');
+    expandAllBtn.type = 'button';
+    expandAllBtn.className = 'vp-ci-cluster-pill';
+    expandAllBtn.textContent = 'Expand All';
+    expandAllBtn.addEventListener('click', () => s.callbacks.onExpandAllClusters?.());
+    s.clusterBar.append(foldAllBtn, expandAllBtn);
+
     for (const c of model.clusters) {
       const btn = document.createElement('button');
+      btn.type = 'button';
       btn.className =
         model.filter.clusterId === c.cluster_id
           ? 'vp-ci-cluster-pill vp-ci-cluster-active'
@@ -500,8 +535,12 @@ export function renderFindingsPanel(
     rec.root.style.height = `${win.rowHeight}px`;
 
     const item = rowData.item;
+    const rca = rowData.rca;
     rec.item = item;
+    rec.clusterId = rca?.kind === 'cluster-root' ? rca.clusterId : undefined;
     if (!item) {
+      rec.rcaBtn.style.display = 'none';
+      rec.root.style.paddingLeft = '';
       rec.root.className = 'vp-ci-row vp-ci-row-loading';
       rec.sevSpan.textContent = '...';
       rec.tierSpan.textContent = '';
@@ -513,16 +552,36 @@ export function renderFindingsPanel(
       continue;
     }
 
+    const rcaClass =
+      rca?.kind === 'cluster-root'
+        ? ' vp-ci-rca-root'
+        : rca?.kind === 'cluster-derived'
+          ? ' vp-ci-rca-derived'
+          : '';
     rec.root.className = item.waived_by
-      ? `vp-ci-row vp-ci-sev-${item.severity.toLowerCase()} vp-ci-waived`
-      : `vp-ci-row vp-ci-sev-${item.severity.toLowerCase()}`;
+      ? `vp-ci-row vp-ci-sev-${item.severity.toLowerCase()} vp-ci-waived${rcaClass}`
+      : `vp-ci-row vp-ci-sev-${item.severity.toLowerCase()}${rcaClass}`;
+
+    if (rca?.kind === 'cluster-root' && rca.derivedCount > 0) {
+      rec.rcaBtn.style.display = '';
+      rec.rcaBtn.textContent = rca.collapsed ? `▸ +${rca.derivedCount}` : `▾ -${rca.derivedCount}`;
+      rec.root.style.paddingLeft = '';
+    } else if (rca?.kind === 'cluster-derived') {
+      rec.rcaBtn.style.display = 'none';
+      rec.root.style.paddingLeft = '20px';
+    } else {
+      rec.rcaBtn.style.display = 'none';
+      rec.root.style.paddingLeft = '';
+    }
+
     rec.sevSpan.textContent = item.waived_by ? `${item.severity} [W]` : item.severity;
     rec.tierSpan.textContent = item.tier;
     rec.ruleSpan.textContent = item.rule_id;
     rec.hierSpan.textContent = item.signal ? `${item.hier_path}.${item.signal}` : item.hier_path;
     const baseFile = item.span.file.split('/').pop() ?? item.span.file;
     rec.locSpan.textContent = `${baseFile}:${item.span.start_line}:${item.span.start_col}`;
-    rec.msgSpan.textContent = item.message;
+    rec.msgSpan.textContent =
+      rca?.kind === 'cluster-derived' ? `↳ ${item.message}` : item.message;
     rec.provSpan.textContent = item.providerId;
   }
 }
