@@ -45,6 +45,42 @@ importers:
         specifier: ^4.0.0-rc.15
         version: 4.0.0-rc.15
 
+  packages/plugin-fim:
+    dependencies:
+      '@vplatform/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      cordis:
+        specifier: ^4.0.0-rc.15
+        version: 4.0.0-rc.15
+
+  packages/plugin-search:
+    dependencies:
+      '@vplatform/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      cordis:
+        specifier: ^4.0.0-rc.15
+        version: 4.0.0-rc.15
+
+  packages/plugin-terminal:
+    dependencies:
+      '@vplatform/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      cordis:
+        specifier: ^4.0.0-rc.15
+        version: 4.0.0-rc.15
+
+  packages/plugin-vcs:
+    dependencies:
+      '@vplatform/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      cordis:
+        specifier: ^4.0.0-rc.15
+        version: 4.0.0-rc.15
+
   packages/plugin-vedit:
     dependencies:
       '@vplatform/contracts':
@@ -83,6 +119,18 @@ importers:
       '@vplatform/plugin-chipinsight':
         specifier: workspace:*
         version: link:../../packages/plugin-chipinsight
+      '@vplatform/plugin-fim':
+        specifier: workspace:*
+        version: link:../../packages/plugin-fim
+      '@vplatform/plugin-search':
+        specifier: workspace:*
+        version: link:../../packages/plugin-search
+      '@vplatform/plugin-terminal':
+        specifier: workspace:*
+        version: link:../../packages/plugin-terminal
+      '@vplatform/plugin-vcs':
+        specifier: workspace:*
+        version: link:../../packages/plugin-vcs
       '@vplatform/plugin-vedit':
         specifier: workspace:*
         version: link:../../packages/plugin-vedit

@@ -105,6 +105,42 @@ body,
   cursor: pointer;
 }
 
+/* M1-T4 Dev-Suite panels (Search, VCS, HostCleanEnv Terminal) */
+.vp-terminal-panel,
+.vp-search-panel,
+.vp-vcs-panel {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  gap: 6px;
+}
+
+.vp-terminal-toolbar,
+.vp-terminal-input-bar,
+.vp-search-controls,
+.vp-vcs-header,
+.vp-vcs-commit {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.vp-terminal-output,
+.vp-search-results,
+.vp-vcs-changes,
+.vp-vcs-diff {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: auto;
+  margin: 0;
+  padding: 6px;
+  border: 1px solid var(--vp-border);
+}
+
 /* VNC Crisp Mode: eliminate animations, transitions, and blur filters to slash VNC bandwidth */
 .vp-vnc-crisp,
 .vp-vnc-crisp * {
