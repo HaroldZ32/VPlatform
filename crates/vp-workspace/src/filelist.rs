@@ -756,10 +756,18 @@ fn strip_comments(line: &str, in_block_comment: &mut bool) -> String {
         }
         let b = bytes[i];
         if b == b'\'' && !in_double {
-            in_single = !in_single;
-            out.push('\'');
-            i += 1;
-            continue;
+            if in_single {
+                in_single = false;
+                out.push('\'');
+                i += 1;
+                continue;
+            }
+            if starts_single_quoted_segment(&out, &line[i..]) {
+                in_single = true;
+                out.push('\'');
+                i += 1;
+                continue;
+            }
         }
         if b == b'"' && !in_single {
             in_double = !in_double;
@@ -787,6 +795,63 @@ fn strip_comments(line: &str, in_block_comment: &mut bool) -> String {
         i += ch.len_utf8();
     }
     out
+}
+
+/// Returns `true` only when a `'` starts a genuine single-quoted path/token rather than
+/// a Verilog/SystemVerilog numeric literal apostrophe (e.g. `8'hff`, `4'b1010`, `'h1`, `'0`).
+fn starts_single_quoted_segment(preceding: &str, rest_from_quote: &str) -> bool {
+    let at_boundary = match preceding.chars().next_back() {
+        None => true,
+        Some(prev) => prev.is_whitespace() || prev == '+' || prev == '=',
+    };
+    if !at_boundary {
+        return false;
+    }
+    let after = &rest_from_quote[1..];
+    if !after.contains('\'') {
+        return false;
+    }
+    !is_unsized_hdl_literal(after)
+}
+
+/// Detects unsized SystemVerilog tick literals following `'` (`'0`, `'1`, `'x`, `'z`,
+/// `'hff`, `'sh1a`, `'b1010`, `'d42`, `'o77`).
+fn is_unsized_hdl_literal(after_tick: &str) -> bool {
+    let bytes = after_tick.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let is_end = |idx: usize| {
+        idx >= bytes.len()
+            || bytes[idx].is_ascii_whitespace()
+            || matches!(bytes[idx], b'+' | b'/' | b'#' | b',' | b';' | b')')
+    };
+    // Unsized fill literal: `'0`, `'1`, `'x`, `'X`, `'z`, `'Z`
+    if matches!(bytes[0], b'0' | b'1' | b'x' | b'X' | b'z' | b'Z') && is_end(1) {
+        return true;
+    }
+    // Unsized based literal: `'[sS]?[bBoOdDhH][0-9a-fA-F_xXzZ?]+`
+    let mut idx = 0usize;
+    if matches!(bytes[idx], b's' | b'S') {
+        idx += 1;
+    }
+    if idx >= bytes.len()
+        || !matches!(
+            bytes[idx],
+            b'b' | b'B' | b'o' | b'O' | b'd' | b'D' | b'h' | b'H'
+        )
+    {
+        return false;
+    }
+    idx += 1;
+    let digits_start = idx;
+    while idx < bytes.len()
+        && (bytes[idx].is_ascii_hexdigit()
+            || matches!(bytes[idx], b'_' | b'x' | b'X' | b'z' | b'Z' | b'?'))
+    {
+        idx += 1;
+    }
+    idx > digits_start && is_end(idx)
 }
 
 #[cfg(test)]
@@ -944,6 +1009,47 @@ mod tests {
             deep.diagnostics
                 .iter()
                 .any(|d| d.code == FilelistDiagnosticCode::IncludeMaxDepth)
+        );
+    }
+
+    #[test]
+    fn strips_inline_comments_after_hdl_literal_apostrophes_and_preserves_quoted_paths() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path();
+        fs::create_dir_all(root.join("dir with space")).expect("mkdir spaced");
+        fs::write(
+            root.join("dir with space/quoted.sv"),
+            "module quoted; endmodule\n",
+        )
+        .expect("write quoted");
+
+        let top_f = root.join("defines.f");
+        fs::write(
+            &top_f,
+            "+define+RESET=8'hff // reset value\n\
+             +define+A='h1+B='h2 // two unsized literals\n\
+             +define+ZERO='0 # all zeros\n\
+             -DMASK=4'b1010 // bit mask\n\
+             'dir with space/quoted.sv' // quoted path with trailing comment\n",
+        )
+        .expect("write defines.f");
+
+        let env = Env::default();
+        let vars = Variables::new(BTreeMap::new(), BTreeMap::new(), &env);
+        let parsed = parse_filelists(&[top_f], root, &vars);
+
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "unexpected diagnostics: {:?}",
+            parsed.diagnostics
+        );
+        assert_eq!(
+            parsed.defines,
+            vec!["RESET=8'hff", "A='h1", "B='h2", "ZERO='0", "MASK=4'b1010"]
+        );
+        assert_eq!(
+            parsed.source_files,
+            vec![root.join("dir with space/quoted.sv")]
         );
     }
 }

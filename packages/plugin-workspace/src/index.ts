@@ -48,13 +48,24 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
   let latestDiagnostics: ReadonlyArray<EvaluatedDiagnostic> = [];
   let filesContainer: HTMLElement | undefined;
   let projectContainer: HTMLElement | undefined;
+  let disposed = false;
+
+  ctx.effect(() => () => {
+    disposed = true;
+    filesContainer = undefined;
+    projectContainer = undefined;
+  });
 
   const refreshDiagnostics = async (): Promise<void> => {
     try {
       const page = await ctx.diagnostics.queryDiagnostics({ limit: 5000, offset: 0 });
-      latestDiagnostics = page.items;
+      if (!disposed) {
+        latestDiagnostics = page.items;
+      }
     } catch {
-      latestDiagnostics = [];
+      if (!disposed) {
+        latestDiagnostics = [];
+      }
     }
   };
 
@@ -64,9 +75,14 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
       return;
     }
     try {
-      latestListing = await ctx.workspace.listFiles(8);
+      const listing = await ctx.workspace.listFiles(8);
+      if (!disposed) {
+        latestListing = listing;
+      }
     } catch {
-      latestListing = undefined;
+      if (!disposed) {
+        latestListing = undefined;
+      }
     }
   };
 
@@ -83,6 +99,7 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
   };
 
   const rerenderPanels = async (): Promise<void> => {
+    if (disposed) return;
     if (filesContainer) {
       renderFilesPanel(filesContainer, computeFilesViewModel(), {
         onOpenFile: (filePath) => {
@@ -95,6 +112,7 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
     }
     if (projectContainer) {
       const vm = await computeProjectViewModel();
+      if (disposed || !projectContainer) return;
       renderProjectPanel(projectContainer, vm, {
         onSwitchTarget: (targetName) => {
           void ctx.command.executeCommand('workspace.switchTarget', targetName);
@@ -111,7 +129,9 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
 
   const syncAll = async (): Promise<void> => {
     await Promise.all([refreshListing(), refreshDiagnostics()]);
-    await rerenderPanels();
+    if (!disposed) {
+      await rerenderPanels();
+    }
   };
 
   // Commands (auto-disposed via Cordis Fiber LIFO cleanup on unmount).
@@ -231,6 +251,10 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
   ctx.on('analysis/revisionChanged', () => {
     void refreshDiagnostics().then(() => rerenderPanels());
   });
+
+  // Synchronize any already-open workspace and active diagnostics immediately upon activation
+  // (e.g. when the plugin mounts or reactivates after the host already loaded a workspace).
+  void syncAll();
 }
 
 const WorkspacePlugin = { name, inject, apply };

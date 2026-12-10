@@ -331,3 +331,179 @@ test('WorkspacePlugin mounts with zero kernel privilege and LIFO-disposes all pa
 
   await root.fiber.dispose();
 });
+
+test('WorkspacePlugin synchronizes pre-existing workspace & diagnostics immediately upon activation', async () => {
+  const root = new Context();
+  let listFilesCalls = 0;
+  let queryDiagCalls = 0;
+
+  const existingSnap = {
+    snapshotId: 'snap-preloaded',
+    targetName: 'lint',
+    kind: 'lint',
+    rootDir: '/proj/preloaded',
+    topModule: 'top',
+    paramOverrides: {},
+    filelists: ['/proj/preloaded/top.f'],
+    sourceFiles: ['/proj/preloaded/rtl/top.sv'],
+    externalFiles: [],
+    includeDirs: [],
+    defines: [],
+    libdbPaths: [],
+    constraintPaths: [],
+    policyPaths: [],
+    waiverPaths: [],
+    variables: {},
+    missingVariables: [],
+    diagnostics: [],
+  };
+
+  class PreloadedCommandService extends Service {
+    constructor(ctx) {
+      super(ctx, 'command');
+    }
+    registerCommand() {
+      return () => {};
+    }
+    async executeCommand() {}
+    listCommands() {
+      return [];
+    }
+  }
+  class PreloadedLayoutService extends Service {
+    constructor(ctx) {
+      super(ctx, 'layout');
+    }
+    registerPanelComponent() {
+      return () => {};
+    }
+    openPanel() {
+      return () => {};
+    }
+    closePanel() {}
+    listPanels() {
+      return [];
+    }
+    setVncCrispMode() {}
+    isVncCrispMode() {
+      return false;
+    }
+    exportLayoutJson() {
+      return {};
+    }
+    restoreLayoutJson() {}
+  }
+  class PreloadedWorkspaceService extends Service {
+    constructor(ctx) {
+      super(ctx, 'workspace');
+    }
+    getActiveSnapshot() {
+      return existingSnap;
+    }
+    setActiveSnapshot() {}
+    getTargets() {
+      return [{ name: 'lint', kind: 'lint', topModule: 'top' }];
+    }
+    async openWorkspace() {
+      throw new Error('unused');
+    }
+    async switchTarget() {
+      return existingSnap;
+    }
+    async reload() {
+      return existingSnap;
+    }
+    async updateVariables() {
+      return existingSnap;
+    }
+    async listFiles() {
+      listFilesCalls += 1;
+      return {
+        rootDir: existingSnap.rootDir,
+        tree: [
+          {
+            name: 'rtl',
+            path: '/proj/preloaded/rtl',
+            isDir: true,
+            inFilelist: true,
+            children: [
+              {
+                name: 'top.sv',
+                path: '/proj/preloaded/rtl/top.sv',
+                isDir: false,
+                inFilelist: true,
+              },
+            ],
+          },
+        ],
+        externalFiles: [],
+        filelistCount: 1,
+      };
+    }
+    registerToolchainStatusProvider() {
+      return () => {};
+    }
+    async getAllToolchainStatuses() {
+      return [];
+    }
+  }
+  class PreloadedDiagService extends Service {
+    constructor(ctx) {
+      super(ctx, 'diagnostics');
+    }
+    registerProvider() {
+      return () => {};
+    }
+    listProviders() {
+      return [];
+    }
+    async queryDiagnostics() {
+      queryDiagCalls += 1;
+      return {
+        total: 1,
+        items: [
+          {
+            id: 'pre-1',
+            providerId: 'mock',
+            rule_id: 'R1',
+            rule_name: 'Rule 1',
+            tier: 'L1',
+            severity: 'Error',
+            message: 'pre-existing error',
+            span: createSourceSpan1Based({
+              file: '/proj/preloaded/rtl/top.sv',
+              start_line: 1,
+              start_col: 1,
+              end_line: 1,
+              end_col: 5,
+            }),
+            hier_path: 'top',
+            ast_fingerprint: 'fp',
+            waived_by: null,
+            ref_tags: [],
+            has_quick_fix: false,
+          },
+        ],
+      };
+    }
+    async getRootCauseClusters() {
+      return [];
+    }
+  }
+
+  await root.use(PreloadedCommandService);
+  await root.use(PreloadedLayoutService);
+  await root.use(PreloadedWorkspaceService);
+  await root.use(PreloadedDiagService);
+
+  const fiber = root.use(WorkspacePlugin);
+  await fiber;
+  // Let the initial async syncAll() microtasks settle without any command or bus event.
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(listFilesCalls, 1, 'must synchronize existing workspace file tree on activation');
+  assert.equal(queryDiagCalls, 1, 'must synchronize existing diagnostics on activation');
+
+  await fiber.dispose();
+  await root.fiber.dispose();
+});
