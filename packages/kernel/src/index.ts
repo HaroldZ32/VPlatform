@@ -20,7 +20,11 @@ import {
 
 export { InMemoryHostTransport } from './mockTransport.js';
 export { LayoutKernelService } from './layout.js';
-export { PluginLoaderKernelService, type PluginModuleResolver } from './pluginLoader.js';
+export {
+  PluginLoaderKernelService,
+  extractCordisPluginExport,
+  type PluginModuleResolver,
+} from './pluginLoader.js';
 
 export interface WorkbenchKernelOptions {
   readonly transport: HostTransport;

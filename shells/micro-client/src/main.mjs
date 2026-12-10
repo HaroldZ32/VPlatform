@@ -21,7 +21,9 @@ const __dirname = path.dirname(__filename);
 
 function detectLegacyLinuxOrVnc() {
   if (process.platform !== 'linux') return false;
-  if (process.env.VP_VNC_CRISP === '1' || process.env.VNCDESKTOP) return true;
+  if (process.env.VP_VNC_CRISP === '1' || process.env.VNCDESKTOP || process.env.VP_EXEC_LOADER) {
+    return true;
+  }
   const parts = os.release().split('.');
   const major = Number.parseInt(parts[0] ?? '5', 10);
   const minor = Number.parseInt(parts[1] ?? '0', 10);
@@ -190,7 +192,56 @@ app.whenReady().then(async () => {
     }
   });
 
+  const smokeErrors = [];
+  if (process.env.VP_GUI_SMOKE_TEST === '1') {
+    mainWin.webContents.on('console-message', (ev) => {
+      if (ev?.level === 'error') {
+        smokeErrors.push(String(ev.message ?? ''));
+      }
+    });
+    mainWin.webContents.on('render-process-gone', (_ev, details) => {
+      console.error('VP_GUI_SMOKE_FAIL renderer crashed:', JSON.stringify(details));
+      void bridge.shutdown().finally(() => app.exit(1));
+    });
+  }
+
   await mainWin.loadURL('app://workbench/index.html');
+
+  if (process.env.VP_GUI_SMOKE_TEST === '1') {
+    const expectWorkspace = Boolean(
+      process.env.VP_INITIAL_WORKSPACE || process.env.VPLATFORM_INITIAL_WORKSPACE,
+    );
+    const deadline = Date.now() + 10_000;
+    let state = null;
+    while (Date.now() < deadline) {
+      state = await mainWin.webContents.executeJavaScript(`({
+        title: document.title,
+        ipc: document.getElementById('vp-status-ipc')?.textContent ?? '',
+        plugins: document.getElementById('vp-status-plugins')?.textContent ?? '',
+        vnc: document.getElementById('vp-vnc-toggle')?.textContent ?? '',
+        workspace: document.getElementById('vp-welcome-workspace-status')?.textContent ?? '',
+        pluginList: document.getElementById('vp-welcome-plugin-list')?.textContent ?? '',
+        hasDockview: Boolean(document.querySelector('.dv-dockview')),
+      })`);
+      const ipcReady = state.ipc.includes('tcp_listeners=0');
+      const wsReady = !expectWorkspace || state.workspace.startsWith('Workspace ready:');
+      if (ipcReady && wsReady && state.hasDockview) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    const ok =
+      Boolean(state) &&
+      state.ipc.includes('tcp_listeners=0') &&
+      state.hasDockview &&
+      (!expectWorkspace || state.workspace.startsWith('Workspace ready:')) &&
+      smokeErrors.length === 0;
+    console.log(
+      `${ok ? 'VP_GUI_SMOKE_OK' : 'VP_GUI_SMOKE_FAIL'} ${JSON.stringify({ state, smokeErrors })}`,
+    );
+    await bridge.shutdown();
+    app.exit(ok ? 0 : 1);
+  }
 });
 
 app.on('window-all-closed', async () => {

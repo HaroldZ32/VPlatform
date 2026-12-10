@@ -37,9 +37,12 @@ export class ZeroPortHostBridge {
       args.push('--vp-root', this.vpRoot);
     }
 
+    const childEnv = { ...process.env, ...this.extraEnv };
+    delete childEnv.LD_PRELOAD;
+
     const child = spawn(this.hostBinary, args, {
       stdio: ['pipe', 'pipe', 'inherit', 'pipe', 'pipe'],
-      env: { ...process.env, ...this.extraEnv },
+      env: childEnv,
     });
     this.#child = child;
     this.#binaryIn = child.stdio[3];

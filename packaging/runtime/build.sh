@@ -12,6 +12,7 @@ cd "${REPO_ROOT}"
 
 ASSEMBLE_ARGS=()
 OUT_NAME_OVERRIDE=""
+EMIT_TAR_GZ=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --with-electron|--with-plugin)
@@ -24,14 +25,18 @@ while [[ $# -gt 0 ]]; do
             ;;
         --out-name)
             if [[ $# -lt 2 ]]; then
-                echo "error: --out-name requires a filename (without .tar.zst)" >&2
+                echo "error: --out-name requires a filename (without extension)" >&2
                 exit 2
             fi
             OUT_NAME_OVERRIDE="$2"
             shift 2
             ;;
+        --tar-gz)
+            EMIT_TAR_GZ=1
+            shift
+            ;;
         -h|--help)
-            echo "Usage: $0 [--with-electron <electron-dir>] [--with-plugin <dir-or-.vpext>] [--out-name <name>]" >&2
+            echo "Usage: $0 [--with-electron <electron-dir>] [--with-plugin <dir-or-.vpext>] [--out-name <name>] [--tar-gz]" >&2
             exit 0
             ;;
         *)
@@ -57,7 +62,9 @@ fi
 
 OUT_ROOT="${REPO_ROOT}/packaging/runtime/out"
 BUNDLE_NAME="vplatform-${VERSION}-linux-x86_64"
-RUNTIME_ARCHIVE="${OUT_NAME_OVERRIDE:-${BUNDLE_NAME}}.tar.zst"
+BASE_OUT_NAME="${OUT_NAME_OVERRIDE:-${BUNDLE_NAME}}"
+RUNTIME_ARCHIVE="${BASE_OUT_NAME}.tar.zst"
+RUNTIME_GZ_ARCHIVE="${BASE_OUT_NAME}.tar.gz"
 SDK_DIR_NAME="vplatform-sdk-${VERSION}"
 SDK_ARCHIVE="${SDK_DIR_NAME}.tar.gz"
 
@@ -82,6 +89,19 @@ LC_ALL=C tar \
     -cf - \
     -C "${OUT_ROOT}" "${BUNDLE_NAME}" \
     | zstd -T0 -19 -f -q -o "${OUT_ROOT}/${RUNTIME_ARCHIVE}"
+
+if [[ "${EMIT_TAR_GZ}" -eq 1 ]]; then
+    echo "==> Packing reproducible ${RUNTIME_GZ_ARCHIVE} (for legacy CentOS 7 hosts without zstd)..."
+    LC_ALL=C tar \
+        --sort=name \
+        --mtime="@${SOURCE_DATE_EPOCH}" \
+        --owner=0 \
+        --group=0 \
+        --numeric-owner \
+        -cf - \
+        -C "${OUT_ROOT}" "${BUNDLE_NAME}" \
+        | gzip -n -6 > "${OUT_ROOT}/${RUNTIME_GZ_ARCHIVE}"
+fi
 
 echo "==> Packing reproducible ${SDK_ARCHIVE} (standalone external plugin SDK + vp-plugin CLI)..."
 SDK_STAGE="${OUT_ROOT}/${SDK_DIR_NAME}"
@@ -150,10 +170,17 @@ LC_ALL=C tar \
 rm -rf "${SDK_STAGE}"
 
 echo "==> Generating and verifying SHA256SUMS..."
+SUM_FILES=("${RUNTIME_ARCHIVE}" "${SDK_ARCHIVE}")
+if [[ "${EMIT_TAR_GZ}" -eq 1 ]]; then
+    SUM_FILES=("${RUNTIME_ARCHIVE}" "${RUNTIME_GZ_ARCHIVE}" "${SDK_ARCHIVE}")
+fi
 (
     cd "${OUT_ROOT}"
-    LC_ALL=C sha256sum "${RUNTIME_ARCHIVE}" "${SDK_ARCHIVE}" > SHA256SUMS
+    LC_ALL=C sha256sum "${SUM_FILES[@]}" > SHA256SUMS
     sha256sum -c SHA256SUMS
 )
 
-ls -lh "${OUT_ROOT}/${RUNTIME_ARCHIVE}" "${OUT_ROOT}/${SDK_ARCHIVE}" "${OUT_ROOT}/SHA256SUMS"
+(
+    cd "${OUT_ROOT}"
+    ls -lh "${SUM_FILES[@]}" SHA256SUMS
+)

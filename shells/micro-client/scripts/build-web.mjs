@@ -6,6 +6,7 @@
  * `cordis` Context & Service singleton instance.
  */
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -54,8 +55,18 @@ await esbuild.build({
   outfile: path.join(OUT_WEB, 'bootstrap.mjs'),
 });
 
-// 3. Copy static HTML, styles, and dockview CSS.
-fs.copyFileSync(path.join(SHELL_ROOT, 'web', 'index.html'), path.join(OUT_WEB, 'index.html'));
+// 3. Emit static HTML (with exact CSP SHA-256 hash for inline importmap), styles, and dockview CSS.
+const rawHtml = fs.readFileSync(path.join(SHELL_ROOT, 'web', 'index.html'), 'utf8');
+const importmapMatch = /<script\s+type="importmap">([\s\S]*?)<\/script>/i.exec(rawHtml);
+if (!importmapMatch) {
+  throw new Error('Could not find <script type="importmap"> in web/index.html');
+}
+const importmapHash = `sha256-${crypto.createHash('sha256').update(importmapMatch[1], 'utf8').digest('base64')}`;
+fs.writeFileSync(
+  path.join(OUT_WEB, 'index.html'),
+  rawHtml.replace('__IMPORTMAP_SHA256__', importmapHash),
+  'utf8',
+);
 fs.copyFileSync(path.join(SHELL_ROOT, 'web', 'styles.css'), path.join(OUT_WEB, 'styles.css'));
 
 const dockviewCssCandidates = [
