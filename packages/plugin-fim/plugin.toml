@@ -1,0 +1,23 @@
+schema_version = 1
+
+[plugin]
+id = "vp-plugin-fim"
+name = "Intranet FIM Ghost-Text Completion"
+version = "0.1.0"
+license = "MIT"
+description = "Default-off intranet Fill-In-the-Middle completion plugin over zero-OpenSSL rustls host transport with generation cancellation"
+kind = "builtin"
+
+[engines]
+vplatform = ">=0.1.0, <1.0.0"
+
+[activation]
+events = ["*"]
+
+[services]
+provide = []
+consume = ["transport", "command"]
+
+[web]
+entry = "dist/index.js"
+export_name = "default"

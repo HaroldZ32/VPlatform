@@ -1,0 +1,23 @@
+schema_version = 1
+
+[plugin]
+id = "vp-plugin-search"
+name = "Workspace Search & Verified Replace"
+version = "0.1.0"
+license = "MIT"
+description = "Engine-neutral linear-time RE2 full-project search and pre-write verified atomic replace with CJK 0-offset jump"
+kind = "builtin"
+
+[engines]
+vplatform = ">=0.1.0, <1.0.0"
+
+[activation]
+events = ["*"]
+
+[services]
+provide = []
+consume = ["transport", "layout", "command"]
+
+[web]
+entry = "dist/index.js"
+export_name = "default"
