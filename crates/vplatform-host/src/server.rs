@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use vp_fim::{
@@ -20,13 +20,16 @@ use vp_fim::{
     complete_with_transport,
 };
 use vp_protocol::{
-    BinaryFrame, ExecEnvMode, read_binary_frame, read_jsonrpc_frame, write_binary_frame,
-    write_jsonrpc_frame,
+    BinaryFrame, BinaryFrameHeader, ExecEnvMode, FLAG_END_OF_STREAM, read_binary_frame,
+    read_jsonrpc_frame, write_binary_frame, write_jsonrpc_frame,
 };
 use vp_search::{TreeOptions, replace_in_files, search_tree};
 use vp_vcs::runner::{CommandOutput, CommandRunner, ensure_read_only};
 use vp_vcs::write::{
     WriteError, WriteInvocation, WriteOp, WriteRequest, WriteRunner, ensure_write_allowed,
+};
+use vp_wave::{
+    ExternalBackendSpec, ScopePrefixMap, ValueFormat, ViewportLodRequest, WaveSessionManager,
 };
 use vp_workspace::{Env as WorkspaceEnv, WorkspaceSession};
 
@@ -38,10 +41,13 @@ pub struct HostServer {
     host_version: Version,
     env_snap: HostEnvSnapshot,
     notify_sink: NotifySink,
+    binary_sink: Option<BinarySink>,
     discovery: DiscoveryReport,
     supervisor: DaemonSupervisor,
     tasks: TaskRunner,
     pty: Arc<PtyManager>,
+    wave: WaveSessionManager,
+    next_wave_stream_id: AtomicU32,
     workspace: Option<WorkspaceSession>,
     fim_settings: FimSettings,
     fim_generation: Arc<AtomicU64>,
@@ -69,17 +75,20 @@ impl HostServer {
         let pty = Arc::new(PtyManager::new(
             env_snap.clone(),
             Arc::clone(&notify_sink),
-            binary_sink,
+            binary_sink.clone(),
         ));
         Self {
             vp_root,
             host_version,
             env_snap,
             notify_sink,
+            binary_sink,
             discovery,
             supervisor,
             tasks,
             pty,
+            wave: WaveSessionManager::new(),
+            next_wave_stream_id: AtomicU32::new(20_000),
             workspace: None,
             fim_settings: FimSettings::disabled(),
             fim_generation: Arc::new(AtomicU64::new(0)),
@@ -312,6 +321,48 @@ impl HostServer {
                 let sessions = self.pty.list();
                 (reply_opt(id, Ok(json!({ "sessions": sessions }))), false)
             }
+            "host/wave.registerBackend" => {
+                let res = self.on_wave_register_backend(&params);
+                (reply_opt(id, res), false)
+            }
+            "host/wave.listBackends" => {
+                let backends = self.wave.list_backends();
+                (reply_opt(id, Ok(json!({ "backends": backends }))), false)
+            }
+            "host/wave.open" => {
+                let res = self.on_wave_open(&params);
+                (reply_opt(id, res), false)
+            }
+            "host/wave.listScopes" => {
+                let res = self.on_wave_list_scopes(&params);
+                (reply_opt(id, res), false)
+            }
+            "host/wave.listSignals" => {
+                let res = self.on_wave_list_signals(&params);
+                (reply_opt(id, res), false)
+            }
+            "host/wave.queryValuesAtTime" => {
+                let res = self.on_wave_query_values(&params);
+                (reply_opt(id, res), false)
+            }
+            "host/wave.queryViewportLod" => {
+                let res = self.on_wave_query_viewport_lod(&params);
+                (reply_opt(id, res), false)
+            }
+            "host/wave.close" => {
+                let session_id = params
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let closed = self.wave.close(session_id);
+                (
+                    reply_opt(
+                        id,
+                        Ok(json!({ "session_id": session_id, "closed": closed })),
+                    ),
+                    false,
+                )
+            }
             "host/shutdown" => {
                 self.shutdown();
                 (reply_opt(id, Ok(json!({ "ok": true }))), true)
@@ -323,10 +374,11 @@ impl HostServer {
         }
     }
 
-    /// Gracefully terminates all supervised daemons, PTY sessions, and task process groups.
+    /// Gracefully terminates all supervised daemons, PTY sessions, waveform backends, and task process groups.
     pub fn shutdown(&mut self) {
         self.shutting_down.store(true, Ordering::SeqCst);
         self.fim_generation.fetch_add(1, Ordering::SeqCst);
+        self.wave.close_all();
         self.pty.shutdown_all();
         self.tasks.shutdown_all();
         self.supervisor.shutdown_all();
@@ -1196,6 +1248,250 @@ impl HostServer {
         self.pty.resize(pty_id, cols, rows)?;
         Ok(json!({ "ok": true, "cols": cols, "rows": rows }))
     }
+
+    fn on_wave_register_backend(&mut self, params: &Value) -> Result<Value, (i32, String)> {
+        let spec: ExternalBackendSpec = serde_json::from_value(params.clone()).map_err(|e| {
+            (
+                -32602,
+                format!("invalid host/wave.registerBackend params: {e}"),
+            )
+        })?;
+        let id = spec.id.clone();
+        self.wave
+            .register_backend(spec)
+            .map_err(|e| (-32602, e.to_string()))?;
+        Ok(json!({ "ok": true, "id": id }))
+    }
+
+    fn on_wave_open(&mut self, params: &Value) -> Result<Value, (i32, String)> {
+        let raw_path = params
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (-32602, "missing 'path'".to_string()))?;
+        let mut path = resolve_file_uri_or_path(raw_path)?;
+        if path.is_relative()
+            && let Some(ws) = &self.workspace
+        {
+            path = Path::new(&ws.active_snapshot().root_dir).join(path);
+        }
+        let backend_id = params.get("backend_id").and_then(Value::as_str);
+        let env_snap = self.env_snap.clone();
+        let summary = self
+            .wave
+            .open_with_command(&path, backend_id, |spec| {
+                env_snap.build_command(
+                    Path::new(&spec.command),
+                    &spec.args,
+                    spec.env_mode,
+                    None,
+                    &spec.extra_env,
+                )
+            })
+            .map_err(|e| (-32000, e.to_string()))?;
+        serde_json::to_value(summary)
+            .map_err(|e| (-32000, format!("failed to serialize wave summary: {e}")))
+    }
+
+    fn on_wave_list_scopes(&mut self, params: &Value) -> Result<Value, (i32, String)> {
+        let session_id = params
+            .get("session_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (-32602, "missing 'session_id'".to_string()))?;
+        let parent_path = params.get("parent_path").and_then(Value::as_str);
+        let scopes = self
+            .wave
+            .list_scopes(session_id, parent_path)
+            .map_err(|e| (-32000, e.to_string()))?;
+        Ok(json!({ "scopes": scopes }))
+    }
+
+    fn on_wave_list_signals(&mut self, params: &Value) -> Result<Value, (i32, String)> {
+        let session_id = params
+            .get("session_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (-32602, "missing 'session_id'".to_string()))?;
+        let scope_path = params.get("scope_path").and_then(Value::as_str);
+        let filter = params.get("filter").and_then(Value::as_str);
+        let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let limit = params
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(200)
+            .clamp(1, 5000) as usize;
+        let (total, signals) = self
+            .wave
+            .list_signals(session_id, scope_path, filter, offset, limit)
+            .map_err(|e| (-32000, e.to_string()))?;
+        Ok(json!({ "total": total, "signals": signals }))
+    }
+
+    fn on_wave_query_values(&mut self, params: &Value) -> Result<Value, (i32, String)> {
+        let session_id = params
+            .get("session_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (-32602, "missing 'session_id'".to_string()))?;
+        let paths: Vec<String> = params
+            .get("paths")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .ok_or_else(|| (-32602, "missing 'paths' array".to_string()))?;
+        let time_ps = parse_u64_flexible(params.get("time_ps"), "time_ps")?;
+        let scope_map: Option<ScopePrefixMap> = params
+            .get("scope_map")
+            .filter(|v| !v.is_null())
+            .map(|v| {
+                serde_json::from_value(v.clone())
+                    .map_err(|e| (-32602, format!("invalid 'scope_map': {e}")))
+            })
+            .transpose()?;
+        let format: ValueFormat = params
+            .get("format")
+            .filter(|v| !v.is_null())
+            .map(|v| {
+                serde_json::from_value(v.clone())
+                    .map_err(|e| (-32602, format!("invalid 'format': {e}")))
+            })
+            .transpose()?
+            .unwrap_or_default();
+
+        let values = self
+            .wave
+            .query_values_at_time(session_id, &paths, time_ps, scope_map.as_ref(), format)
+            .map_err(|e| (-32000, e.to_string()))?;
+        Ok(json!({
+            "session_id": session_id,
+            "time_ps": time_ps,
+            "values": values,
+        }))
+    }
+
+    fn on_wave_query_viewport_lod(&mut self, params: &Value) -> Result<Value, (i32, String)> {
+        let session_id = params
+            .get("session_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (-32602, "missing 'session_id'".to_string()))?;
+        let paths: Vec<String> = params
+            .get("paths")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .ok_or_else(|| (-32602, "missing 'paths' array".to_string()))?;
+        let start_time_ps = parse_u64_flexible(params.get("start_time_ps"), "start_time_ps")?;
+        let end_time_ps = parse_u64_flexible(params.get("end_time_ps"), "end_time_ps")?;
+        if end_time_ps < start_time_ps {
+            return Err((-32602, "end_time_ps must be >= start_time_ps".to_string()));
+        }
+        let pixel_width = params
+            .get("pixel_width")
+            .and_then(Value::as_u64)
+            .unwrap_or(512)
+            .clamp(1, 4096) as u32;
+        let scope_map: Option<ScopePrefixMap> = params
+            .get("scope_map")
+            .filter(|v| !v.is_null())
+            .map(|v| {
+                serde_json::from_value(v.clone())
+                    .map_err(|e| (-32602, format!("invalid 'scope_map': {e}")))
+            })
+            .transpose()?;
+        let format: ValueFormat = params
+            .get("format")
+            .filter(|v| !v.is_null())
+            .map(|v| {
+                serde_json::from_value(v.clone())
+                    .map_err(|e| (-32602, format!("invalid 'format': {e}")))
+            })
+            .transpose()?
+            .unwrap_or_default();
+
+        let stream_id = match params.get("stream_id").and_then(Value::as_u64) {
+            Some(requested) => {
+                let id = u32::try_from(requested)
+                    .map_err(|_| (-32602, "stream_id out of u32 range".to_string()))?;
+                if id < 20_000 {
+                    return Err((
+                        -32602,
+                        "waveform stream_id must be >= 20000 (0..19999 reserved for echo/task/pty)"
+                            .to_string(),
+                    ));
+                }
+                id
+            }
+            None => self.next_wave_stream_id.fetch_add(1, Ordering::SeqCst),
+        };
+        let include_inline_bytes = params
+            .get("include_inline_bytes")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let req = ViewportLodRequest {
+            paths,
+            start_time_ps,
+            end_time_ps,
+            pixel_width,
+            scope_map,
+            format,
+        };
+        let (frame, bytes) = self
+            .wave
+            .query_viewport_lod(session_id, &req)
+            .map_err(|e| (-32000, e.to_string()))?;
+
+        let delivered_via_binary_pipe = if let Some(sink) = &self.binary_sink {
+            sink(BinaryFrame {
+                header: BinaryFrameHeader {
+                    stream_id,
+                    flags: FLAG_END_OF_STREAM,
+                    payload_len: u32::try_from(bytes.len()).unwrap_or(0),
+                },
+                payload: bytes.clone(),
+            });
+            true
+        } else {
+            false
+        };
+
+        let mut res = json!({
+            "session_id": session_id,
+            "stream_id": stream_id,
+            "delivered_via_binary_pipe": delivered_via_binary_pipe,
+            "byte_len": bytes.len(),
+            "signal_count": frame.tracks.len(),
+            "bucket_count": frame.bucket_count,
+            "start_time_ps": frame.start_time_ps,
+            "end_time_ps": frame.end_time_ps,
+        });
+        if include_inline_bytes {
+            res["payload_bytes"] = json!(bytes);
+        }
+        Ok(res)
+    }
+}
+
+fn parse_u64_flexible(val: Option<&Value>, field: &str) -> Result<u64, (i32, String)> {
+    let v = val.ok_or_else(|| (-32602, format!("missing '{field}'")))?;
+    if let Some(n) = v.as_u64() {
+        return Ok(n);
+    }
+    if let Some(s) = v.as_str() {
+        return s.trim().parse::<u64>().map_err(|_| {
+            (
+                -32602,
+                format!("invalid unsigned integer for '{field}': '{s}'"),
+            )
+        });
+    }
+    Err((
+        -32602,
+        format!("invalid '{field}': expected u64 or decimal string"),
+    ))
 }
 
 /// Runs VCS commands strictly inside `HostCleanEnv` so host `git`/`svn` never see bundled glibc.
