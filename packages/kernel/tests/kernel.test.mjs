@@ -243,3 +243,69 @@ test('Cordis kernel mounts external plugin, wires all neutral services, and LIFO
 
   await ctx.fiber.dispose();
 });
+
+test('DiagnosticKernelService paginates accurately across multiple diagnostic providers', async () => {
+  const ctx = await createWorkbenchKernel({ transport: new InMemoryHostTransport() });
+
+  const makeItems = (providerId, count) =>
+    Array.from({ length: count }, (_, i) => ({
+      id: `${providerId}-${i}`,
+      providerId,
+      rule_id: 'R1',
+      rule_name: 'Rule 1',
+      tier: 'L2',
+      severity: 'Warning',
+      message: `msg ${i}`,
+      span: createSourceSpan1Based({
+        file: '/proj/a.sv',
+        start_line: i + 1,
+        start_col: 1,
+        end_line: i + 1,
+        end_col: 2,
+      }),
+      hier_path: 'top.u_a',
+      ast_fingerprint: `fp-${providerId}-${i}`,
+      ref_tags: [],
+      has_quick_fix: false,
+    }));
+
+  const itemsA = makeItems('engine-a', 60);
+  const itemsB = makeItems('engine-b', 60);
+  const itemsC = makeItems('engine-c', 30);
+
+  for (const [id, data] of [
+    ['engine-a', itemsA],
+    ['engine-b', itemsB],
+    ['engine-c', itemsC],
+  ]) {
+    ctx.diagnostics.registerProvider({
+      id,
+      displayName: id,
+      getDiagnostics: async (q) => ({
+        total: data.length,
+        revision: 1,
+        items: data.slice(q.offset, q.offset + q.limit),
+      }),
+    });
+  }
+
+  // Straddling boundary between engine-a [50..60) and engine-b [0..10).
+  const page1 = await ctx.diagnostics.queryDiagnostics({ offset: 50, limit: 20 });
+  assert.equal(page1.total, 150);
+  assert.equal(page1.items.length, 20);
+  assert.equal(page1.items[0].id, 'engine-a-50');
+  assert.equal(page1.items[9].id, 'engine-a-59');
+  assert.equal(page1.items[10].id, 'engine-b-0');
+  assert.equal(page1.items[19].id, 'engine-b-9');
+
+  // Deep into engine-b and engine-c.
+  const page2 = await ctx.diagnostics.queryDiagnostics({ offset: 115, limit: 15 });
+  assert.equal(page2.total, 150);
+  assert.equal(page2.items.length, 15);
+  assert.equal(page2.items[0].id, 'engine-b-55');
+  assert.equal(page2.items[4].id, 'engine-b-59');
+  assert.equal(page2.items[5].id, 'engine-c-0');
+  assert.equal(page2.items[14].id, 'engine-c-9');
+
+  await ctx.fiber.dispose();
+});

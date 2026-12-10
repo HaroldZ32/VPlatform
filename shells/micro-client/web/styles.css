@@ -66,6 +66,45 @@ body,
   cursor: pointer;
 }
 
+/* ChipInsight virtualized viewport & panels */
+.vp-ci-findings {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  gap: 6px;
+}
+
+.vp-ci-toolbar,
+.vp-ci-clusters,
+.vp-ci-quick-waive-slot {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.vp-ci-viewport {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  position: relative;
+  border: 1px solid var(--vp-border);
+}
+
+.vp-ci-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 8px;
+  white-space: nowrap;
+  overflow: hidden;
+  border-bottom: 1px solid var(--vp-border);
+  cursor: pointer;
+}
+
 /* VNC Crisp Mode: eliminate animations, transitions, and blur filters to slash VNC bandwidth */
 .vp-vnc-crisp,
 .vp-vnc-crisp * {

@@ -1,5 +1,6 @@
 import type { DiscoveredPluginRecord, HostTransport } from '@vplatform/contracts';
 import { InMemoryHostTransport, createWorkbenchKernel } from '@vplatform/kernel';
+import ChipInsightPlugin from '@vplatform/plugin-chipinsight';
 import VEditEditorService from '@vplatform/plugin-vedit';
 import WorkspacePlugin from '@vplatform/plugin-workspace';
 
@@ -31,6 +32,7 @@ async function main(): Promise<void> {
 
   await ctx.use(WorkspacePlugin);
   await ctx.use(VEditEditorService);
+  await ctx.use(ChipInsightPlugin);
 
   const updateVncLabel = () => {
     if (vncBtn) {
