@@ -15,6 +15,7 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 vp-protocol = { version = "0.1.0", path = "../vp-protocol" }
+vp-workspace = { version = "0.1.0", path = "../vp-workspace" }
 
 [dev-dependencies]
 tempfile.workspace = true
