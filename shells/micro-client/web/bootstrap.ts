@@ -1,5 +1,6 @@
 import type { DiscoveredPluginRecord, HostTransport } from '@vplatform/contracts';
 import { InMemoryHostTransport, createWorkbenchKernel } from '@vplatform/kernel';
+import AiFixerPlugin from '@vplatform/plugin-ai-fixer';
 import ChipInsightPlugin from '@vplatform/plugin-chipinsight';
 import FimPlugin from '@vplatform/plugin-fim';
 import SchematicPlugin from '@vplatform/plugin-schematic';
@@ -43,6 +44,7 @@ async function main(): Promise<void> {
   await ctx.use(VcsPlugin, { openPanelOnStart: true });
   await ctx.use(TerminalPlugin, { openPanelOnStart: true });
   await ctx.use(FimPlugin);
+  await ctx.use(AiFixerPlugin);
 
   const updateVncLabel = () => {
     if (vncBtn) {

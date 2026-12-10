@@ -7,6 +7,7 @@ import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createSourceSpan1Based } from '@vplatform/contracts';
 import { createWorkbenchKernel } from '@vplatform/kernel';
+import AiFixerPlugin from '@vplatform/plugin-ai-fixer';
 import ChipInsightPlugin from '@vplatform/plugin-chipinsight';
 import FimPlugin from '@vplatform/plugin-fim';
 import SchematicPlugin from '@vplatform/plugin-schematic';
@@ -1189,6 +1190,247 @@ test('M2-T2 E2E: Graph-RCA folding in ChipInsight + .libdb/constraint hot-reload
       assert.equal(ping.tcp_listeners, 0);
 
       await Promise.all([wsFiber.dispose(), ciFiber.dispose(), schFiber.dispose()]);
+      await ctx.fiber.dispose();
+    } finally {
+      await bridge.shutdown();
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('M2-T3 Full-Stack Zero-Port E2E: plugin-ai-fixer sandbox patch verification, VEdit Diff badge approval, and zero-port MCP bridge', async () => {
+  const hostBin = path.join(REPO_ROOT, 'target/release/vplatform-host');
+  assert.ok(fs.existsSync(hostBin), `Expected release binary at ${hostBin}`);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vp-m2-t3-ai-fixer-e2e-'));
+  try {
+    const rtlDir = path.join(tmp, 'rtl');
+    fs.mkdirSync(rtlDir, { recursive: true });
+    const rtlFile = path.join(rtlDir, 'alu_ctrl.sv');
+    const latchSource = [
+      'module alu_ctrl(',
+      '  input  logic en,',
+      '  input  logic [7:0] a,',
+      '  output logic [7:0] y',
+      ');',
+      '  always_comb begin',
+      '    if (en) begin',
+      '      y = a;',
+      '    end',
+      '  end',
+      'endmodule',
+      '',
+    ].join('\n');
+    fs.writeFileSync(rtlFile, latchSource);
+    fs.writeFileSync(path.join(tmp, 'rtl.f'), 'rtl/alu_ctrl.sv\n');
+    fs.writeFileSync(
+      path.join(tmp, 'vplatform.toml'),
+      [
+        '[project]',
+        'name = "m2_t3_ai_fixer_demo"',
+        'top_module = "alu_ctrl"',
+        'filelists = ["rtl.f"]',
+      ].join('\n'),
+    );
+
+    const bridge = new ZeroPortHostBridge({
+      hostBinary: hostBin,
+      env: { ...process.env, VPLATFORM_DISABLE_AUTO_DISCOVERY: '1' },
+    });
+    bridge.start();
+
+    try {
+      const ctx = await createWorkbenchKernel({
+        transport: wrapBridgeAsHostTransport(bridge),
+        vncCrisp: true,
+      });
+      const receivedPreviews = [];
+      let nextDecision = 'accepted';
+
+      const wsFiber = ctx.use(WorkspacePlugin, { openPanelsOnStart: false });
+      const edFiber = ctx.use(VEditEditorService, {
+        openPanelsOnStart: false,
+        diffReviewer: async (req) => {
+          receivedPreviews.push(req);
+          return nextDecision;
+        },
+      });
+      const schFiber = ctx.use(SchematicPlugin, {
+        scheduleFrame: (cb) => {
+          cb();
+          return () => {};
+        },
+      });
+      const aiFiber = ctx.use(AiFixerPlugin, { openPanelOnStart: false });
+      await Promise.all([wsFiber, edFiber, schFiber, aiFiber]);
+
+      const finding = {
+        id: 'diag-latch-e2e-1',
+        providerId: 'synth-lint-e2e',
+        rule_id: 'RTL-LATCH-01',
+        rule_name: 'Inferred Latch',
+        tier: 'L2',
+        severity: 'Error',
+        message: "Signal 'y' infers a latch in always_comb",
+        span: createSourceSpan1Based({
+          file: rtlFile,
+          start_line: 8,
+          start_col: 7,
+          end_line: 8,
+          end_col: 13,
+        }),
+        hier_path: 'alu_ctrl.y',
+        signal: 'y',
+        cluster_id: 'RCA-LATCH-E2E',
+        ast_fingerprint: 'fp-latch-e2e',
+        ref_tags: [],
+        has_quick_fix: true,
+      };
+
+      ctx.diagnostics.registerProvider({
+        id: 'synth-lint-e2e',
+        getDiagnostics: async (q) => ({
+          total: 1,
+          revision: 1,
+          items: [finding].slice(q.offset, q.offset + q.limit),
+        }),
+        getRootCauseClusters: async () => [
+          {
+            providerId: 'synth-lint-e2e',
+            cluster_id: 'RCA-LATCH-E2E',
+            root_diagnostic_id: finding.id,
+            summary: 'Missing default assignment on y infers a latch',
+            derived_count: 1,
+            affected_hier_paths: ['alu_ctrl.y'],
+          },
+        ],
+      });
+
+      ctx.schematic.registerDataProvider({
+        id: 'synth-lint-e2e',
+        getConeForDiagnostic: async (diagId) => ({
+          providerId: 'synth-lint-e2e',
+          revision: 1,
+          diagnostic_id: diagId,
+          rule_id: 'RTL-LATCH-01',
+          nodes: [
+            { id: 'u_en', kind: 'port_in', label: 'en', hier_path: 'alu_ctrl.en' },
+            { id: 'u_y', kind: 'latch', label: 'y_latch', hier_path: 'alu_ctrl.y', highlight: 'root_cause' },
+          ],
+          edges: [{ id: 'e_en_y', from: 'u_en', to: 'u_y', signal: 'en', width: 1 }],
+        }),
+      });
+
+      ctx.ai.registerPatchSandboxVerifier({
+        id: 'synth-lint-e2e',
+        displayName: 'Neutral RTL Sandbox',
+        languageIds: ['systemverilog', 'verilog'],
+        verifyPatch: async ({ proposedText, targetRuleIds }) => {
+          const hasSyntaxErr = proposedText.includes('BROKEN_SYNTAX');
+          const resolvedLatch = proposedText.includes("y = '0;");
+          return {
+            verifierId: 'synth-lint-e2e',
+            verifierName: 'Neutral RTL Sandbox',
+            revision: 3,
+            passed: !hasSyntaxErr && resolvedLatch,
+            resolvedRuleIds: !hasSyntaxErr && resolvedLatch ? (targetRuleIds ?? []) : [],
+            newErrorCount: hasSyntaxErr ? 1 : 0,
+          };
+        },
+      });
+
+      await ctx.command.executeCommand('workspace.open', tmp);
+
+      // 1. Failing patch is blocked in memory; zero preview calls & disk file untouched.
+      const blocked = await ctx.command.executeCommand('aiFixer.proposeFix', finding.id, {
+        proposedText: 'BROKEN_SYNTAX module alu_ctrl;',
+      });
+      assert.equal(blocked.status, 'verification-failed');
+      assert.equal(blocked.verificationBadge?.passed, false);
+      assert.equal(blocked.verificationBadge?.newErrorCount, 1);
+      assert.equal(receivedPreviews.length, 0);
+      assert.equal(fs.readFileSync(rtlFile, 'utf8'), latchSource);
+
+      // 2. Deterministic candidate passes sandbox verification, passes PatchVerificationBadge
+      // to VEdit Diff modal, updates live VEdit buffer on approval, and saves atomically to disk.
+      nextDecision = 'accepted';
+      const applied = await ctx.command.executeCommand('aiFixer.proposeFix', finding.id);
+      assert.equal(applied.status, 'applied');
+      assert.equal(applied.coneNodeCount, 2);
+      assert.equal(applied.coneEdgeCount, 1);
+      assert.equal(applied.cluster?.cluster_id, 'RCA-LATCH-E2E');
+      assert.equal(receivedPreviews.length, 1);
+      assert.equal(receivedPreviews[0].verificationBadge?.passed, true);
+      assert.equal(receivedPreviews[0].verificationBadge?.newErrorCount, 0);
+      assert.deepEqual(receivedPreviews[0].verificationBadge?.resolvedRuleIds, ['RTL-LATCH-01']);
+
+      const liveText = ctx.editor.getDocumentText(`file://${rtlFile}`);
+      assert.ok(liveText?.includes("y = '0;"), 'accepted fix must update live VEdit buffer');
+      await ctx.editor.saveDocument(`file://${rtlFile}`);
+      const savedText = fs.readFileSync(rtlFile, 'utf8');
+      assert.ok(savedText.includes("y = '0;"), 'saved RTL file must persist verified fix');
+
+      // 3. Zero-port MCP Bridge exposes all 6 tools and executes diagnostics, cone, snapshot & verifier calls.
+      const mcpList = await ctx.command.executeCommand('aiFixer.mcpHandleRequest', {
+        jsonrpc: '2.0',
+        id: 'mcp-1',
+        method: 'tools/list',
+      });
+      assert.equal(mcpList.result.tools.length, 6);
+
+      const mcpCone = await ctx.command.executeCommand('aiFixer.mcpHandleRequest', {
+        jsonrpc: '2.0',
+        id: 'mcp-2',
+        method: 'tools/call',
+        params: {
+          name: 'vplatform_get_logic_cone',
+          arguments: { diagnostic_id: finding.id },
+        },
+      });
+      assert.equal(mcpCone.result.isError, false);
+      const parsedCone = JSON.parse(mcpCone.result.content[0].text);
+      assert.equal(parsedCone.nodes.length, 2);
+
+      const mcpSnap = await ctx.command.executeCommand('aiFixer.mcpHandleRequest', {
+        jsonrpc: '2.0',
+        id: 'mcp-3',
+        method: 'tools/call',
+        params: { name: 'vplatform_workspace_snapshot', arguments: {} },
+      });
+      assert.equal(mcpSnap.result.isError, false);
+      const parsedSnap = JSON.parse(mcpSnap.result.content[0].text);
+      assert.equal(parsedSnap.active, true);
+      assert.equal(parsedSnap.snapshot.topModule, 'alu_ctrl');
+
+      const mcpVerify = await ctx.command.executeCommand('aiFixer.mcpHandleRequest', {
+        jsonrpc: '2.0',
+        id: 'mcp-4',
+        method: 'tools/call',
+        params: {
+          name: 'vplatform_verify_candidate_patch',
+          arguments: {
+            uri: `file://${rtlFile}`,
+            proposed_text: savedText,
+            target_rule_ids: ['RTL-LATCH-01'],
+          },
+        },
+      });
+      assert.equal(mcpVerify.result.isError, false);
+      const parsedVerify = JSON.parse(mcpVerify.result.content[0].text);
+      assert.equal(parsedVerify.verificationBadge.passed, true);
+      assert.equal(parsedVerify.verificationBadge.newErrorCount, 0);
+
+      const ping = await bridge.request('host/ping', {});
+      assert.equal(ping.tcp_listeners, 0);
+
+      // 4. Clean LIFO unmount leaves 0 aiFixer.* commands.
+      await aiFiber.dispose();
+      assert.equal(
+        ctx.command.listCommands().filter((c) => c.id.startsWith('aiFixer.')).length,
+        0,
+      );
+      await Promise.all([schFiber.dispose(), edFiber.dispose(), wsFiber.dispose()]);
       await ctx.fiber.dispose();
     } finally {
       await bridge.shutdown();
