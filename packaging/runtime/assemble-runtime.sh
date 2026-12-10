@@ -430,8 +430,10 @@ if [[ -n "${ELECTRON_BIN}" && -x "${ELECTRON_BIN}" ]]; then
         export VP_EXEC_LOADER="${ELECTRON_DIR}/ld-linux-x86-64.so.2"
         export VP_EXEC_LIBPATH="${ELECTRON_LIBPATH}"
         export VP_EXEC_ELECTRON="${ELECTRON_BIN}"
+        # Use bare SONAME in LD_PRELOAD so glibc resolves libvp_exec_shim.so via --library-path
+        # even when VP_ROOT contains whitespace (glibc splits LD_PRELOAD on whitespace).
         exec env -u LD_LIBRARY_PATH \
-            LD_PRELOAD="${ELECTRON_DIR}/libvp_exec_shim.so" \
+            LD_PRELOAD="libvp_exec_shim.so" \
             "${VP_EXEC_LOADER}" --library-path "${VP_EXEC_LIBPATH}" \
             "${VP_EXEC_ELECTRON}" \
             --no-sandbox --no-zygote --disable-gpu --disable-dev-shm-usage --disable-crash-reporter \
