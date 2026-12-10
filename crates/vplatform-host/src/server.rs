@@ -185,6 +185,18 @@ impl HostServer {
                 let res = self.on_workspace_list_files(&params);
                 (reply_opt(id, res), false)
             }
+            "host/fs.readText" => {
+                let res = self.on_fs_read_text(&params);
+                (reply_opt(id, res), false)
+            }
+            "host/fs.writeText" => {
+                let res = self.on_fs_write_text(&params);
+                (reply_opt(id, res), false)
+            }
+            "host/tool.resolve" => {
+                let res = self.on_tool_resolve(&params);
+                (reply_opt(id, res), false)
+            }
             "host/shutdown" => {
                 self.shutdown();
                 (reply_opt(id, Ok(json!({ "ok": true }))), true)
@@ -405,6 +417,212 @@ impl HostServer {
         serde_json::to_value(&listing)
             .map_err(|e| (-32000, format!("failed to serialize workspace files: {e}")))
     }
+
+    fn on_fs_read_text(&self, params: &Value) -> Result<Value, (i32, String)> {
+        const MAX_TEXT_FILE_BYTES: u64 = 64 * 1024 * 1024;
+        let raw_path = params
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (-32602, "missing 'path' parameter".to_string()))?;
+        let path = resolve_file_uri_or_path(raw_path)?;
+        let meta = std::fs::metadata(&path)
+            .map_err(|e| (-32043, format!("cannot stat '{}': {e}", path.display())))?;
+        if !meta.is_file() {
+            return Err((-32043, format!("not a regular file: '{}'", path.display())));
+        }
+        if meta.len() > MAX_TEXT_FILE_BYTES {
+            return Err((
+                -32044,
+                format!(
+                    "file '{}' exceeds 64 MiB text buffer limit ({} bytes)",
+                    path.display(),
+                    meta.len()
+                ),
+            ));
+        }
+        let text = std::fs::read_to_string(&path).map_err(|e| {
+            (
+                -32045,
+                format!("failed to read UTF-8 file '{}': {e}", path.display()),
+            )
+        })?;
+        let canon = std::fs::canonicalize(&path).unwrap_or(path);
+        let line_count = text.lines().count().max(1);
+        let bytes = text.len();
+        let path_str = canon.to_string_lossy().into_owned();
+        Ok(json!({
+            "path": path_str,
+            "uri": format!("file://{path_str}"),
+            "text": text,
+            "bytes": bytes,
+            "lineCount": line_count,
+        }))
+    }
+
+    fn on_fs_write_text(&self, params: &Value) -> Result<Value, (i32, String)> {
+        let raw_path = params
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (-32602, "missing 'path' parameter".to_string()))?;
+        let text = params
+            .get("text")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (-32602, "missing 'text' parameter".to_string()))?;
+        let path = resolve_file_uri_or_path(raw_path)?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if !parent.is_dir() {
+            return Err((
+                -32046,
+                format!("parent directory does not exist: '{}'", parent.display()),
+            ));
+        }
+        // Atomic write via sibling temp file + rename so crashes never truncate source files.
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("buffer");
+        let tmp_path = parent.join(format!(".{file_name}.vplatform-tmp-{}", std::process::id()));
+        std::fs::write(&tmp_path, text.as_bytes()).map_err(|e| {
+            (
+                -32047,
+                format!("failed to write temp file '{}': {e}", tmp_path.display()),
+            )
+        })?;
+        if let Err(err) = std::fs::rename(&tmp_path, &path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err((
+                -32047,
+                format!("failed to commit atomic save '{}': {err}", path.display()),
+            ));
+        }
+        let canon = std::fs::canonicalize(&path).unwrap_or(path);
+        let path_str = canon.to_string_lossy().into_owned();
+        Ok(json!({
+            "ok": true,
+            "path": path_str,
+            "uri": format!("file://{path_str}"),
+            "bytes": text.len(),
+        }))
+    }
+
+    fn on_tool_resolve(&self, params: &Value) -> Result<Value, (i32, String)> {
+        let explicit_path = params.get("explicit_path").and_then(Value::as_str);
+        let env_var = params.get("env_var").and_then(Value::as_str);
+        let plugin_id = params.get("plugin_id").and_then(Value::as_str);
+        let bundled_relpath = params.get("bundled_relpath").and_then(Value::as_str);
+        let path_name = params.get("path_name").and_then(Value::as_str);
+
+        // Unified resolution precedence:
+        // explicit > platform-bundled > plugin-pack > local-checkout > host-path > env
+        if let Some(exp) = explicit_path.filter(|s| !s.trim().is_empty()) {
+            let p = PathBuf::from(exp);
+            if p.is_file() {
+                return Ok(tool_found("explicit", &p, "Resolved from explicit setting"));
+            }
+        }
+
+        if let Some(rel) = bundled_relpath.filter(|s| !s.trim().is_empty()) {
+            if let Some(pid) = plugin_id
+                && let Some(plugin) = self.discovery.active.iter().find(|p| p.id == pid)
+            {
+                let candidate = plugin.root_dir.join(rel);
+                if candidate.is_file() {
+                    return Ok(tool_found(
+                        "platform-bundled",
+                        &candidate,
+                        "Resolved from plugin bundle directory",
+                    ));
+                }
+            }
+            if let Some(vp_root) = &self.vp_root {
+                if let Some(pid) = plugin_id {
+                    let pack = vp_root.join("tools").join("packs").join(pid).join(rel);
+                    if pack.is_file() {
+                        return Ok(tool_found(
+                            "plugin-pack",
+                            &pack,
+                            "Resolved from offline plugin pack",
+                        ));
+                    }
+                }
+                let root_candidate = vp_root.join(rel);
+                if root_candidate.is_file() {
+                    return Ok(tool_found(
+                        "platform-bundled",
+                        &root_candidate,
+                        "Resolved from platform bundle root",
+                    ));
+                }
+            }
+        }
+
+        if let Some(bin_name) = path_name.filter(|s| !s.trim().is_empty())
+            && let Some(found) = find_on_path(bin_name)
+        {
+            return Ok(tool_found("host-path", &found, "Resolved from host PATH"));
+        }
+
+        if let Some(var_name) = env_var.filter(|s| !s.trim().is_empty())
+            && let Ok(val) = std::env::var(var_name)
+        {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed);
+                if p.is_file() {
+                    return Ok(tool_found(
+                        "env",
+                        &p,
+                        &format!("Resolved from environment variable {var_name}"),
+                    ));
+                }
+            }
+        }
+
+        Ok(json!({
+            "available": false,
+            "source": "missing",
+            "resolved_path": null,
+            "note": "Optional tool binary not found in explicit, bundled, pack, PATH, or env locations",
+        }))
+    }
+}
+
+fn resolve_file_uri_or_path(raw: &str) -> Result<PathBuf, (i32, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err((-32602, "file path must not be empty".to_string()));
+    }
+    if let Some(rest) = trimmed.strip_prefix("file://") {
+        Ok(PathBuf::from(rest))
+    } else if trimmed.contains("://") {
+        Err((-32602, format!("unsupported URI scheme: {trimmed}")))
+    } else {
+        Ok(PathBuf::from(trimmed))
+    }
+}
+
+fn tool_found(source: &str, path: &Path, note: &str) -> Value {
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    json!({
+        "available": true,
+        "source": source,
+        "resolved_path": canon.to_string_lossy(),
+        "note": note,
+    })
+}
+
+fn find_on_path(bin_name: &str) -> Option<PathBuf> {
+    let path_env = std::env::var_os("VP_ORIG_PATH").or_else(|| std::env::var_os("PATH"))?;
+    for dir in std::env::split_paths(&path_env) {
+        let candidate = dir.join(bin_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 /// Runs the blocking control-plane JSON-RPC loop and optional binary echo/stream listener.
