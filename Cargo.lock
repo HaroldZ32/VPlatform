@@ -292,6 +292,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "vp-workspace"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "toml",
+]
+
+[[package]]
 name = "vplatform-host"
 version = "0.1.0"
 dependencies = [
@@ -302,6 +313,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "vp-protocol",
+ "vp-workspace",
 ]
 
 [[package]]
