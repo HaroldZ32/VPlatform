@@ -1,0 +1,23 @@
+schema_version = 1
+
+[plugin]
+id = "vp-plugin-chipinsight"
+name = "ChipInsight Diagnostics, Hierarchy & Waiver Workbench"
+version = "0.1.0"
+license = "MIT"
+description = "Engine-neutral virtualized diagnostics board (100k+ findings at 60fps), module hierarchy tree, object-level waiver CRUD/promote/stale audit, and SARIF 2.1.0 exporter"
+kind = "builtin"
+
+[engines]
+vplatform = ">=0.1.0, <1.0.0"
+
+[activation]
+events = ["*"]
+
+[services]
+provide = []
+consume = ["diagnostics", "waiver", "hierarchy", "layout", "command"]
+
+[web]
+entry = "dist/index.js"
+export_name = "default"

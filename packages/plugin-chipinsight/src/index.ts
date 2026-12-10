@@ -1,0 +1,877 @@
+import { Context } from 'cordis';
+import type {
+  ActiveInstanceContext,
+  EvaluatedDiagnostic,
+  HierarchyNodeSummary,
+  RootCauseCluster,
+  WaiverEntry,
+} from '@vplatform/contracts';
+import {
+  buildHierarchyTree,
+  type HierarchyTreeNodeView,
+} from './hierarchyModel.js';
+import {
+  renderFindingsPanel,
+  renderHierarchyPanel,
+  renderWaiversPanel,
+} from './renderer.js';
+import { buildSarif210Report, type Sarif210Log } from './sarif.js';
+import {
+  VirtualDiagnosticStore,
+  computeVirtualWindow,
+  type DiagnosticFilterState,
+  type VirtualWindow,
+} from './virtualTable.js';
+
+export { buildHierarchyTree, type HierarchyTreeNodeView } from './hierarchyModel.js';
+export {
+  renderFindingsPanel,
+  renderHierarchyPanel,
+  renderWaiversPanel,
+} from './renderer.js';
+export { buildSarif210Report, type Sarif210Log } from './sarif.js';
+export {
+  DEFAULT_DIAGNOSTIC_FILTER,
+  VirtualDiagnosticStore,
+  computeVirtualWindow,
+  type DiagnosticFilterState,
+  type VirtualWindow,
+} from './virtualTable.js';
+
+export const name = 'vp-plugin-chipinsight';
+export const inject = ['diagnostics', 'waiver', 'hierarchy', 'layout', 'command'] as const;
+
+export interface ChipInsightPluginConfig {
+  /** Auto-open Findings, Hierarchy, and Waivers panels on activation (defaults to true). */
+  readonly openPanelsOnStart?: boolean;
+  /** Virtual table fixed row height in px (defaults to 28). */
+  readonly rowHeight?: number;
+  /** Default virtual table viewport height in px (defaults to 420). */
+  readonly viewportHeight?: number;
+  /** Overscan rows above and below the viewport (defaults to 6). */
+  readonly overscan?: number;
+  /** Page size for VirtualDiagnosticStore (defaults to 200). */
+  readonly pageSize?: number;
+  /** Maximum pages retained in LRU cache (defaults to 25). */
+  readonly maxCachedPages?: number;
+}
+
+export interface WaiverAuditSummary {
+  readonly total_findings: number;
+  readonly waived_findings: number;
+  readonly active_findings: number;
+  readonly stale_waivers: WaiverEntry[];
+}
+
+export interface ChipInsightStateSnapshot {
+  readonly revision: number;
+  readonly filter: DiagnosticFilterState;
+  readonly findingsTotal: number;
+  readonly virtualWindow: VirtualWindow;
+  readonly visibleRows: ReadonlyArray<{
+    readonly index: number;
+    readonly item: EvaluatedDiagnostic | undefined;
+  }>;
+  readonly clusters: ReadonlyArray<RootCauseCluster>;
+  readonly hierarchyTree: ReadonlyArray<HierarchyTreeNodeView>;
+  readonly activeHierPath?: string;
+  readonly selectedWaiverProviderId?: string;
+  readonly waivers: ReadonlyArray<WaiverEntry>;
+  readonly waiverUsages: Record<string, number>;
+  readonly audit: WaiverAuditSummary;
+}
+
+const EMPTY_AUDIT: WaiverAuditSummary = {
+  total_findings: 0,
+  waived_findings: 0,
+  active_findings: 0,
+  stale_waivers: [],
+};
+
+/**
+ * Built-in zero-privilege ChipInsight Diagnostics, Hierarchy & Waiver plugin.
+ *
+ * Strictly engine-neutral (depends only on `cordis` + `@vplatform/contracts`):
+ * - Virtualized Findings table backed by paged LRU `VirtualDiagnosticStore` (100k+ @ 60fps).
+ * - Module/instance Hierarchy tree with direct + rolled-up active finding counts.
+ * - Object-level Waiver CRUD, IP->SoC promotion, and stale-waiver auditing.
+ * - SARIF 2.1.0 export with structural `partialFingerprints` and waiver `suppressions`.
+ * - Reactive sync via `'analysis/revisionChanged'` and `'workspace/snapshotChanged'`.
+ */
+export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void {
+  const rowHeight = Math.max(16, config.rowHeight ?? 28);
+  const defaultViewportHeight = Math.max(100, config.viewportHeight ?? 420);
+  const overscan = Math.max(0, config.overscan ?? 6);
+
+  const store = new VirtualDiagnosticStore((query) => ctx.diagnostics.queryDiagnostics(query), {
+    pageSize: config.pageSize ?? 200,
+    maxCachedPages: config.maxCachedPages ?? 25,
+  });
+
+  let scrollTop = 0;
+  let clusters: RootCauseCluster[] = [];
+  let hierarchyRaw: HierarchyNodeSummary[] = [];
+  let hierarchyFilter = '';
+  let activeHierPath: string | undefined = ctx.hierarchy.getActiveInstance()?.activeHierPath;
+  let selectedWaiverProviderId: string | undefined;
+  let waivers: WaiverEntry[] = [];
+  let waiverUsages = new Map<string, number>();
+  let audit: WaiverAuditSummary = EMPTY_AUDIT;
+  let quickWaiveTarget: EvaluatedDiagnostic | undefined;
+  let statusMessage: string | undefined;
+  let localRevision = 0;
+  let observedRevisionEvents = 0;
+  let suppressAutoRefreshDepth = 0;
+  let refreshGen = 0;
+  let disposed = false;
+
+  let findingsContainer: HTMLElement | undefined;
+  let hierarchyContainer: HTMLElement | undefined;
+  let waiversContainer: HTMLElement | undefined;
+
+  ctx.effect(() => () => {
+    disposed = true;
+    findingsContainer = undefined;
+    hierarchyContainer = undefined;
+    waiversContainer = undefined;
+    quickWaiveTarget = undefined;
+  });
+
+  const currentViewportHeight = (): number => {
+    const h = findingsContainer?.clientHeight;
+    return typeof h === 'number' && h > 80 ? Math.max(100, h - 80) : defaultViewportHeight;
+  };
+
+  const getCurrentWindow = (): VirtualWindow =>
+    computeVirtualWindow({
+      totalCount: store.getTotalCount(),
+      scrollTop,
+      viewportHeight: currentViewportHeight(),
+      rowHeight,
+      overscan,
+    });
+
+  const resolveWaiverProvider = (providerId?: string) => {
+    const requested = providerId ?? selectedWaiverProviderId;
+    const p = ctx.waiver.getProvider(requested) ?? ctx.waiver.getProvider();
+    selectedWaiverProviderId = p?.id;
+    return p;
+  };
+
+  const rerenderFindings = (): void => {
+    if (disposed || !findingsContainer) return;
+    const win = getCurrentWindow();
+    renderFindingsPanel(
+      findingsContainer,
+      {
+        filter: store.getFilter(),
+        providers: ctx.diagnostics
+          .listProviders()
+          .map((p) => ({ id: p.id, displayName: p.displayName })),
+        scrollTop,
+        window: win,
+        visibleRows: store.getLoadedRowsInRange(win.startIndex, win.endIndex),
+        clusters,
+        quickWaiveTarget,
+        statusMessage,
+      },
+      {
+        onFilterChange: (patch) => {
+          void applyFilter(patch);
+        },
+        onScroll: (nextScrollTop) => {
+          void handleScroll(nextScrollTop);
+        },
+        onJumpToFinding: (item) => {
+          void jumpToFinding(item, false);
+        },
+        onJumpUpstream: (item) => {
+          void jumpToFinding(item, true);
+        },
+        onInspectCone: (item) => {
+          void ctx.get('schematic')?.openConeForDiagnostic(item.providerId, item.id);
+        },
+        onRequestQuickWaive: (item) => {
+          quickWaiveTarget = item;
+          rerenderFindings();
+        },
+        onSubmitQuickWaive: (entry, providerId) => {
+          quickWaiveTarget = undefined;
+          void addWaiver(entry, providerId);
+        },
+        onExportSarif: () => {
+          void exportSarif();
+        },
+        onRefresh: () => {
+          void refreshAll();
+        },
+      },
+    );
+  };
+
+  const rerenderHierarchy = (): void => {
+    if (disposed || !hierarchyContainer) return;
+    const roots = buildHierarchyTree(hierarchyRaw, hierarchyFilter);
+    renderHierarchyPanel(
+      hierarchyContainer,
+      {
+        filterText: hierarchyFilter,
+        activeHierPath,
+        roots,
+      },
+      {
+        onFilterChange: (text) => {
+          hierarchyFilter = text;
+          rerenderHierarchy();
+        },
+        onSelectNode: (node) => {
+          void selectHierarchyNode(node.hierPath, node.module, true);
+        },
+        onOpenBlockSchematic: (node) => {
+          void ctx.get('schematic')?.openModuleBlock(node.module);
+        },
+        onClearSelection: () => {
+          activeHierPath = undefined;
+          void applyFilter({ hierPrefix: '' });
+          rerenderHierarchy();
+        },
+        onRefresh: () => {
+          void refreshAll();
+        },
+      },
+    );
+  };
+
+  const rerenderWaivers = (): void => {
+    if (disposed || !waiversContainer) return;
+    renderWaiversPanel(
+      waiversContainer,
+      {
+        providers: ctx.waiver
+          .listProviders()
+          .map((p) => ({ id: p.id, formatLabel: p.formatLabel })),
+        selectedProviderId: selectedWaiverProviderId,
+        waivers,
+        usages: waiverUsages,
+        audit,
+      },
+      {
+        onSelectProvider: (id) => {
+          selectedWaiverProviderId = id;
+          void refreshWaivers().then(() => rerenderWaivers());
+        },
+        onAddWaiver: (entry) => {
+          void addWaiver(entry, selectedWaiverProviderId);
+        },
+        onRemoveWaiver: (id) => {
+          void removeWaiver(id, selectedWaiverProviderId);
+        },
+        onPromoteWaivers: (prefix, outputPath) => {
+          void promoteWaivers(prefix, outputPath, selectedWaiverProviderId);
+        },
+        onRefreshAudit: () => {
+          void refreshWaivers().then(() => rerenderWaivers());
+        },
+      },
+    );
+  };
+
+  const rerenderAll = (): void => {
+    rerenderFindings();
+    rerenderHierarchy();
+    rerenderWaivers();
+  };
+
+  const loadVisibleFindings = async (gen: number): Promise<void> => {
+    try {
+      const preWin = getCurrentWindow();
+      const targetStart = preWin.totalCount > 0 ? preWin.startIndex : 0;
+      const targetEnd =
+        preWin.totalCount > 0
+          ? preWin.endIndex
+          : Math.max(1, Math.ceil(currentViewportHeight() / rowHeight) + overscan * 2);
+      await store.ensureRangeLoaded(targetStart, targetEnd);
+      if (disposed || gen !== refreshGen) return;
+
+      // Clamp scrollTop if total findings shrank below the previous scroll offset.
+      const maxScroll = Math.max(0, store.getTotalCount() * rowHeight - currentViewportHeight());
+      if (scrollTop > maxScroll) {
+        scrollTop = maxScroll;
+        const clampedWin = getCurrentWindow();
+        await store.ensureRangeLoaded(clampedWin.startIndex, clampedWin.endIndex);
+      }
+    } catch {
+      // Graceful degradation when a diagnostic provider is unavailable.
+    }
+  };
+
+  const refreshClusters = async (gen: number): Promise<void> => {
+    try {
+      const next = await ctx.diagnostics.getRootCauseClusters();
+      if (!disposed && gen === refreshGen) {
+        clusters = next;
+      }
+    } catch {
+      if (!disposed && gen === refreshGen) {
+        clusters = [];
+      }
+    }
+  };
+
+  const refreshHierarchy = async (gen: number): Promise<void> => {
+    try {
+      const next = await ctx.hierarchy.getTree();
+      if (!disposed && gen === refreshGen) {
+        hierarchyRaw = next;
+      }
+    } catch {
+      if (!disposed && gen === refreshGen) {
+        hierarchyRaw = [];
+      }
+    }
+  };
+
+  const refreshWaivers = async (gen = refreshGen): Promise<void> => {
+    const provider = resolveWaiverProvider();
+    if (!provider) {
+      if (!disposed && gen === refreshGen) {
+        waivers = [];
+        waiverUsages = new Map();
+        audit = EMPTY_AUDIT;
+      }
+      return;
+    }
+    try {
+      const [listed, audited] = await Promise.all([provider.list(), provider.audit()]);
+      if (disposed || gen !== refreshGen) return;
+      waivers = listed.waivers ?? [];
+      waiverUsages = new Map();
+      for (const u of listed.usages ?? []) {
+        waiverUsages.set(u.waiver_id, u.hit_count);
+      }
+      audit = audited ?? EMPTY_AUDIT;
+    } catch {
+      if (!disposed && gen === refreshGen) {
+        waivers = [];
+        waiverUsages = new Map();
+        audit = EMPTY_AUDIT;
+      }
+    }
+  };
+
+  const refreshAll = async (): Promise<void> => {
+    if (disposed) return;
+    const gen = ++refreshGen;
+    store.invalidate();
+    await Promise.all([
+      loadVisibleFindings(gen),
+      refreshClusters(gen),
+      refreshHierarchy(gen),
+      refreshWaivers(gen),
+    ]);
+    if (!disposed && gen === refreshGen) {
+      rerenderAll();
+    }
+  };
+
+  const applyFilter = async (patch: Partial<DiagnosticFilterState>): Promise<void> => {
+    scrollTop = 0;
+    store.setFilter(patch);
+    const gen = ++refreshGen;
+    await loadVisibleFindings(gen);
+    if (!disposed && gen === refreshGen) {
+      rerenderFindings();
+    }
+  };
+
+  const handleScroll = async (nextScrollTop: number): Promise<void> => {
+    scrollTop = Math.max(0, nextScrollTop);
+    const win = getCurrentWindow();
+    // Immediate O(visibleRows) render using already-cached rows so scrolling stays 60fps.
+    rerenderFindings();
+    const gen = refreshGen;
+    await store.ensureRangeLoaded(win.startIndex, win.endIndex);
+    if (!disposed && gen === refreshGen) {
+      rerenderFindings();
+    }
+  };
+
+  const selectHierarchyNode = async (
+    hierPath: string,
+    moduleName?: string,
+    filterFindings = true,
+  ): Promise<void> => {
+    activeHierPath = hierPath;
+    const matched = hierarchyRaw.find((n) => n.hierPath === hierPath);
+    const modName = moduleName ?? matched?.module ?? hierPath.split('.').pop() ?? hierPath;
+    const instCtx: ActiveInstanceContext = {
+      providerId: name,
+      revision: localRevision,
+      activeHierPath: hierPath,
+      moduleName: modName,
+      resolvedParams: {},
+    };
+    ctx.hierarchy.setActiveInstance(instCtx);
+    if (filterFindings) {
+      await applyFilter({ hierPrefix: hierPath });
+    }
+    rerenderHierarchy();
+  };
+
+  const jumpToFinding = async (
+    item: EvaluatedDiagnostic,
+    preferUpstream = false,
+  ): Promise<void> => {
+    let targetSpan = item.span;
+    if (preferUpstream) {
+      const sm = ctx.get('sourcemap');
+      if (sm) {
+        const mapped = await sm.resolveUpstream(item.span);
+        if (mapped) {
+          targetSpan = mapped.upstreamSpan;
+        }
+      }
+    }
+
+    const editor = ctx.get('editor');
+    if (editor) {
+      await editor.openSpan(targetSpan, { focus: true, highlight: true });
+    } else {
+      await ctx.command.executeCommand('editor.openSpan', targetSpan).catch(() => {});
+    }
+
+    if (item.hier_path) {
+      activeHierPath = item.hier_path;
+      const modName = item.hier_path.split('.')[0] ?? item.hier_path;
+      ctx.hierarchy.setActiveInstance({
+        providerId: item.providerId,
+        revision: localRevision,
+        activeHierPath: item.hier_path,
+        moduleName: modName,
+        resolvedParams: {},
+      });
+      rerenderHierarchy();
+    }
+  };
+
+  const addWaiver = async (
+    entry: WaiverEntry,
+    providerId?: string,
+  ): Promise<{ ok: boolean; active_findings: number; waived_findings: number }> => {
+    if (!entry.rule_id?.trim() || !entry.hier_path?.trim()) {
+      throw new Error('Object-level waiver requires non-empty rule_id and hier_path');
+    }
+    if (!entry.author?.trim() || !entry.reason?.trim()) {
+      throw new Error('Object-level waiver requires non-empty author and reason');
+    }
+    const provider = resolveWaiverProvider(providerId);
+    if (!provider) {
+      throw new Error('No waiver provider registered');
+    }
+
+    const revBefore = observedRevisionEvents;
+    suppressAutoRefreshDepth += 1;
+    let res: { ok: boolean; active_findings: number; waived_findings: number };
+    try {
+      res = await provider.add(entry);
+      if (res.ok && observedRevisionEvents === revBefore) {
+        localRevision += 1;
+        ctx[Context.root].emit('analysis/revisionChanged', {
+          providerId: provider.id,
+          revision: localRevision,
+          snapshotId: '',
+          activeFindings: res.active_findings,
+          waivedFindings: res.waived_findings,
+          affectedUris: [],
+        });
+      }
+    } finally {
+      suppressAutoRefreshDepth -= 1;
+    }
+    await refreshAll();
+    return res;
+  };
+
+  const removeWaiver = async (
+    id: string,
+    providerId?: string,
+  ): Promise<{ removed: boolean; active_findings: number }> => {
+    if (!id.trim()) {
+      throw new Error('Waiver id must not be empty');
+    }
+    const provider = resolveWaiverProvider(providerId);
+    if (!provider) {
+      throw new Error('No waiver provider registered');
+    }
+
+    const revBefore = observedRevisionEvents;
+    suppressAutoRefreshDepth += 1;
+    let res: { removed: boolean; active_findings: number };
+    try {
+      res = await provider.remove(id);
+      if (res.removed && observedRevisionEvents === revBefore) {
+        localRevision += 1;
+        ctx[Context.root].emit('analysis/revisionChanged', {
+          providerId: provider.id,
+          revision: localRevision,
+          snapshotId: '',
+          activeFindings: res.active_findings,
+          waivedFindings: Math.max(0, audit.total_findings - res.active_findings),
+          affectedUris: [],
+        });
+      }
+    } finally {
+      suppressAutoRefreshDepth -= 1;
+    }
+    await refreshAll();
+    return res;
+  };
+
+  const promoteWaivers = async (
+    prefix: string,
+    outputPath?: string,
+    providerId?: string,
+  ): Promise<WaiverEntry[]> => {
+    const cleanPrefix = prefix.trim();
+    if (!cleanPrefix) {
+      throw new Error('promoteWaivers requires a non-empty hierarchy prefix');
+    }
+    const provider = resolveWaiverProvider(providerId);
+    if (!provider) {
+      throw new Error('No waiver provider registered');
+    }
+    if (provider.promote) {
+      const promoted = await provider.promote(cleanPrefix, outputPath);
+      statusMessage = `Promoted ${promoted.length} waiver(s) under '${cleanPrefix}'`;
+      rerenderFindings();
+      return promoted;
+    }
+
+    // Engine-neutral fallback if provider does not implement native promote.
+    const listed = await provider.list();
+    const promoted: WaiverEntry[] = listed.waivers.map((w) => ({
+      ...w,
+      hier_path: `${cleanPrefix}.${w.hier_path}`,
+    }));
+    statusMessage = `Promoted ${promoted.length} waiver(s) under '${cleanPrefix}'`;
+    rerenderFindings();
+    return promoted;
+  };
+
+  const exportSarif = async (opts?: {
+    outputPath?: string;
+    providerId?: string;
+    includeWaived?: boolean;
+  }): Promise<Sarif210Log | unknown> => {
+    const providers = ctx.diagnostics.listProviders();
+
+    // If a single provider is targeted (or only one exists) and exposes native exportSarif,
+    // prefer native SARIF (which may carry engine-specific codeFlows).
+    if (opts?.providerId) {
+      const target = providers.find((p) => p.id === opts.providerId);
+      if (target?.exportSarif) {
+        const nativeRes = await target.exportSarif(opts.outputPath);
+        statusMessage = opts.outputPath
+          ? `Exported SARIF -> ${opts.outputPath}`
+          : 'Exported SARIF';
+        rerenderFindings();
+        return nativeRes;
+      }
+    }
+
+    // Engine-neutral multi-provider SARIF 2.1.0 synthesis (bounded page collection).
+    const collected: EvaluatedDiagnostic[] = [];
+    const batchSize = 1000;
+    const maxExportItems = 50000;
+    let offset = 0;
+    while (offset < maxExportItems) {
+      const page = await ctx.diagnostics.queryDiagnostics({
+        providerIds: opts?.providerId ? [opts.providerId] : store.getFilter().providerIds,
+        include_waived: opts?.includeWaived ?? true,
+        offset,
+        limit: batchSize,
+      });
+      collected.push(...page.items);
+      offset += page.items.length;
+      if (page.items.length < batchSize || offset >= page.total) break;
+    }
+
+    const allWaivers: WaiverEntry[] = [];
+    for (const wp of ctx.waiver.listProviders()) {
+      try {
+        const listed = await wp.list();
+        allWaivers.push(...listed.waivers);
+      } catch {
+        // Ignore degraded waiver provider during SARIF export.
+      }
+    }
+
+    const providerNames = new Map(providers.map((p) => [p.id, p.displayName]));
+    const sarif = buildSarif210Report({
+      diagnostics: collected,
+      waivers: allWaivers,
+      providerNames,
+    });
+
+    if (opts?.outputPath) {
+      const transport = ctx.get('transport');
+      if (transport) {
+        await transport.request('host/fs.writeText', {
+          path: opts.outputPath,
+          text: `${JSON.stringify(sarif, null, 2)}\n`,
+        });
+      }
+    }
+
+    statusMessage = opts?.outputPath
+      ? `Exported SARIF (${collected.length} finding(s)) -> ${opts.outputPath}`
+      : `Exported SARIF (${collected.length} finding(s))`;
+    rerenderFindings();
+    return sarif;
+  };
+
+  const getStateSnapshot = (): ChipInsightStateSnapshot => {
+    const win = getCurrentWindow();
+    const usagesObj: Record<string, number> = {};
+    for (const [k, v] of waiverUsages) {
+      usagesObj[k] = v;
+    }
+    return {
+      revision: localRevision,
+      filter: store.getFilter(),
+      findingsTotal: store.getTotalCount(),
+      virtualWindow: win,
+      visibleRows: store.getLoadedRowsInRange(win.startIndex, win.endIndex),
+      clusters,
+      hierarchyTree: buildHierarchyTree(hierarchyRaw, hierarchyFilter),
+      activeHierPath,
+      selectedWaiverProviderId,
+      waivers,
+      waiverUsages: usagesObj,
+      audit,
+    };
+  };
+
+  // ---------------- Neutral Commands (LIFO auto-disposed on unmount) ----------------
+
+  ctx.command.registerCommand({
+    id: 'chipinsight.refresh',
+    title: 'ChipInsight: Refresh Diagnostics, Hierarchy & Waivers',
+    category: 'ChipInsight',
+    handler: async () => {
+      await refreshAll();
+      return getStateSnapshot();
+    },
+  });
+
+  ctx.command.registerCommand({
+    id: 'chipinsight.setFilter',
+    title: 'ChipInsight: Set Findings Filter',
+    category: 'ChipInsight',
+    handler: async (patch: unknown) => {
+      if (!patch || typeof patch !== 'object') {
+        throw new Error('chipinsight.setFilter requires a filter patch object');
+      }
+      await applyFilter(patch as Partial<DiagnosticFilterState>);
+      return getStateSnapshot();
+    },
+  });
+
+  ctx.command.registerCommand({
+    id: 'chipinsight.scrollTo',
+    title: 'ChipInsight: Scroll Findings Viewport',
+    category: 'ChipInsight',
+    handler: async (nextTop: unknown) => {
+      if (typeof nextTop !== 'number' || Number.isNaN(nextTop)) {
+        throw new Error('chipinsight.scrollTo requires a numeric scrollTop');
+      }
+      await handleScroll(nextTop);
+      return getStateSnapshot();
+    },
+  });
+
+  ctx.command.registerCommand({
+    id: 'chipinsight.jumpToFinding',
+    title: 'ChipInsight: Jump to Diagnostic Source',
+    category: 'ChipInsight',
+    handler: async (finding: unknown, opts?: unknown) => {
+      if (!finding || typeof finding !== 'object') {
+        throw new Error('chipinsight.jumpToFinding requires an EvaluatedDiagnostic');
+      }
+      const preferUpstream = Boolean(
+        opts && typeof opts === 'object' && (opts as { preferUpstream?: boolean }).preferUpstream,
+      );
+      await jumpToFinding(finding as EvaluatedDiagnostic, preferUpstream);
+    },
+  });
+
+  ctx.command.registerCommand({
+    id: 'chipinsight.selectHierarchyNode',
+    title: 'ChipInsight: Select Hierarchy Node',
+    category: 'ChipInsight',
+    handler: async (hierPath: unknown, opts?: unknown) => {
+      if (typeof hierPath !== 'string' || !hierPath.trim()) {
+        throw new Error('chipinsight.selectHierarchyNode requires a hierPath string');
+      }
+      const filterFindings =
+        opts && typeof opts === 'object' && 'filterFindings' in opts
+          ? Boolean((opts as { filterFindings?: boolean }).filterFindings)
+          : true;
+      await selectHierarchyNode(hierPath, undefined, filterFindings);
+      return getStateSnapshot();
+    },
+  });
+
+  ctx.command.registerCommand({
+    id: 'chipinsight.addWaiver',
+    title: 'ChipInsight: Add Object-Level Waiver',
+    category: 'ChipInsight',
+    handler: async (entry: unknown, providerId?: unknown) => {
+      if (!entry || typeof entry !== 'object') {
+        throw new Error('chipinsight.addWaiver requires a WaiverEntry object');
+      }
+      return addWaiver(
+        entry as WaiverEntry,
+        typeof providerId === 'string' ? providerId : undefined,
+      );
+    },
+  });
+
+  ctx.command.registerCommand({
+    id: 'chipinsight.removeWaiver',
+    title: 'ChipInsight: Remove Object-Level Waiver',
+    category: 'ChipInsight',
+    handler: async (id: unknown, providerId?: unknown) => {
+      if (typeof id !== 'string' || !id.trim()) {
+        throw new Error('chipinsight.removeWaiver requires a waiver id string');
+      }
+      return removeWaiver(id, typeof providerId === 'string' ? providerId : undefined);
+    },
+  });
+
+  ctx.command.registerCommand({
+    id: 'chipinsight.auditWaivers',
+    title: 'ChipInsight: Audit Active & Stale Waivers',
+    category: 'ChipInsight',
+    handler: async (providerId?: unknown) => {
+      if (typeof providerId === 'string') {
+        selectedWaiverProviderId = providerId;
+      }
+      await refreshWaivers();
+      rerenderWaivers();
+      return audit;
+    },
+  });
+
+  ctx.command.registerCommand({
+    id: 'chipinsight.promoteWaivers',
+    title: 'ChipInsight: Promote Waivers to SoC Prefix',
+    category: 'ChipInsight',
+    handler: async (prefix: unknown, outputPath?: unknown, providerId?: unknown) => {
+      if (typeof prefix !== 'string' || !prefix.trim()) {
+        throw new Error('chipinsight.promoteWaivers requires a prefix string');
+      }
+      return promoteWaivers(
+        prefix,
+        typeof outputPath === 'string' ? outputPath : undefined,
+        typeof providerId === 'string' ? providerId : undefined,
+      );
+    },
+  });
+
+  ctx.command.registerCommand({
+    id: 'chipinsight.exportSarif',
+    title: 'ChipInsight: Export SARIF 2.1.0 Report',
+    category: 'ChipInsight',
+    handler: async (opts?: unknown) =>
+      exportSarif(
+        opts && typeof opts === 'object'
+          ? (opts as { outputPath?: string; providerId?: string; includeWaived?: boolean })
+          : typeof opts === 'string'
+            ? { outputPath: opts }
+            : undefined,
+      ),
+  });
+
+  ctx.command.registerCommand({
+    id: 'chipinsight.getState',
+    title: 'ChipInsight: Get Current Workbench ViewModel',
+    category: 'ChipInsight',
+    handler: () => getStateSnapshot(),
+  });
+
+  // ---------------- Dockview Panels (LIFO auto-disposed on unmount) ----------------
+
+  ctx.layout.registerPanelComponent('chipinsight-findings', (el) => {
+    findingsContainer = el;
+    rerenderFindings();
+    return () => {
+      if (findingsContainer === el) findingsContainer = undefined;
+    };
+  });
+
+  ctx.layout.registerPanelComponent('chipinsight-hierarchy', (el) => {
+    hierarchyContainer = el;
+    rerenderHierarchy();
+    return () => {
+      if (hierarchyContainer === el) hierarchyContainer = undefined;
+    };
+  });
+
+  ctx.layout.registerPanelComponent('chipinsight-waivers', (el) => {
+    waiversContainer = el;
+    rerenderWaivers();
+    return () => {
+      if (waiversContainer === el) waiversContainer = undefined;
+    };
+  });
+
+  if (config.openPanelsOnStart ?? true) {
+    ctx.layout.openPanel({
+      id: 'vp-chipinsight-findings',
+      title: 'Findings',
+      component: 'chipinsight-findings',
+      location: 'bottom',
+    });
+    ctx.layout.openPanel({
+      id: 'vp-chipinsight-hierarchy',
+      title: 'Hierarchy',
+      component: 'chipinsight-hierarchy',
+      location: 'left',
+    });
+    ctx.layout.openPanel({
+      id: 'vp-chipinsight-waivers',
+      title: 'Waivers',
+      component: 'chipinsight-waivers',
+      location: 'bottom',
+    });
+  }
+
+  // ---------------- Reactive Bus Subscriptions ----------------
+
+  ctx.on('analysis/revisionChanged', (ev) => {
+    observedRevisionEvents += 1;
+    localRevision = Math.max(localRevision, ev.revision);
+    if (suppressAutoRefreshDepth === 0) {
+      void refreshAll();
+    }
+  });
+
+  ctx.on('workspace/snapshotChanged', () => {
+    scrollTop = 0;
+    void refreshAll();
+  });
+
+  ctx.on('hierarchy/activeInstanceChanged', (inst) => {
+    if (activeHierPath !== inst.activeHierPath) {
+      activeHierPath = inst.activeHierPath;
+      rerenderHierarchy();
+    }
+  });
+
+  // Initial synchronization upon mount (handles already-active providers cleanly).
+  void refreshAll();
+}
+
+const ChipInsightPlugin = { name, inject, apply };
+export default ChipInsightPlugin;
