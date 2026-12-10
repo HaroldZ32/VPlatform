@@ -6,6 +6,7 @@ import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createSourceSpan1Based } from '@vplatform/contracts';
 import { createWorkbenchKernel } from '@vplatform/kernel';
+import ChipInsightPlugin from '@vplatform/plugin-chipinsight';
 import VEditEditorService from '@vplatform/plugin-vedit';
 import WorkspacePlugin from '@vplatform/plugin-workspace';
 import { ZeroPortHostBridge } from '../src/host_bridge.mjs';
@@ -318,6 +319,7 @@ test('M1-T2 E2E (dynamic engine plugin via $VPLATFORM_PLUGIN_PATH): discovers, a
       });
       await ctx.use(WorkspacePlugin);
       await ctx.use(VEditEditorService);
+      await ctx.use(ChipInsightPlugin);
 
       const list = await bridge.request('host/plugins.list', { refresh: true });
       ctx.pluginLoader.registerDiscovered(list.active);
@@ -342,6 +344,12 @@ test('M1-T2 E2E (dynamic engine plugin via $VPLATFORM_PLUGIN_PATH): discovers, a
         }
         const tree = await ctx.hierarchy.getTree();
         assert.ok(tree.length >= 100, `Expected 100 indexed RTL modules, got ${tree.length}`);
+
+        const ciState = await ctx.command.executeCommand('chipinsight.refresh');
+        assert.ok(
+          ciState.hierarchyTree.length >= 1,
+          'ChipInsight hierarchy tree must populate from live engine plugin',
+        );
 
         // Open Chinese-comment leaf module and measure single-module body edit + diagnostics refresh.
         await ctx.editor.openFile(targetSv);
@@ -372,6 +380,210 @@ test('M1-T2 E2E (dynamic engine plugin via $VPLATFORM_PLUGIN_PATH): discovers, a
       assert.equal(ctx.diagnostics.listProviders().length, 0);
       assert.equal(ctx.waiver.listProviders().length, 0);
 
+      await ctx.fiber.dispose();
+    } finally {
+      await bridge.shutdown();
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('M1-T3 E2E: ChipInsight waiver syncs VEdit squiggles, Workspace dots, and Hierarchy tree counts via analysis/revisionChanged (0 TCP ports)', async () => {
+  const hostBin = path.join(REPO_ROOT, 'target/release/vplatform-host');
+  assert.ok(fs.existsSync(hostBin), `Expected release binary at ${hostBin}`);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vp-m1-t3-chipinsight-'));
+  try {
+    const rtlDir = path.join(tmp, 'rtl');
+    fs.mkdirSync(rtlDir, { recursive: true });
+    const aluPath = path.join(rtlDir, 'alu.sv');
+    fs.writeFileSync(
+      aluPath,
+      '// 中文注释：组合锁存器\nmodule alu(input logic en, input logic d, output logic q);\n  always_comb if (en) q = d;\nendmodule\n',
+    );
+    fs.writeFileSync(path.join(tmp, 'soc.f'), 'rtl/alu.sv\n');
+
+    const bridge = new ZeroPortHostBridge({ hostBinary: hostBin });
+    bridge.start();
+
+    try {
+      const ctx = await createWorkbenchKernel({
+        transport: wrapBridgeAsHostTransport(bridge),
+      });
+      const wsFiber = ctx.use(WorkspacePlugin);
+      const edFiber = ctx.use(VEditEditorService);
+      const ciFiber = ctx.use(ChipInsightPlugin);
+      await wsFiber;
+      await edFiber;
+      await ciFiber;
+
+      // Stateful engine-neutral mock analysis + waiver + hierarchy provider.
+      let findings = [
+        {
+          id: 'diag-latch-1',
+          providerId: 'synth-rtl',
+          rule_id: 'RTL-LATCH-01',
+          rule_name: 'Inferred Latch',
+          tier: 'L2',
+          severity: 'Warning',
+          message: 'Latch inferred on q',
+          span: createSourceSpan1Based({
+            file: aluPath,
+            start_line: 3,
+            start_col: 23,
+            end_line: 3,
+            end_col: 28,
+          }),
+          hier_path: 'soc_top.u_alu',
+          signal: 'q',
+          ast_fingerprint: 'fp-alu-latch-q',
+          ref_tags: ['lint'],
+          has_quick_fix: false,
+          waived_by: null,
+        },
+      ];
+      const waivers = [];
+
+      ctx.diagnostics.registerProvider({
+        id: 'synth-rtl',
+        displayName: 'Synthetic RTL Engine',
+        getDiagnostics: async (q) => {
+          const matched = findings.filter(
+            (d) =>
+              (q.include_waived || !d.waived_by) &&
+              (!q.hier_prefix || d.hier_path.startsWith(q.hier_prefix)),
+          );
+          return { total: matched.length, revision: 1, items: matched.slice(q.offset, q.offset + q.limit) };
+        },
+      });
+      ctx.hierarchy.registerProvider({
+        id: 'synth-rtl',
+        getTree: async () => [
+          {
+            module: 'soc_top',
+            hierPath: 'soc_top',
+            children: ['u_alu'],
+            activeFindings: 0,
+          },
+          {
+            module: 'alu',
+            hierPath: 'soc_top.u_alu',
+            file: aluPath,
+            children: [],
+            activeFindings: findings.filter((d) => !d.waived_by).length,
+          },
+        ],
+      });
+      ctx.waiver.registerProvider({
+        id: 'synth-rtl',
+        formatLabel: '.synth.toml',
+        list: async () => ({
+          waivers: [...waivers],
+          usages: waivers.map((w) => ({
+            waiver_id: w.id,
+            hit_count: findings.filter((d) => d.waived_by === w.id).length,
+          })),
+        }),
+        add: async (entry) => {
+          waivers.push(entry);
+          findings = findings.map((d) =>
+            d.rule_id === entry.rule_id && d.hier_path === entry.hier_path
+              ? { ...d, waived_by: entry.id }
+              : d,
+          );
+          return {
+            ok: true,
+            active_findings: findings.filter((d) => !d.waived_by).length,
+            waived_findings: findings.filter((d) => Boolean(d.waived_by)).length,
+          };
+        },
+        remove: async (id) => {
+          const idx = waivers.findIndex((w) => w.id === id);
+          if (idx >= 0) waivers.splice(idx, 1);
+          findings = findings.map((d) => (d.waived_by === id ? { ...d, waived_by: null } : d));
+          return { removed: idx >= 0, active_findings: findings.filter((d) => !d.waived_by).length };
+        },
+        audit: async () => ({
+          total_findings: findings.length,
+          waived_findings: findings.filter((d) => Boolean(d.waived_by)).length,
+          active_findings: findings.filter((d) => !d.waived_by).length,
+          stale_waivers: waivers.filter((w) => !findings.some((d) => d.waived_by === w.id)),
+        }),
+      });
+
+      // Open workspace and source file in VEdit, then broadcast initial revision.
+      await ctx.command.executeCommand('workspace.open', tmp);
+      await ctx.editor.openFile(aluPath);
+      ctx.emit('analysis/revisionChanged', {
+        providerId: 'synth-rtl',
+        revision: 1,
+        snapshotId: 'snap-1',
+        activeFindings: 1,
+        waivedFindings: 0,
+        affectedUris: [`file://${aluPath}`],
+      });
+      await new Promise((r) => setTimeout(r, 30));
+
+      // Before waiver: all 3 neutral UI plugins reflect 1 active warning.
+      assert.equal(ctx.editor.getDiagnosticsForUri(aluPath).length, 1);
+      let ciState = await ctx.command.executeCommand('chipinsight.refresh');
+      assert.equal(ciState.findingsTotal, 1);
+      assert.equal(ciState.hierarchyTree[0].rolledUpFindings, 1);
+      let filesVm = await ctx.command.executeCommand('workspace.getFilesViewModel');
+      const rtlDirNode = filesVm.tree.find((n) => n.name === 'rtl');
+      assert.equal(rtlDirNode?.diagnostic.dot, 'warning');
+
+      // Add object-level waiver in ChipInsight -> broadcasts analysis/revisionChanged ->
+      // VEdit squiggles, Workspace dots, and Hierarchy tree counts all refresh in lockstep!
+      await ctx.command.executeCommand('chipinsight.addWaiver', {
+        id: 'W-SIGN-01',
+        rule_id: 'RTL-LATCH-01',
+        hier_path: 'soc_top.u_alu',
+        signal: 'q',
+        ast_fingerprint: 'fp-alu-latch-q',
+        author: 'ic-engineer',
+        reason: 'intentional clock-gating latch',
+      });
+      await new Promise((r) => setTimeout(r, 30));
+
+      assert.equal(
+        ctx.editor.getDiagnosticsForUri(aluPath).length,
+        0,
+        'VEdit diagnostic squiggles must clear immediately on waiver revisionChanged',
+      );
+      ciState = await ctx.command.executeCommand('chipinsight.getState');
+      assert.equal(ciState.findingsTotal, 0);
+      assert.equal(
+        ciState.hierarchyTree[0].rolledUpFindings,
+        0,
+        'Hierarchy module tree active finding count must drop to 0 immediately',
+      );
+      filesVm = await ctx.command.executeCommand('workspace.getFilesViewModel');
+      assert.equal(
+        filesVm.tree.find((n) => n.name === 'rtl')?.diagnostic.dot,
+        'clean',
+        'Workspace Files tree diagnostic dot must flip to clean immediately',
+      );
+
+      // Export SARIF 2.1.0 via zero-port host/fs.writeText and validate persisted file.
+      const sarifPath = path.join(tmp, 'signoff.sarif');
+      await ctx.command.executeCommand('chipinsight.exportSarif', { outputPath: sarifPath });
+      const diskSarif = JSON.parse(fs.readFileSync(sarifPath, 'utf8'));
+      assert.equal(diskSarif.version, '2.1.0');
+      assert.equal(diskSarif.runs[0].results[0].partialFingerprints['vplatform/astFingerprint/v1'], 'fp-alu-latch-q');
+      assert.equal(diskSarif.runs[0].results[0].suppressions?.[0].guid, 'W-SIGN-01');
+
+      const ping = await bridge.request('host/ping', {});
+      assert.equal(ping.tcp_listeners, 0);
+
+      await ciFiber.dispose();
+      assert.equal(
+        ctx.command.listCommands().filter((c) => c.id.startsWith('chipinsight.')).length,
+        0,
+      );
+      await edFiber.dispose();
+      await wsFiber.dispose();
       await ctx.fiber.dispose();
     } finally {
       await bridge.shutdown();
