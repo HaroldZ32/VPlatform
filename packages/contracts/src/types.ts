@@ -525,12 +525,42 @@ export interface SchematicDataProvider {
   tracePathBetween?(src: ObjectAnchor, dst: ObjectAnchor): Promise<ConeSubgraph>;
 }
 
+export type SchematicGraphChangeMode = 'replace' | 'merge';
+
+export type SchematicChangeReason =
+  | 'diagnostic-cone'
+  | 'module-block'
+  | 'fan-in'
+  | 'fan-out'
+  | 'path'
+  | 'direct';
+
 export interface SchematicService {
   registerDataProvider(provider: SchematicDataProvider): Dispose;
   listDataProviders(): ReadonlyArray<SchematicDataProvider>;
+  renderSubgraph(
+    graph: ConeSubgraph,
+    opts?: { mode?: SchematicGraphChangeMode; reason?: SchematicChangeReason },
+  ): void;
   openConeForDiagnostic(providerId: string, diagnosticId: string): Promise<ConeSubgraph | undefined>;
   openModuleBlock(moduleName: string): Promise<ConeSubgraph | undefined>;
+  traceFanIn(
+    anchor: ObjectAnchor,
+    opts?: { stopAt?: 'seq' | 'port' | 'module'; maxDepth?: number; providerId?: string },
+  ): Promise<ConeSubgraph | undefined>;
+  traceFanOut(
+    anchor: ObjectAnchor,
+    opts?: { stopAt?: 'seq' | 'port' | 'module'; maxDepth?: number; providerId?: string },
+  ): Promise<ConeSubgraph | undefined>;
+  tracePathBetween(
+    src: ObjectAnchor,
+    dst: ObjectAnchor,
+    providerId?: string,
+  ): Promise<ConeSubgraph | undefined>;
+  getActiveGraph(): ConeSubgraph | undefined;
+  clear(): void;
   annotateLiveValues(timePs: bigint, valuesByHierPath: ReadonlyMap<string, string>): void;
+  getLastAnnotations(): { timePs: bigint; values: ReadonlyMap<string, string> } | undefined;
 }
 
 // ---------------- Contract 5: Waveform Control (WCP) & Value Provider ----------------

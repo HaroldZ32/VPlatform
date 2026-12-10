@@ -19,10 +19,15 @@ import type {
   HostTransport,
   LspRouterService,
   LspServerRegistration,
+  ObjectAnchor,
   PatchSandboxVerifier,
   PatchVerificationBadge,
   RootCauseCluster,
+  SchematicChangeReason,
   SchematicDataProvider,
+  SchematicEdge,
+  SchematicGraphChangeMode,
+  SchematicNode,
   SchematicService,
   SourceMapProvider,
   SourceMapService,
@@ -673,9 +678,73 @@ export class WaiverKernelService extends Service implements WaiverService {
 
 // ---------------- Contract 4 & 5: Schematic & Waveform ----------------
 
+function mergeConeSubgraphSnapshots(
+  base: ConeSubgraph | undefined,
+  incoming: ConeSubgraph,
+): ConeSubgraph {
+  if (!base) {
+    return {
+      ...incoming,
+      nodes: [...incoming.nodes],
+      edges: [...incoming.edges],
+    };
+  }
+  const nodeById = new Map<string, SchematicNode>();
+  for (const node of base.nodes) {
+    nodeById.set(node.id, node);
+  }
+  for (const node of incoming.nodes) {
+    const existing = nodeById.get(node.id);
+    if (!existing) {
+      nodeById.set(node.id, node);
+    } else {
+      // Preserve existing node anchor while enriching missing metadata (highlight/span/ports).
+      nodeById.set(node.id, {
+        ...existing,
+        span: existing.span ?? node.span,
+        clockDomain: existing.clockDomain ?? node.clockDomain,
+        resetDomain: existing.resetDomain ?? node.resetDomain,
+        ports: existing.ports && existing.ports.length > 0 ? existing.ports : node.ports,
+        highlight:
+          existing.highlight && existing.highlight !== 'none'
+            ? existing.highlight
+            : (node.highlight ?? existing.highlight),
+      });
+    }
+  }
+
+  const edgeById = new Map<string, SchematicEdge>();
+  for (const edge of base.edges) {
+    edgeById.set(edge.id, edge);
+  }
+  for (const edge of incoming.edges) {
+    const existing = edgeById.get(edge.id);
+    if (!existing) {
+      edgeById.set(edge.id, edge);
+    } else {
+      edgeById.set(edge.id, {
+        ...existing,
+        is_loop_edge: existing.is_loop_edge || edge.is_loop_edge,
+        liveValue: existing.liveValue ?? edge.liveValue,
+      });
+    }
+  }
+
+  return {
+    providerId: incoming.providerId || base.providerId,
+    revision: Math.max(base.revision, incoming.revision),
+    diagnostic_id: base.diagnostic_id ?? incoming.diagnostic_id,
+    rule_id: base.rule_id ?? incoming.rule_id,
+    nodes: Array.from(nodeById.values()),
+    edges: Array.from(edgeById.values()),
+  };
+}
+
 export class SchematicKernelService extends Service implements SchematicService {
   private readonly providers = new Map<string, SchematicDataProvider>();
+  private activeGraph: ConeSubgraph | undefined;
   private lastAnnotations: { timePs: bigint; values: ReadonlyMap<string, string> } | undefined;
+  private loadGen = 0;
 
   constructor(ctx: Context) {
     super(ctx, 'schematic');
@@ -694,26 +763,174 @@ export class SchematicKernelService extends Service implements SchematicService 
     return Array.from(this.providers.values());
   }
 
-  async openConeForDiagnostic(
-    providerId: string,
-    diagnosticId: string,
-  ): Promise<ConeSubgraph | undefined> {
-    const p = this.providers.get(providerId);
-    if (!p?.getConeForDiagnostic) return undefined;
-    return p.getConeForDiagnostic(diagnosticId);
+  renderSubgraph(
+    graph: ConeSubgraph,
+    opts?: { mode?: SchematicGraphChangeMode; reason?: SchematicChangeReason },
+  ): void {
+    const mode: SchematicGraphChangeMode = opts?.mode ?? 'replace';
+    const reason: SchematicChangeReason = opts?.reason ?? 'direct';
+    if (mode === 'replace') {
+      this.loadGen += 1;
+      this.activeGraph = {
+        ...graph,
+        nodes: [...graph.nodes],
+        edges: [...graph.edges],
+      };
+    } else {
+      this.activeGraph = mergeConeSubgraphSnapshots(this.activeGraph, graph);
+    }
+    this.ctx[Context.root].emit('schematic/graphChanged', {
+      graph: this.activeGraph,
+      mode,
+      reason,
+    });
   }
 
-  async openModuleBlock(moduleName: string): Promise<ConeSubgraph | undefined> {
+  private resolveProvider(
+    providerId: string | undefined,
+    predicate: (p: SchematicDataProvider) => boolean,
+  ): SchematicDataProvider | undefined {
+    if (providerId) {
+      const exact = this.providers.get(providerId);
+      return exact && predicate(exact) ? exact : undefined;
+    }
     for (const p of this.providers.values()) {
-      if (p.getModuleBlockGraph) {
-        return p.getModuleBlockGraph(moduleName);
-      }
+      if (predicate(p)) return p;
     }
     return undefined;
   }
 
+  async openConeForDiagnostic(
+    providerId: string,
+    diagnosticId: string,
+  ): Promise<ConeSubgraph | undefined> {
+    const p = this.resolveProvider(providerId || undefined, (prov) =>
+      Boolean(prov.getConeForDiagnostic),
+    );
+    if (!p?.getConeForDiagnostic) return undefined;
+    const gen = ++this.loadGen;
+    const graph = await p.getConeForDiagnostic(diagnosticId);
+    if (gen !== this.loadGen) return undefined;
+    this.activeGraph = {
+      ...graph,
+      nodes: [...graph.nodes],
+      edges: [...graph.edges],
+    };
+    this.ctx[Context.root].emit('schematic/graphChanged', {
+      graph: this.activeGraph,
+      mode: 'replace',
+      reason: 'diagnostic-cone',
+    });
+    return this.activeGraph;
+  }
+
+  async openModuleBlock(moduleName: string): Promise<ConeSubgraph | undefined> {
+    const p = this.resolveProvider(undefined, (prov) => Boolean(prov.getModuleBlockGraph));
+    if (!p?.getModuleBlockGraph) return undefined;
+    const gen = ++this.loadGen;
+    const graph = await p.getModuleBlockGraph(moduleName);
+    if (gen !== this.loadGen) return undefined;
+    this.activeGraph = {
+      ...graph,
+      nodes: [...graph.nodes],
+      edges: [...graph.edges],
+    };
+    this.ctx[Context.root].emit('schematic/graphChanged', {
+      graph: this.activeGraph,
+      mode: 'replace',
+      reason: 'module-block',
+    });
+    return this.activeGraph;
+  }
+
+  async traceFanIn(
+    anchor: ObjectAnchor,
+    opts?: { stopAt?: 'seq' | 'port' | 'module'; maxDepth?: number; providerId?: string },
+  ): Promise<ConeSubgraph | undefined> {
+    const p = this.resolveProvider(opts?.providerId ?? this.activeGraph?.providerId, (prov) =>
+      Boolean(prov.traceFanIn),
+    ) ?? this.resolveProvider(undefined, (prov) => Boolean(prov.traceFanIn));
+    if (!p?.traceFanIn) return undefined;
+    const baseGen = this.loadGen;
+    const delta = await p.traceFanIn(anchor, {
+      stopAt: opts?.stopAt ?? 'seq',
+      maxDepth: opts?.maxDepth ?? 3,
+    });
+    if (baseGen !== this.loadGen) return undefined;
+    this.activeGraph = mergeConeSubgraphSnapshots(this.activeGraph, delta);
+    this.ctx[Context.root].emit('schematic/graphChanged', {
+      graph: this.activeGraph,
+      mode: 'merge',
+      reason: 'fan-in',
+    });
+    return this.activeGraph;
+  }
+
+  async traceFanOut(
+    anchor: ObjectAnchor,
+    opts?: { stopAt?: 'seq' | 'port' | 'module'; maxDepth?: number; providerId?: string },
+  ): Promise<ConeSubgraph | undefined> {
+    const p = this.resolveProvider(opts?.providerId ?? this.activeGraph?.providerId, (prov) =>
+      Boolean(prov.traceFanOut),
+    ) ?? this.resolveProvider(undefined, (prov) => Boolean(prov.traceFanOut));
+    if (!p?.traceFanOut) return undefined;
+    const baseGen = this.loadGen;
+    const delta = await p.traceFanOut(anchor, {
+      stopAt: opts?.stopAt ?? 'seq',
+      maxDepth: opts?.maxDepth ?? 3,
+    });
+    if (baseGen !== this.loadGen) return undefined;
+    this.activeGraph = mergeConeSubgraphSnapshots(this.activeGraph, delta);
+    this.ctx[Context.root].emit('schematic/graphChanged', {
+      graph: this.activeGraph,
+      mode: 'merge',
+      reason: 'fan-out',
+    });
+    return this.activeGraph;
+  }
+
+  async tracePathBetween(
+    src: ObjectAnchor,
+    dst: ObjectAnchor,
+    providerId?: string,
+  ): Promise<ConeSubgraph | undefined> {
+    const p = this.resolveProvider(providerId ?? this.activeGraph?.providerId, (prov) =>
+      Boolean(prov.tracePathBetween),
+    ) ?? this.resolveProvider(undefined, (prov) => Boolean(prov.tracePathBetween));
+    if (!p?.tracePathBetween) return undefined;
+    const gen = ++this.loadGen;
+    const graph = await p.tracePathBetween(src, dst);
+    if (gen !== this.loadGen) return undefined;
+    this.activeGraph = {
+      ...graph,
+      nodes: [...graph.nodes],
+      edges: [...graph.edges],
+    };
+    this.ctx[Context.root].emit('schematic/graphChanged', {
+      graph: this.activeGraph,
+      mode: 'replace',
+      reason: 'path',
+    });
+    return this.activeGraph;
+  }
+
+  getActiveGraph(): ConeSubgraph | undefined {
+    return this.activeGraph;
+  }
+
+  clear(): void {
+    this.loadGen += 1;
+    this.activeGraph = undefined;
+    this.ctx[Context.root].emit('schematic/graphCleared');
+  }
+
   annotateLiveValues(timePs: bigint, valuesByHierPath: ReadonlyMap<string, string>): void {
-    this.lastAnnotations = { timePs, values: valuesByHierPath };
+    const copy = new Map(valuesByHierPath);
+    this.lastAnnotations = { timePs, values: copy };
+    this.ctx[Context.root].emit('schematic/liveValuesUpdated', {
+      timePs,
+      values: copy,
+    });
   }
 
   getLastAnnotations(): { timePs: bigint; values: ReadonlyMap<string, string> } | undefined {

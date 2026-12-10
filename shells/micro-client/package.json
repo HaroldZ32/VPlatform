@@ -16,6 +16,7 @@
     "@vplatform/kernel": "workspace:*",
     "@vplatform/plugin-chipinsight": "workspace:*",
     "@vplatform/plugin-fim": "workspace:*",
+    "@vplatform/plugin-schematic": "workspace:*",
     "@vplatform/plugin-search": "workspace:*",
     "@vplatform/plugin-terminal": "workspace:*",
     "@vplatform/plugin-vcs": "workspace:*",
