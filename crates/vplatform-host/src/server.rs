@@ -1356,17 +1356,23 @@ impl HostServer {
         }
         let backend_id = params.get("backend_id").and_then(Value::as_str);
         let env_snap = self.env_snap.clone();
+        let processes = Arc::clone(&self.processes);
         let summary = self
             .wave
-            .open_with_command(&path, backend_id, |spec| {
-                env_snap.build_command(
-                    Path::new(&spec.command),
-                    &spec.args,
-                    spec.env_mode,
-                    None,
-                    &spec.extra_env,
-                )
-            })
+            .open_with_spawner(
+                &path,
+                backend_id,
+                |spec| {
+                    env_snap.build_command(
+                        Path::new(&spec.command),
+                        &spec.args,
+                        spec.env_mode,
+                        None,
+                        &spec.extra_env,
+                    )
+                },
+                |cmd| processes.spawn_managed_child(cmd),
+            )
             .map_err(|e| (-32000, e.to_string()))?;
         serde_json::to_value(summary)
             .map_err(|e| (-32000, format!("failed to serialize wave summary: {e}")))

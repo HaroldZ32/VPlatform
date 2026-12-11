@@ -418,3 +418,155 @@ fn running_task_and_pty_keep_their_ids_and_streams() {
     );
     host.close_within_second();
 }
+
+#[test]
+fn closing_stdin_terminates_stalled_external_wave_open_and_query_descendants() {
+    let temp = tempdir().expect("temporary test directory");
+    let fsdb_path = temp.path().join("chip.fsdb");
+    fs::write(&fsdb_path, b"SYNTH_FSDB").expect("write synthetic fsdb");
+    let wave_backend = temp.path().join("stalled_wave_backend.py");
+    fs::write(
+        &wave_backend,
+        r#"import json, os, signal, subprocess, sys, time
+
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+mode = sys.argv[1]
+pid_file = sys.argv[2]
+ready_file = sys.argv[3]
+
+descendant = subprocess.Popen(["/bin/sleep", "60"])
+with open(pid_file + ".tmp", "w", encoding="utf-8") as f:
+    f.write(f"{os.getpid()} {descendant.pid}\n")
+os.replace(pid_file + ".tmp", pid_file)
+
+def read_frame():
+    headers = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        s = line.decode("ascii", errors="replace").strip()
+        if s == "":
+            break
+        if ":" in s:
+            k, v = s.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    n = int(headers.get("content-length", "0"))
+    return json.loads(sys.stdin.buffer.read(n).decode("utf-8"))
+
+def write_frame(obj):
+    data = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(data)}\r\n\r\n".encode("ascii"))
+    sys.stdout.buffer.write(data)
+    sys.stdout.buffer.flush()
+
+while True:
+    req = read_frame()
+    if req is None:
+        break
+    rid = req.get("id")
+    method = req.get("method")
+    if method == "wave/open":
+        if mode == "stall-open":
+            with open(ready_file, "w", encoding="utf-8") as f:
+                f.write("stalled-open\n")
+            time.sleep(60)
+        write_frame({"jsonrpc": "2.0", "id": rid, "result": {
+            "format": "fsdb",
+            "timescale": "1ps",
+            "timescale_fs": 1000,
+            "min_time_ps": 0,
+            "max_time_ps": 50000,
+            "scope_count": 1,
+            "signal_count": 1,
+        }})
+    elif method == "wave/queryValuesAtTime":
+        with open(ready_file, "w", encoding="utf-8") as f:
+            f.write("stalled-query\n")
+        time.sleep(60)
+"#,
+    )
+    .expect("write stalled wave backend");
+
+    let is_pid_running = |pid: &str| {
+        fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|line| {
+            line.rsplit_once(") ")
+                .is_some_and(|(_, state)| !state.starts_with(['Z', 'X']))
+        })
+    };
+
+    for (mode, mux) in [
+        ("stall-open", false),
+        ("stall-open", true),
+        ("stall-query", false),
+        ("stall-query", true),
+    ] {
+        let pid_file = temp.path().join(format!("{mode}-{mux}.pids"));
+        let ready_file = temp.path().join(format!("{mode}-{mux}.ready"));
+        let mut host = Host::new(mux);
+        let reg = host.call(
+            "host/wave.registerBackend",
+            json!({
+                "id": "stalled-fsdb",
+                "extensions": [".fsdb"],
+                "command": "python3",
+                "args": [&wave_backend, mode, &pid_file, &ready_file],
+                "env_mode": "host-clean",
+            }),
+        );
+        assert_eq!(reg["result"]["ok"], true, "{reg}");
+
+        if mode == "stall-open" {
+            let _pending = host.send(
+                "host/wave.open",
+                json!({ "path": fsdb_path.to_string_lossy() }),
+            );
+        } else {
+            let opened = host.call(
+                "host/wave.open",
+                json!({ "path": fsdb_path.to_string_lossy() }),
+            );
+            let sid = opened["result"]["session_id"]
+                .as_str()
+                .expect("session_id")
+                .to_string();
+            let _pending = host.send(
+                "host/wave.queryValuesAtTime",
+                json!({
+                    "session_id": sid,
+                    "paths": ["tb.sig"],
+                    "time_ps": 0,
+                }),
+            );
+        }
+
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while (!pid_file.exists() || !ready_file.exists()) && Instant::now() < wait_deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            pid_file.exists() && ready_file.exists(),
+            "stalled waveform backend ({mode}, mux={mux}) never reached stalled state"
+        );
+
+        let pids: Vec<String> = fs::read_to_string(&pid_file)
+            .expect("read wave backend pids")
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(pids.len(), 2, "expected backend and descendant PIDs");
+
+        host.close_within_second();
+
+        for pid in &pids {
+            let reap_deadline = Instant::now() + Duration::from_secs(1);
+            while is_pid_running(pid) && Instant::now() < reap_deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            if is_pid_running(pid) {
+                let _ = Command::new("kill").args(["-KILL", pid]).status();
+                panic!("waveform process {pid} survived stdin EOF ({mode}, mux={mux})");
+            }
+        }
+    }
+}

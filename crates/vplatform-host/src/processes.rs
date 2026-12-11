@@ -3,11 +3,12 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
-use std::process::{Child, Command};
+use std::process::{Child, ChildStdin, ChildStdout, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+use vp_wave::ManagedChild;
 
 #[derive(Default)]
 pub(crate) struct ProcessGroups {
@@ -48,6 +49,17 @@ impl ProcessGroups {
         Ok(group)
     }
 
+    pub(crate) fn spawn_managed_child(
+        self: &Arc<Self>,
+        command: &mut Command,
+    ) -> io::Result<Box<dyn ManagedChild>> {
+        let group = self.spawn(command, None)?;
+        Ok(Box::new(ManagedWaveChild {
+            processes: Arc::clone(self),
+            group,
+        }))
+    }
+
     pub(crate) fn shutdown(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.closed = true;
@@ -86,6 +98,10 @@ pub(crate) struct Group {
 }
 
 impl Group {
+    pub(crate) fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
+    }
+
     pub(crate) fn terminate(&self, grace: Duration) {
         // A handle can outlive its process group and the OS can reuse the group ID.
         if !self.retired.load(Ordering::Acquire) {
@@ -110,6 +126,62 @@ impl Group {
             && error.kind() != io::ErrorKind::NotFound
         {
             eprintln!("failed to remove daemon socket {}: {error}", path.display());
+        }
+    }
+}
+
+struct ManagedWaveChild {
+    processes: Arc<ProcessGroups>,
+    group: Arc<Group>,
+}
+
+impl ManagedChild for ManagedWaveChild {
+    fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.group
+            .child
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stdin
+            .take()
+    }
+
+    fn take_stdout(&mut self) -> Option<ChildStdout> {
+        self.group
+            .child
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stdout
+            .take()
+    }
+
+    fn has_exited(&mut self) -> bool {
+        if self.group.is_retired() {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // Observe leader exit without reaping so surviving process-group descendants
+            // can still be signaled safely before `wait()`.
+            let stat = format!("/proc/{}/stat", self.group.pid);
+            fs::read_to_string(stat).is_ok_and(|line| {
+                line.rsplit_once(") ")
+                    .is_some_and(|(_, state)| state.starts_with(['Z', 'X']))
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    fn terminate_and_reap(&mut self) {
+        // Keep the leader unreaped while signaling its group so the PGID cannot be reused,
+        // and deregister before waiting so concurrent shutdown cannot signal a reused PGID.
+        self.group.terminate(Duration::ZERO);
+        self.processes.release(&self.group);
+        let mut child = self.group.child.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(error) = child.wait() {
+            eprintln!("could not reap waveform backend process: {error}");
         }
     }
 }

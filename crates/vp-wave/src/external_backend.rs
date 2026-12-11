@@ -13,13 +13,43 @@ use crate::types::{
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::io::{BufReader, BufWriter};
+use std::io::{self, BufReader, BufWriter};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant};
 use vp_protocol::{read_jsonrpc_frame, write_jsonrpc_frame};
+
+/// Lifecycle handle for a spawned external waveform backend child process group.
+///
+/// Host supervisors can implement this trait to register spawned waveform
+/// backends in a shared process-group registry so shutdown cancels stalled
+/// opens and queries concurrently without PID-reuse races.
+pub trait ManagedChild: Send {
+    fn take_stdin(&mut self) -> Option<ChildStdin>;
+    fn take_stdout(&mut self) -> Option<ChildStdout>;
+    fn has_exited(&mut self) -> bool;
+    fn terminate_and_reap(&mut self);
+}
+
+impl ManagedChild for Child {
+    fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.stdin.take()
+    }
+
+    fn take_stdout(&mut self) -> Option<ChildStdout> {
+        self.stdout.take()
+    }
+
+    fn has_exited(&mut self) -> bool {
+        child_has_exited(self)
+    }
+
+    fn terminate_and_reap(&mut self) {
+        terminate(self);
+    }
+}
 
 /// Optional process environment override supplied by the host supervisor (`HostCleanEnv` or
 /// `PlatformBundledEnv`) so proprietary `.fsdb` sidecars run with clean EDA library paths.
@@ -50,7 +80,7 @@ struct ValueQueryResult {
 pub struct SubprocessWaveBackend {
     backend_id: String,
     summary: WaveSummary,
-    child: Child,
+    child: Box<dyn ManagedChild>,
     calls: Option<SyncSender<RpcCall>>,
     rpc_timeout: Duration,
     next_id: u64,
@@ -85,16 +115,68 @@ impl SubprocessWaveBackend {
         path: &Path,
         cmd: Command,
     ) -> Result<Self, WaveError> {
-        Self::open_with_timeout(session_id, backend_id, path, cmd, RPC_TIMEOUT)
+        Self::open_with_spawner(session_id, backend_id, path, cmd, |command| {
+            command
+                .spawn()
+                .map(|child| Box::new(child) as Box<dyn ManagedChild>)
+        })
     }
 
+    /// Spawns an already-configured [`Command`] via a caller-supplied process spawner (such as
+    /// `vplatform-host`'s `ProcessGroups`) so shutdown cancels in-flight handshakes and queries.
+    pub fn open_with_spawner<S>(
+        session_id: String,
+        backend_id: &str,
+        path: &Path,
+        cmd: Command,
+        spawn_child: S,
+    ) -> Result<Self, WaveError>
+    where
+        S: FnOnce(&mut Command) -> io::Result<Box<dyn ManagedChild>>,
+    {
+        Self::open_with_timeout_and_spawner(
+            session_id,
+            backend_id,
+            path,
+            cmd,
+            RPC_TIMEOUT,
+            spawn_child,
+        )
+    }
+
+    #[cfg(test)]
     fn open_with_timeout(
+        session_id: String,
+        backend_id: &str,
+        path: &Path,
+        cmd: Command,
+        rpc_timeout: Duration,
+    ) -> Result<Self, WaveError> {
+        Self::open_with_timeout_and_spawner(
+            session_id,
+            backend_id,
+            path,
+            cmd,
+            rpc_timeout,
+            |command| {
+                command
+                    .spawn()
+                    .map(|child| Box::new(child) as Box<dyn ManagedChild>)
+            },
+        )
+    }
+
+    fn open_with_timeout_and_spawner<S>(
         session_id: String,
         backend_id: &str,
         path: &Path,
         mut cmd: Command,
         rpc_timeout: Duration,
-    ) -> Result<Self, WaveError> {
+        spawn_child: S,
+    ) -> Result<Self, WaveError>
+    where
+        S: FnOnce(&mut Command) -> io::Result<Box<dyn ManagedChild>>,
+    {
         let start = Instant::now();
         #[cfg(unix)]
         {
@@ -105,13 +187,13 @@ impl SubprocessWaveBackend {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
 
-        let mut child = cmd.spawn().map_err(|e| WaveError::ExternalBackend {
+        let mut child = spawn_child(&mut cmd).map_err(|e| WaveError::ExternalBackend {
             backend: backend_id.to_string(),
             message: format!("failed to spawn external waveform backend: {e}"),
         })?;
-        let (Some(child_stdin), Some(child_stdout)) = (child.stdin.take(), child.stdout.take())
+        let (Some(child_stdin), Some(child_stdout)) = (child.take_stdin(), child.take_stdout())
         else {
-            terminate(&mut child);
+            child.terminate_and_reap();
             return Err(WaveError::ExternalBackend {
                 backend: backend_id.to_string(),
                 message: "child stdio unavailable".to_string(),
@@ -131,7 +213,7 @@ impl SubprocessWaveBackend {
                 }
             })
         {
-            terminate(&mut child);
+            child.terminate_and_reap();
             return Err(WaveError::ExternalBackend {
                 backend: backend_id.to_string(),
                 message: format!("cannot start RPC worker: {err}"),
@@ -241,7 +323,7 @@ impl SubprocessWaveBackend {
 
     fn disconnect(&mut self) {
         if self.calls.take().is_some() {
-            terminate(&mut self.child);
+            self.child.terminate_and_reap();
         }
     }
 
@@ -493,15 +575,15 @@ impl Drop for SubprocessWaveBackend {
             .try_send(self.prepare_call("wave/close", json!({}), reply))
             .is_err()
         {
-            terminate(&mut self.child);
+            self.child.terminate_and_reap();
             return;
         }
         drop(calls);
         let deadline = Instant::now() + Duration::from_millis(50);
-        while Instant::now() < deadline && !child_has_exited(&self.child) {
+        while Instant::now() < deadline && !self.child.has_exited() {
             thread::sleep(Duration::from_millis(5));
         }
-        terminate(&mut self.child);
+        self.child.terminate_and_reap();
     }
 }
 
