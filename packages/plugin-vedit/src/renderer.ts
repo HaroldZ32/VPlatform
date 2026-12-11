@@ -4,6 +4,7 @@ import type {
   LspDiagnosticItem,
   PatchPreviewRequest,
 } from '@vplatform/contracts';
+import { highlightSourceToHtml } from './syntaxHighlight.js';
 
 /**
  * Optional Monaco runtime binding seam. When Monaco is loaded in a browser/Micro-Client
@@ -42,6 +43,8 @@ export interface EditorPanelCallbacks {
   onSaveDoc(uri: string): void;
   onCloseDoc(uri: string): void;
   onJumpUpstream(): void;
+  onFormatDoc?(): void;
+  onGotoDefinition?(pos?: { line: number; character: number }): void;
 }
 
 interface FallbackDomScaffold {
@@ -49,15 +52,150 @@ interface FallbackDomScaffold {
   readonly tabs: HTMLElement;
   readonly empty: HTMLElement;
   readonly workspaceArea: HTMLElement;
+  readonly breadcrumb: HTMLElement;
   readonly posInfo: HTMLElement;
+  readonly langBadge: HTMLElement;
+  readonly findBar: HTMLElement;
+  readonly findInput: HTMLInputElement;
+  readonly findCaseChk: HTMLInputElement;
+  readonly findCountEl: HTMLElement;
   readonly diffSlot: HTMLElement;
+  readonly gutter: HTMLElement;
+  readonly highlightPre: HTMLElement;
   readonly textarea: HTMLTextAreaElement;
+  readonly diagSection: HTMLElement;
+  readonly diagHeader: HTMLElement;
   readonly diagList: HTMLElement;
   activeUri?: string;
+  activeLang: string;
+  lastHighlightedText?: string;
+  lastHighlightedLang?: string;
+  lastScrolledRangeKey?: string;
+  lastRenderedLineCount: number;
+  findOpen: boolean;
+  findMatches: number[];
+  findMatchIdx: number;
   callbacks: EditorPanelCallbacks;
 }
 
 const scaffoldByContainer = new WeakMap<HTMLElement, FallbackDomScaffold>();
+
+function computeCursorLineCol(text: string, offset: number): { line: number; col: number } {
+  const safe = Math.max(0, Math.min(offset, text.length));
+  let line = 1;
+  let lastNl = -1;
+  for (let i = 0; i < safe; i += 1) {
+    if (text.charCodeAt(i) === 10) {
+      line += 1;
+      lastNl = i;
+    }
+  }
+  return { line, col: safe - lastNl };
+}
+
+function offsetForLineCol(text: string, line0: number, col0: number): number {
+  let curLine = 0;
+  let idx = 0;
+  while (curLine < line0 && idx < text.length) {
+    const nl = text.indexOf('\n', idx);
+    if (nl === -1) return text.length;
+    idx = nl + 1;
+    curLine += 1;
+  }
+  const nextNl = text.indexOf('\n', idx);
+  const lineEnd = nextNl === -1 ? text.length : nextNl;
+  return Math.min(idx + Math.max(0, col0), lineEnd);
+}
+
+function scrollTextareaToLine(s: FallbackDomScaffold, line0: number, col0 = 0): void {
+  const targetOffset = offsetForLineCol(s.textarea.value, line0, col0);
+  s.textarea.focus?.();
+  s.textarea.setSelectionRange?.(targetOffset, targetOffset);
+  const lineHeightPx = 21;
+  const targetTop = Math.max(0, line0 * lineHeightPx - 120);
+  s.textarea.scrollTop = targetTop;
+  s.highlightPre.scrollTop = targetTop;
+  s.gutter.scrollTop = targetTop;
+  s.posInfo.textContent = `Ln ${line0 + 1}, Col ${col0 + 1}`;
+}
+
+function updateFindMatches(s: FallbackDomScaffold, jumpToMatch = false): void {
+  const query = s.findInput.value;
+  s.findMatches = [];
+  if (!query) {
+    s.findMatchIdx = -1;
+    s.findCountEl.textContent = '';
+    return;
+  }
+  const haystack = s.findCaseChk.checked ? s.textarea.value : s.textarea.value.toLowerCase();
+  const needle = s.findCaseChk.checked ? query : query.toLowerCase();
+  let pos = 0;
+  while (pos <= haystack.length - needle.length) {
+    const found = haystack.indexOf(needle, pos);
+    if (found === -1) break;
+    s.findMatches.push(found);
+    pos = found + Math.max(1, needle.length);
+  }
+  if (s.findMatches.length === 0) {
+    s.findMatchIdx = -1;
+    s.findCountEl.textContent = '0 matches';
+    return;
+  }
+  if (s.findMatchIdx < 0 || s.findMatchIdx >= s.findMatches.length) {
+    s.findMatchIdx = 0;
+  }
+  s.findCountEl.textContent = `${s.findMatchIdx + 1} / ${s.findMatches.length}`;
+  if (jumpToMatch) {
+    const start = s.findMatches[s.findMatchIdx]!;
+    const end = start + query.length;
+    const { line } = computeCursorLineCol(s.textarea.value, start);
+    s.textarea.setSelectionRange?.(start, end);
+    const lineHeightPx = 21;
+    const top = Math.max(0, (line - 1) * lineHeightPx - 120);
+    s.textarea.scrollTop = top;
+    s.highlightPre.scrollTop = top;
+    s.gutter.scrollTop = top;
+    s.posInfo.textContent = `Ln ${line}, Col ${computeCursorLineCol(s.textarea.value, start).col}`;
+  }
+}
+
+function syncHighlightAndGutter(
+  s: FallbackDomScaffold,
+  text: string,
+  lang: string,
+  diagnostics: ReadonlyArray<LspDiagnosticItem>,
+  activeLine1?: number,
+): void {
+  if (s.lastHighlightedText !== text || s.lastHighlightedLang !== lang) {
+    // Trailing newline keeps <pre> scroll height strictly matched with <textarea>.
+    s.highlightPre.innerHTML = `${highlightSourceToHtml(text, lang)}\n`;
+    s.lastHighlightedText = text;
+    s.lastHighlightedLang = lang;
+  }
+
+  const lineCount = text.length === 0 ? 1 : text.split('\n').length;
+  const diagByLine = new Map<number, { sev: number; msg: string }>();
+  for (const d of diagnostics) {
+    const ln1 = d.range.start.line + 1;
+    const sev = d.severity ?? 2;
+    const prev = diagByLine.get(ln1);
+    if (!prev || sev < prev.sev) {
+      diagByLine.set(ln1, { sev, msg: `${d.code ? `[${d.code}] ` : ''}${d.message}` });
+    }
+  }
+
+  const gutterParts: string[] = [];
+  for (let ln = 1; ln <= lineCount; ln += 1) {
+    const d = diagByLine.get(ln);
+    const activeCls = ln === activeLine1 ? ' vp-gutter-active' : '';
+    const dotHtml = d
+      ? `<span class="vp-gutter-dot ${d.sev === 1 ? 'vp-gutter-err' : 'vp-gutter-warn'}" title="${d.msg.replace(/"/g, '&quot;')}">●</span>`
+      : '<span class="vp-gutter-dot"></span>';
+    gutterParts.push(`<div class="vp-gutter-line${activeCls}">${dotHtml}<span>${ln}</span></div>`);
+  }
+  s.gutter.innerHTML = gutterParts.join('');
+  s.lastRenderedLineCount = lineCount;
+}
 
 function ensureScaffold(
   container: HTMLElement,
@@ -76,36 +214,136 @@ function ensureScaffold(
   const tabs = document.createElement('div');
   tabs.className = 'vp-vedit-tabs';
 
-  const empty = document.createElement('p');
+  const empty = document.createElement('div');
   empty.className = 'vp-vedit-empty';
-  empty.textContent = 'Select a file from Files or a finding to open in VEdit.';
+  const emptyTitle = document.createElement('div');
+  emptyTitle.className = 'vp-vedit-empty-title';
+  emptyTitle.textContent = 'VEdit HDL Code Editor';
+  const emptyHint = document.createElement('div');
+  emptyHint.className = 'vp-vedit-empty-hint';
+  emptyHint.textContent =
+    'Select a file from the Files panel, click a Finding, or press Ctrl+P to Quick Open.';
+  empty.append(emptyTitle, emptyHint);
 
   const workspaceArea = document.createElement('div');
   workspaceArea.className = 'vp-vedit-workspace';
 
   const toolbar = document.createElement('div');
   toolbar.className = 'vp-vedit-toolbar';
+  const breadcrumb = document.createElement('span');
+  breadcrumb.className = 'vp-vedit-breadcrumb';
+  const metaRight = document.createElement('div');
+  metaRight.className = 'vp-vedit-toolbar-actions';
   const posInfo = document.createElement('span');
+  posInfo.className = 'vp-vedit-pos';
+  const langBadge = document.createElement('span');
+  langBadge.className = 'vp-vedit-lang-badge';
 
   const saveBtn = document.createElement('button');
+  saveBtn.type = 'button';
+  saveBtn.className = 'vp-btn vp-btn-sm';
   saveBtn.textContent = 'Save';
+  saveBtn.title = 'Save document (Ctrl+S)';
+
+  const findBtn = document.createElement('button');
+  findBtn.type = 'button';
+  findBtn.className = 'vp-btn vp-btn-sm';
+  findBtn.textContent = 'Find';
+  findBtn.title = 'Find in file (Ctrl+F)';
+
+  const formatBtn = document.createElement('button');
+  formatBtn.type = 'button';
+  formatBtn.className = 'vp-btn vp-btn-sm';
+  formatBtn.textContent = 'Format';
+  formatBtn.title = 'Format document (Shift+Alt+F)';
+
+  const defBtn = document.createElement('button');
+  defBtn.type = 'button';
+  defBtn.className = 'vp-btn vp-btn-sm';
+  defBtn.textContent = 'Definition';
+  defBtn.title = 'Go to Definition (F12)';
+
   const upstreamBtn = document.createElement('button');
-  upstreamBtn.textContent = 'Upstream Source';
-  const closeBtn = document.createElement('button');
-  closeBtn.textContent = 'Close';
-  toolbar.append(posInfo, saveBtn, upstreamBtn, closeBtn);
+  upstreamBtn.type = 'button';
+  upstreamBtn.className = 'vp-btn vp-btn-sm';
+  upstreamBtn.textContent = 'Upstream';
+  upstreamBtn.title = 'Jump to upstream generator source';
+
+  metaRight.append(posInfo, langBadge, saveBtn, findBtn, formatBtn, defBtn, upstreamBtn);
+  toolbar.append(breadcrumb, metaRight);
+
+  // Inline Find Bar (Ctrl+F).
+  const findBar = document.createElement('div');
+  findBar.className = 'vp-vedit-findbar';
+  findBar.style.display = 'none';
+  const findInput = document.createElement('input');
+  findInput.type = 'text';
+  findInput.className = 'vp-vedit-find-input';
+  findInput.placeholder = 'Find in current file...';
+  const findCaseLbl = document.createElement('label');
+  findCaseLbl.className = 'vp-vedit-find-opt';
+  const findCaseChk = document.createElement('input');
+  findCaseChk.type = 'checkbox';
+  const findCaseTxt = document.createElement('span');
+  findCaseTxt.textContent = 'Aa';
+  findCaseLbl.append(findCaseChk, findCaseTxt);
+  const findPrevBtn = document.createElement('button');
+  findPrevBtn.type = 'button';
+  findPrevBtn.className = 'vp-btn vp-btn-sm';
+  findPrevBtn.textContent = '↑';
+  findPrevBtn.title = 'Previous match (Shift+Enter)';
+  const findNextBtn = document.createElement('button');
+  findNextBtn.type = 'button';
+  findNextBtn.className = 'vp-btn vp-btn-sm';
+  findNextBtn.textContent = '↓';
+  findNextBtn.title = 'Next match (Enter)';
+  const findCountEl = document.createElement('span');
+  findCountEl.className = 'vp-vedit-find-count';
+  const findCloseBtn = document.createElement('button');
+  findCloseBtn.type = 'button';
+  findCloseBtn.className = 'vp-btn vp-btn-sm';
+  findCloseBtn.textContent = '×';
+  findCloseBtn.title = 'Close find bar (Esc)';
+  findBar.append(findInput, findCaseLbl, findPrevBtn, findNextBtn, findCountEl, findCloseBtn);
 
   const diffSlot = document.createElement('div');
   diffSlot.className = 'vp-vedit-diff-slot';
 
+  // Code surface: line-number gutter + syntax-highlighted overlay + persistent focused textarea.
+  const editorBody = document.createElement('div');
+  editorBody.className = 'vp-vedit-body';
+
+  const gutter = document.createElement('div');
+  gutter.className = 'vp-vedit-gutter';
+  gutter.setAttribute?.('aria-hidden', 'true');
+
+  const codeStage = document.createElement('div');
+  codeStage.className = 'vp-vedit-code-stage';
+
+  const highlightPre = document.createElement('pre');
+  highlightPre.className = 'vp-vedit-highlight';
+  highlightPre.setAttribute?.('aria-hidden', 'true');
+
   const textarea = document.createElement('textarea');
   textarea.className = 'vp-vedit-textarea';
   textarea.spellcheck = false;
+  textarea.setAttribute?.('autocapitalize', 'off');
+  textarea.setAttribute?.('autocomplete', 'off');
+  textarea.setAttribute?.('autocorrect', 'off');
+  textarea.setAttribute?.('wrap', 'off');
 
+  codeStage.append(highlightPre, textarea);
+  editorBody.append(gutter, codeStage);
+
+  const diagSection = document.createElement('div');
+  diagSection.className = 'vp-vedit-diag-tray';
+  const diagHeader = document.createElement('div');
+  diagHeader.className = 'vp-vedit-diag-header';
   const diagList = document.createElement('ul');
   diagList.className = 'vp-vedit-diag-list';
+  diagSection.append(diagHeader, diagList);
 
-  workspaceArea.append(toolbar, diffSlot, textarea, diagList);
+  workspaceArea.append(toolbar, findBar, diffSlot, editorBody, diagSection);
   root.append(tabs, empty, workspaceArea);
   container.append(root);
 
@@ -114,22 +352,151 @@ function ensureScaffold(
     tabs,
     empty,
     workspaceArea,
+    breadcrumb,
     posInfo,
+    langBadge,
+    findBar,
+    findInput,
+    findCaseChk,
+    findCountEl,
     diffSlot,
+    gutter,
+    highlightPre,
     textarea,
+    diagSection,
+    diagHeader,
     diagList,
+    activeLang: 'plaintext',
+    lastRenderedLineCount: 0,
+    findOpen: false,
+    findMatches: [],
+    findMatchIdx: -1,
     callbacks,
+  };
+
+  const openFindBar = () => {
+    scaffold.findOpen = true;
+    findBar.style.display = 'flex';
+    findInput.focus?.();
+    findInput.select?.();
+    updateFindMatches(scaffold, false);
+  };
+
+  const closeFindBar = () => {
+    scaffold.findOpen = false;
+    findBar.style.display = 'none';
+    textarea.focus?.();
+  };
+
+  const updateCursorStatus = () => {
+    const pos = computeCursorLineCol(textarea.value, textarea.selectionStart ?? 0);
+    posInfo.textContent = `Ln ${pos.line}, Col ${pos.col}`;
   };
 
   saveBtn.addEventListener('click', () => {
     if (scaffold.activeUri) scaffold.callbacks.onSaveDoc(scaffold.activeUri);
   });
-  upstreamBtn.addEventListener('click', () => scaffold.callbacks.onJumpUpstream());
-  closeBtn.addEventListener('click', () => {
-    if (scaffold.activeUri) scaffold.callbacks.onCloseDoc(scaffold.activeUri);
+  findBtn.addEventListener('click', openFindBar);
+  formatBtn.addEventListener('click', () => scaffold.callbacks.onFormatDoc?.());
+  defBtn.addEventListener('click', () => {
+    const pos = computeCursorLineCol(textarea.value, textarea.selectionStart ?? 0);
+    scaffold.callbacks.onGotoDefinition?.({ line: pos.line - 1, character: pos.col - 1 });
   });
+  upstreamBtn.addEventListener('click', () => scaffold.callbacks.onJumpUpstream());
+
+  findInput.addEventListener('input', () => {
+    scaffold.findMatchIdx = 0;
+    updateFindMatches(scaffold, true);
+  });
+  findCaseChk.addEventListener('change', () => {
+    scaffold.findMatchIdx = 0;
+    updateFindMatches(scaffold, true);
+  });
+  findNextBtn.addEventListener('click', () => {
+    if (scaffold.findMatches.length > 0) {
+      scaffold.findMatchIdx = (scaffold.findMatchIdx + 1) % scaffold.findMatches.length;
+      updateFindMatches(scaffold, true);
+    }
+  });
+  findPrevBtn.addEventListener('click', () => {
+    if (scaffold.findMatches.length > 0) {
+      scaffold.findMatchIdx =
+        (scaffold.findMatchIdx - 1 + scaffold.findMatches.length) % scaffold.findMatches.length;
+      updateFindMatches(scaffold, true);
+    }
+  });
+  findCloseBtn.addEventListener('click', closeFindBar);
+  findInput.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      closeFindBar();
+    } else if (ev.key === 'Enter') {
+      ev.preventDefault();
+      if (ev.shiftKey) {
+        findPrevBtn.click();
+      } else {
+        findNextBtn.click();
+      }
+    }
+  });
+
+  textarea.addEventListener('scroll', () => {
+    highlightPre.scrollTop = textarea.scrollTop;
+    highlightPre.scrollLeft = textarea.scrollLeft;
+    gutter.scrollTop = textarea.scrollTop;
+  });
+
   textarea.addEventListener('input', () => {
-    if (scaffold.activeUri) scaffold.callbacks.onEditDoc(scaffold.activeUri, textarea.value);
+    highlightPre.innerHTML = `${highlightSourceToHtml(textarea.value, scaffold.activeLang)}\n`;
+    scaffold.lastHighlightedText = textarea.value;
+    scaffold.lastHighlightedLang = scaffold.activeLang;
+    updateCursorStatus();
+    if (scaffold.activeUri) {
+      scaffold.callbacks.onEditDoc(scaffold.activeUri, textarea.value);
+    }
+  });
+
+  textarea.addEventListener('keyup', updateCursorStatus);
+  textarea.addEventListener('click', (ev) => {
+    updateCursorStatus();
+    if (ev.ctrlKey || ev.metaKey) {
+      const pos = computeCursorLineCol(textarea.value, textarea.selectionStart ?? 0);
+      scaffold.callbacks.onGotoDefinition?.({ line: pos.line - 1, character: pos.col - 1 });
+    }
+  });
+
+  textarea.addEventListener('keydown', (ev) => {
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 's') {
+      ev.preventDefault();
+      if (scaffold.activeUri) scaffold.callbacks.onSaveDoc(scaffold.activeUri);
+      return;
+    }
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'f') {
+      ev.preventDefault();
+      openFindBar();
+      return;
+    }
+    if (ev.key === 'F12') {
+      ev.preventDefault();
+      const pos = computeCursorLineCol(textarea.value, textarea.selectionStart ?? 0);
+      scaffold.callbacks.onGotoDefinition?.({ line: pos.line - 1, character: pos.col - 1 });
+      return;
+    }
+    if (ev.shiftKey && ev.altKey && ev.key.toLowerCase() === 'f') {
+      ev.preventDefault();
+      scaffold.callbacks.onFormatDoc?.();
+      return;
+    }
+    if (ev.key === 'Tab') {
+      ev.preventDefault();
+      const start = textarea.selectionStart ?? 0;
+      const end = textarea.selectionEnd ?? start;
+      const before = textarea.value.slice(0, start);
+      const after = textarea.value.slice(end);
+      textarea.value = `${before}  ${after}`;
+      textarea.setSelectionRange?.(start + 2, start + 2);
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    }
   });
 
   scaffoldByContainer.set(container, scaffold);
@@ -137,7 +504,7 @@ function ensureScaffold(
 }
 
 /**
- * Renders the crisp fallback editor UI while preserving the focused `<textarea>` DOM node
+ * Renders the crisp VEdit HDL editor UI while preserving the focused `<textarea>` DOM node
  * across buffer updates so typing, selection, and CJK IME composition are never interrupted.
  */
 export function renderFallbackEditorPanel(
@@ -147,34 +514,61 @@ export function renderFallbackEditorPanel(
 ): void {
   const s = ensureScaffold(container, callbacks);
 
-  // Update tab bar in place.
+  // Update pill tab bar in place with per-tab close button.
   s.tabs.innerHTML = '';
   for (const doc of model.openDocs) {
-    const tab = document.createElement('button');
-    tab.className =
-      doc.uri === model.activeDoc?.uri ? 'vp-vedit-tab vp-vedit-tab-active' : 'vp-vedit-tab';
+    const isActive = doc.uri === model.activeDoc?.uri;
+    const tab = document.createElement('div');
+    tab.className = isActive ? 'vp-vedit-tab vp-vedit-tab-active' : 'vp-vedit-tab';
+    tab.title = doc.path;
+
+    const label = document.createElement('button');
+    label.type = 'button';
+    label.className = 'vp-vedit-tab-label';
     const name = doc.path.split('/').pop() ?? doc.path;
-    tab.textContent = `${name}${doc.isDirty ? ' ●' : ''} [${doc.languageId}]`;
-    tab.addEventListener('click', () => s.callbacks.onSelectDoc(doc.uri));
+    label.textContent = `${name}${doc.isDirty ? ' ●' : ''}`;
+    label.addEventListener('click', () => s.callbacks.onSelectDoc(doc.uri));
+
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'vp-vedit-tab-close';
+    closeBtn.textContent = '×';
+    closeBtn.title = `Close ${name}`;
+    closeBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation?.();
+      s.callbacks.onCloseDoc(doc.uri);
+    });
+
+    tab.append(label, closeBtn);
     s.tabs.append(tab);
   }
 
   if (!model.activeDoc) {
     s.activeUri = undefined;
+    s.activeLang = 'plaintext';
     s.textarea.value = '';
-    s.empty.style.display = '';
+    s.highlightPre.innerHTML = '';
+    s.gutter.innerHTML = '';
+    s.lastHighlightedText = undefined;
+    s.lastScrolledRangeKey = undefined;
+    s.empty.style.display = 'flex';
     s.workspaceArea.style.display = 'none';
     return;
   }
 
   const active = model.activeDoc;
+  const switchedDoc = s.activeUri !== active.uri;
   s.activeUri = active.uri;
+  s.activeLang = active.languageId;
   s.empty.style.display = 'none';
-  s.workspaceArea.style.display = '';
+  s.workspaceArea.style.display = 'flex';
 
   const ln = (active.activeRange?.start.line ?? 0) + 1;
   const col = (active.activeRange?.start.character ?? 0) + 1;
-  s.posInfo.textContent = `${active.path} — Ln ${ln}, Col ${col} (UTF-16) | ${model.diagnostics.length} diagnostic(s)`;
+  s.breadcrumb.textContent = active.path;
+  s.breadcrumb.title = active.path;
+  s.posInfo.textContent = `Ln ${ln}, Col ${col}`;
+  s.langBadge.textContent = active.languageId.toUpperCase();
 
   // Update Patch Diff Preview slot without touching the persistent textarea.
   s.diffSlot.innerHTML = '';
@@ -199,13 +593,20 @@ export function renderFallbackEditorPanel(
     pre.textContent = `--- original\n${req.originalText}\n+++ proposed\n${req.proposedText}`;
     diffBox.append(pre);
 
+    const actions = document.createElement('div');
+    actions.className = 'vp-vedit-diff-actions';
     const acceptBtn = document.createElement('button');
+    acceptBtn.type = 'button';
+    acceptBtn.className = 'vp-btn vp-btn-primary';
     acceptBtn.textContent = 'Accept Patch';
     acceptBtn.addEventListener('click', () => resolve('accepted'));
     const rejectBtn = document.createElement('button');
+    rejectBtn.type = 'button';
+    rejectBtn.className = 'vp-btn';
     rejectBtn.textContent = 'Reject';
     rejectBtn.addEventListener('click', () => resolve('rejected'));
-    diffBox.append(acceptBtn, rejectBtn);
+    actions.append(acceptBtn, rejectBtn);
+    diffBox.append(actions);
     s.diffSlot.append(diffBox);
   }
 
@@ -215,12 +616,53 @@ export function renderFallbackEditorPanel(
     s.textarea.value = model.activeText;
   }
 
-  // Update diagnostics list in place.
+  syncHighlightAndGutter(s, model.activeText, active.languageId, model.diagnostics, ln);
+
+  const rangeKey = active.activeRange
+    ? `${active.uri}:${active.activeRange.start.line}:${active.activeRange.start.character}:${active.activeRange.end.line}:${active.activeRange.end.character}`
+    : undefined;
+  if (active.activeRange && (switchedDoc || rangeKey !== s.lastScrolledRangeKey)) {
+    const lineHeightPx = 21;
+    const top = Math.max(0, active.activeRange.start.line * lineHeightPx - 120);
+    s.textarea.scrollTop = top;
+    s.highlightPre.scrollTop = top;
+    s.gutter.scrollTop = top;
+    s.lastScrolledRangeKey = rangeKey;
+  } else if (!active.activeRange && switchedDoc) {
+    s.lastScrolledRangeKey = undefined;
+  }
+
+  // Update inline diagnostics footer tray cleanly (hidden when 0 diagnostics).
   s.diagList.innerHTML = '';
-  for (const d of model.diagnostics) {
-    const li = document.createElement('li');
-    const sev = d.severity === 1 ? 'ERR' : d.severity === 2 ? 'WARN' : 'INFO';
-    li.textContent = `[${sev}] L${d.range.start.line + 1}:${d.range.start.character + 1} ${d.code ?? ''} ${d.message}`;
-    s.diagList.append(li);
+  if (model.diagnostics.length === 0) {
+    s.diagSection.style.display = 'none';
+  } else {
+    s.diagSection.style.display = 'flex';
+    const errCnt = model.diagnostics.filter((d) => d.severity === 1).length;
+    const warnCnt = model.diagnostics.filter((d) => d.severity === 2).length;
+    s.diagHeader.textContent = `File Diagnostics (${model.diagnostics.length}) — ${errCnt} error(s), ${warnCnt} warning(s)`;
+    for (const d of model.diagnostics) {
+      const li = document.createElement('li');
+      const sevCls = d.severity === 1 ? 'vp-diag-err' : d.severity === 2 ? 'vp-diag-warn' : 'vp-diag-info';
+      li.className = `vp-vedit-diag-row ${sevCls}`;
+      const badge = document.createElement('span');
+      badge.className = 'vp-vedit-diag-sev';
+      badge.textContent = d.severity === 1 ? 'ERR' : d.severity === 2 ? 'WARN' : 'INFO';
+      const loc = document.createElement('span');
+      loc.className = 'vp-vedit-diag-loc';
+      loc.textContent = `L${d.range.start.line + 1}:${d.range.start.character + 1}`;
+      const code = document.createElement('span');
+      code.className = 'vp-vedit-diag-code';
+      code.textContent = d.code ? String(d.code) : '';
+      const msg = document.createElement('span');
+      msg.className = 'vp-vedit-diag-msg';
+      msg.textContent = d.message;
+      msg.title = d.message;
+      li.append(badge, loc, code, msg);
+      li.addEventListener('click', () => {
+        scrollTextareaToLine(s, d.range.start.line, d.range.start.character);
+      });
+      s.diagList.append(li);
+    }
   }
 }

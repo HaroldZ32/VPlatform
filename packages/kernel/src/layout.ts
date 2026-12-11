@@ -1,8 +1,14 @@
 import { Context, Service } from 'cordis';
-import { createDockview, type DockviewApi, type IContentRenderer } from 'dockview-core';
+import {
+  createDockview,
+  type AddPanelOptions,
+  type DockviewApi,
+  type IContentRenderer,
+} from 'dockview-core';
 import type { Dispose, LayoutService, PanelSpec } from '@vplatform/contracts';
 
 type PanelFactory = (container: HTMLElement, params?: Record<string, unknown>) => Dispose | void;
+type DockZone = NonNullable<PanelSpec['location']>;
 
 class DockviewPanelRenderer implements IContentRenderer {
   readonly element: HTMLElement;
@@ -30,7 +36,8 @@ class DockviewPanelRenderer implements IContentRenderer {
 
 /**
  * Cordis `LayoutService` backed by `dockview-core` in browser/micro-client DOM,
- * with a deterministic headless state model for Node.js tests.
+ * with spatial 4-zone docking (`left` / `center` / `right` / `bottom`), VEdit UI-Mosaic
+ * 8px card gaps, and a deterministic headless state model for Node.js tests.
  */
 export class LayoutKernelService extends Service implements LayoutService {
   private readonly factories = new Map<string, PanelFactory>();
@@ -38,6 +45,7 @@ export class LayoutKernelService extends Service implements LayoutService {
   private dockview: DockviewApi | undefined;
   private container: HTMLElement | undefined;
   private vncCrisp = false;
+  private readonly sizedZones = new Set<DockZone>();
 
   constructor(ctx: Context, options?: { container?: HTMLElement; vncCrisp?: boolean }) {
     super(ctx, 'layout');
@@ -51,6 +59,12 @@ export class LayoutKernelService extends Service implements LayoutService {
     this.container = container;
     this.applyVncCrispClass();
     this.dockview = createDockview(container, {
+      defaultRenderer: 'always',
+      theme: {
+        name: 'vplatform-mosaic',
+        className: 'vp-dockview-theme',
+        gap: 8,
+      },
       createComponent: (opts) => {
         const factory =
           this.factories.get(opts.name) ??
@@ -59,6 +73,15 @@ export class LayoutKernelService extends Service implements LayoutService {
           });
         return new DockviewPanelRenderer(factory);
       },
+    });
+    this.dockview.onDidRemovePanel((panel) => {
+      this.panels.delete(panel.id);
+    });
+    if (container.clientWidth > 0 && container.clientHeight > 0) {
+      this.dockview.layout(container.clientWidth, container.clientHeight);
+    }
+    this.dockview.onDidLayoutChange(() => {
+      this.applyPendingZoneProportions();
     });
   }
 
@@ -79,21 +102,170 @@ export class LayoutKernelService extends Service implements LayoutService {
     };
   }
 
-  openPanel(spec: PanelSpec): Dispose {
-    this.panels.set(spec.id, spec);
-    if (this.dockview) {
-      const existing = this.dockview.getPanel(spec.id);
-      if (existing) {
-        existing.api.setActive();
-      } else {
-        this.dockview.addPanel({
-          id: spec.id,
-          component: spec.component,
-          title: spec.title,
-          params: spec.params,
-        });
+  private findLivePanelInZone(zone: DockZone): string | undefined {
+    if (!this.dockview) return undefined;
+    for (const [id, spec] of this.panels) {
+      if ((spec.location ?? 'center') === zone && this.dockview.getPanel(id)) {
+        return id;
       }
     }
+    return undefined;
+  }
+
+  private buildDockviewAddOptions(spec: PanelSpec): AddPanelOptions {
+    const zone: DockZone = spec.location ?? 'center';
+    const inactive = spec.params?.inactive === true;
+    const base: AddPanelOptions = {
+      id: spec.id,
+      component: spec.component,
+      title: spec.title,
+      params: spec.params,
+      inactive,
+    };
+
+    // 1. If the target zone already has an open panel, dock as a sibling tab in the same group.
+    const sameZone = this.findLivePanelInZone(zone);
+    if (sameZone) {
+      return {
+        ...base,
+        floating: false,
+        position: { referencePanel: sameZone, direction: 'within' },
+      };
+    }
+
+    const centerAnchor = this.findLivePanelInZone('center');
+    const leftAnchor = this.findLivePanelInZone('left');
+    const rightAnchor = this.findLivePanelInZone('right');
+    const bottomAnchor = this.findLivePanelInZone('bottom');
+
+    // 2. Otherwise anchor spatially relative to center (or available neighbor) with VEdit IDE proportions.
+    if (zone === 'left') {
+      const ref = centerAnchor ?? bottomAnchor ?? rightAnchor;
+      return ref
+        ? {
+            ...base,
+            floating: false,
+            position: { referencePanel: ref, direction: 'left' },
+            initialWidth: 270,
+            minimumWidth: 180,
+          }
+        : { ...base, initialWidth: 270, minimumWidth: 180 };
+    }
+
+    if (zone === 'right') {
+      const ref = centerAnchor ?? bottomAnchor ?? leftAnchor;
+      return ref
+        ? {
+            ...base,
+            floating: false,
+            position: { referencePanel: ref, direction: 'right' },
+            initialWidth: 320,
+            minimumWidth: 200,
+          }
+        : { ...base, initialWidth: 320, minimumWidth: 200 };
+    }
+
+    if (zone === 'bottom') {
+      const ref = centerAnchor ?? rightAnchor ?? leftAnchor;
+      return ref
+        ? {
+            ...base,
+            floating: false,
+            position: { referencePanel: ref, direction: 'below' },
+            initialHeight: 240,
+            minimumHeight: 130,
+          }
+        : { ...base, initialHeight: 240, minimumHeight: 130 };
+    }
+
+    // zone === 'center'
+    if (leftAnchor) {
+      return {
+        ...base,
+        floating: false,
+        position: { referencePanel: leftAnchor, direction: 'right' },
+      };
+    }
+    if (rightAnchor) {
+      return {
+        ...base,
+        floating: false,
+        position: { referencePanel: rightAnchor, direction: 'left' },
+      };
+    }
+    if (bottomAnchor) {
+      return {
+        ...base,
+        floating: false,
+        position: { referencePanel: bottomAnchor, direction: 'above' },
+      };
+    }
+    return base;
+  }
+
+  private applyPendingZoneProportions(): void {
+    if (!this.dockview || this.dockview.groups.length <= 1) return;
+    const totalW = this.dockview.width;
+    const totalH = this.dockview.height;
+    if (totalW <= 100 || totalH <= 100) return;
+
+    const leftId = this.findLivePanelInZone('left');
+    if (leftId && !this.sizedZones.has('left')) {
+      const leftPanel = this.dockview.getPanel(leftId);
+      if (leftPanel?.group) {
+        const targetW = Math.min(276, Math.max(220, Math.round(totalW * 0.195)));
+        this.sizedZones.add('left');
+        leftPanel.group.api.setSize({ width: targetW });
+      }
+    }
+
+    const rightId = this.findLivePanelInZone('right');
+    if (rightId && !this.sizedZones.has('right')) {
+      const rightPanel = this.dockview.getPanel(rightId);
+      if (rightPanel?.group) {
+        const targetW = Math.min(340, Math.max(240, Math.round(totalW * 0.24)));
+        this.sizedZones.add('right');
+        rightPanel.group.api.setSize({ width: targetW });
+      }
+    }
+
+    const bottomId = this.findLivePanelInZone('bottom');
+    if (bottomId && !this.sizedZones.has('bottom')) {
+      const bottomPanel = this.dockview.getPanel(bottomId);
+      if (bottomPanel?.group) {
+        const targetH = Math.min(235, Math.max(175, Math.round(totalH * 0.285)));
+        this.sizedZones.add('bottom');
+        bottomPanel.group.api.setSize({ height: targetH });
+      }
+    }
+  }
+
+  openPanel(spec: PanelSpec): Dispose {
+    const existingPanel = this.dockview?.getPanel(spec.id);
+    if (existingPanel) {
+      this.panels.set(spec.id, spec);
+      if (spec.params?.inactive !== true) {
+        existingPanel.api.setActive();
+      }
+    } else if (this.dockview) {
+      const zone: DockZone = spec.location ?? 'center';
+      const isNewZoneGroup = !this.findLivePanelInZone(zone);
+      if (isNewZoneGroup) {
+        this.sizedZones.delete(zone);
+      }
+      const opts = this.buildDockviewAddOptions(spec);
+      this.panels.set(spec.id, spec);
+      this.dockview.addPanel(opts);
+      if (isNewZoneGroup) {
+        this.applyPendingZoneProportions();
+        if (typeof requestAnimationFrame === 'function') {
+          requestAnimationFrame(() => this.applyPendingZoneProportions());
+        }
+      }
+    } else {
+      this.panels.set(spec.id, spec);
+    }
+
     let disposed = false;
     const cleanup = () => {
       if (disposed) return;

@@ -17,6 +17,62 @@ export interface ProjectPanelCallbacks {
   onToggleAutoHotReload?(enabled: boolean): void;
 }
 
+interface FilesTreeUiState {
+  readonly collapsedDirs: Set<string>;
+  filterText: string;
+  selectedPath?: string;
+}
+
+const filesUiStateByContainer = new WeakMap<HTMLElement, FilesTreeUiState>();
+
+function getFilesUiState(container: HTMLElement): FilesTreeUiState {
+  let state = filesUiStateByContainer.get(container);
+  if (!state) {
+    state = { collapsedDirs: new Set<string>(), filterText: '' };
+    filesUiStateByContainer.set(container, state);
+  }
+  return state;
+}
+
+function getFileExtBadge(fileName: string): { label: string; cls: string } {
+  const dot = fileName.lastIndexOf('.');
+  const ext = dot >= 0 ? fileName.slice(dot + 1).toLowerCase() : '';
+  switch (ext) {
+    case 'sv':
+    case 'svh':
+    case 'svi':
+      return { label: 'SV', cls: 'vp-ext-sv' };
+    case 'v':
+    case 'vh':
+    case 'vl':
+      return { label: 'V', cls: 'vp-ext-v' };
+    case 'vhd':
+    case 'vhdl':
+      return { label: 'VHD', cls: 'vp-ext-vhdl' };
+    case 'f':
+    case 'fl':
+      return { label: 'F', cls: 'vp-ext-fl' };
+    case 'sdc':
+    case 'sgdc':
+    case 'tcl':
+    case 'upf':
+      return { label: 'TCL', cls: 'vp-ext-tcl' };
+    case 'py':
+    case 'pyi':
+      return { label: 'PY', cls: 'vp-ext-py' };
+    case 'scala':
+    case 'sc':
+      return { label: 'SC', cls: 'vp-ext-scala' };
+    case 'toml':
+    case 'json':
+    case 'yaml':
+    case 'yml':
+      return { label: 'CFG', cls: 'vp-ext-cfg' };
+    default:
+      return { label: 'TXT', cls: 'vp-ext-other' };
+  }
+}
+
 function createSeverityBadge(dot: 'error' | 'warning' | 'clean', err: number, warn: number): HTMLElement | null {
   if (dot === 'clean') return null;
   const badge = document.createElement('span');
@@ -26,23 +82,71 @@ function createSeverityBadge(dot: 'error' | 'warning' | 'clean', err: number, wa
   return badge;
 }
 
+function nodeMatchesFilter(node: FilesTreeNodeView, needle: string): boolean {
+  if (!needle) return true;
+  if (node.name.toLowerCase().includes(needle)) return true;
+  if (node.isDir) {
+    return node.children.some((ch) => nodeMatchesFilter(ch, needle));
+  }
+  return false;
+}
+
 function renderTreeNodes(
   nodes: ReadonlyArray<FilesTreeNodeView>,
   depth: number,
+  uiState: FilesTreeUiState,
   callbacks: FilesPanelCallbacks,
+  rerender: () => void,
 ): HTMLElement {
   const ul = document.createElement('ul');
   ul.className = 'vp-files-list';
+  const needle = uiState.filterText.trim().toLowerCase();
+
   for (const node of nodes) {
+    if (!nodeMatchesFilter(node, needle)) continue;
+
     const li = document.createElement('li');
     li.className = node.isDir ? 'vp-tree-dir' : 'vp-tree-file';
-    li.style.paddingLeft = `${depth * 12}px`;
 
     const row = document.createElement('div');
-    row.className = `vp-tree-row${node.inFilelist ? ' vp-in-filelist' : ''}`;
-    const label = document.createElement('span');
-    label.textContent = node.isDir ? `▸ ${node.name}` : node.name;
-    row.append(label);
+    const isSelected = !node.isDir && uiState.selectedPath === node.path;
+    row.className = `vp-tree-row${node.inFilelist ? ' vp-in-filelist' : ''}${isSelected ? ' vp-tree-selected' : ''}`;
+    row.style.paddingLeft = `${8 + depth * 14}px`;
+    row.title = node.path;
+
+    const isCollapsed = node.isDir && !needle && uiState.collapsedDirs.has(node.path);
+
+    if (node.isDir) {
+      const caret = document.createElement('span');
+      caret.className = 'vp-tree-caret';
+      caret.textContent = isCollapsed ? '▸' : '▾';
+      const label = document.createElement('span');
+      label.className = 'vp-tree-name vp-tree-dir-name';
+      label.textContent = node.name;
+      row.append(caret, label);
+      row.addEventListener('click', () => {
+        if (uiState.collapsedDirs.has(node.path)) {
+          uiState.collapsedDirs.delete(node.path);
+        } else {
+          uiState.collapsedDirs.add(node.path);
+        }
+        rerender();
+      });
+    } else {
+      const ext = getFileExtBadge(node.name);
+      const pill = document.createElement('span');
+      pill.className = `vp-file-ext ${ext.cls}`;
+      pill.textContent = ext.label;
+      const label = document.createElement('span');
+      label.className = 'vp-tree-name';
+      label.textContent = node.name;
+      row.append(pill, label);
+      row.addEventListener('click', () => {
+        uiState.selectedPath = node.path;
+        rerender();
+        callbacks.onOpenFile(node.path);
+      });
+    }
 
     const badge = createSeverityBadge(
       node.diagnostic.dot,
@@ -51,13 +155,10 @@ function renderTreeNodes(
     );
     if (badge) row.append(badge);
 
-    if (!node.isDir) {
-      row.addEventListener('click', () => callbacks.onOpenFile(node.path));
-    }
     li.append(row);
 
-    if (node.isDir && node.children.length > 0) {
-      li.append(renderTreeNodes(node.children, depth + 1, callbacks));
+    if (node.isDir && !isCollapsed && node.children.length > 0) {
+      li.append(renderTreeNodes(node.children, depth + 1, uiState, callbacks, rerender));
     }
     ul.append(li);
   }
@@ -65,14 +166,26 @@ function renderTreeNodes(
 }
 
 /**
- * Renders the `Files` Dockview panel with workspace directory tree and the
- * `From filelist (N)` section for external IP sources outside `rootDir`.
+ * Renders the `Files` Dockview panel with collapsible workspace directory tree,
+ * file-type pills, VEdit diagnostic dots, quick filter, and `From filelist (N)`.
  */
 export function renderFilesPanel(
   container: HTMLElement,
   model: FilesTreeViewModel,
   callbacks: FilesPanelCallbacks,
 ): void {
+  const uiState = getFilesUiState(container);
+  const rerender = () => renderFilesPanel(container, model, callbacks);
+
+  const prevFilterFocus =
+    typeof document !== 'undefined' &&
+    typeof HTMLInputElement !== 'undefined' &&
+    document.activeElement instanceof HTMLInputElement &&
+    document.activeElement.className === 'vp-files-filter-input';
+  const prevSelectionStart = prevFilterFocus
+    ? (document.activeElement as HTMLInputElement).selectionStart
+    : null;
+
   container.innerHTML = '';
   const root = document.createElement('div');
   root.className = 'vp-workspace-files';
@@ -80,17 +193,55 @@ export function renderFilesPanel(
   const header = document.createElement('div');
   header.className = 'vp-panel-header';
   const title = document.createElement('span');
+  title.className = 'vp-panel-header-title';
+  const dirName = model.rootDir ? (model.rootDir.split('/').filter(Boolean).pop() ?? model.rootDir) : '';
   title.textContent = model.rootDir
-    ? `Files (${model.filelistCount} in filelist)`
+    ? `${dirName} (${model.filelistCount} in .f)`
     : 'No workspace open';
+  title.title = model.rootDir || '';
   const reloadBtn = document.createElement('button');
+  reloadBtn.type = 'button';
+  reloadBtn.className = 'vp-btn vp-btn-sm';
   reloadBtn.textContent = 'Reload';
   reloadBtn.addEventListener('click', () => callbacks.onReload());
   header.append(title, reloadBtn);
   root.append(header);
 
+  if (model.rootDir) {
+    const filterBar = document.createElement('div');
+    filterBar.className = 'vp-files-filter-bar';
+    const filterInput = document.createElement('input');
+    filterInput.type = 'text';
+    filterInput.className = 'vp-files-filter-input';
+    filterInput.placeholder = 'Filter files...';
+    filterInput.value = uiState.filterText;
+    filterInput.addEventListener('input', () => {
+      uiState.filterText = filterInput.value;
+      rerender();
+    });
+    filterBar.append(filterInput);
+    root.append(filterBar);
+
+    if (prevFilterFocus) {
+      queueMicrotask(() => {
+        filterInput.focus?.();
+        if (prevSelectionStart !== null) {
+          filterInput.setSelectionRange?.(prevSelectionStart, prevSelectionStart);
+        }
+      });
+    }
+  }
+
+  const treeScroll = document.createElement('div');
+  treeScroll.className = 'vp-files-scroll';
+
   if (model.tree.length > 0) {
-    root.append(renderTreeNodes(model.tree, 0, callbacks));
+    treeScroll.append(renderTreeNodes(model.tree, 0, uiState, callbacks, rerender));
+  } else if (!model.rootDir) {
+    const empty = document.createElement('div');
+    empty.className = 'vp-empty-state';
+    empty.textContent = 'Click Open Folder… in the toolbar to open an RTL workspace.';
+    treeScroll.append(empty);
   }
 
   if (model.externalFiles.length > 0) {
@@ -103,26 +254,42 @@ export function renderFilesPanel(
 
     const ul = document.createElement('ul');
     ul.className = 'vp-files-list';
+    const needle = uiState.filterText.trim().toLowerCase();
     for (const ext of model.externalFiles) {
+      if (needle && !ext.displayName.toLowerCase().includes(needle)) continue;
       const li = document.createElement('li');
-      li.className = 'vp-tree-file vp-in-filelist';
-      li.title = ext.fullPath;
+      li.className = 'vp-tree-file';
+      const row = document.createElement('div');
+      row.className = 'vp-tree-row vp-in-filelist';
+      row.style.paddingLeft = '12px';
+      row.title = ext.fullPath;
+      const extBadge = getFileExtBadge(ext.displayName);
+      const pill = document.createElement('span');
+      pill.className = `vp-file-ext ${extBadge.cls}`;
+      pill.textContent = extBadge.label;
       const span = document.createElement('span');
+      span.className = 'vp-tree-name';
       span.textContent = ext.displayName;
-      li.append(span);
+      row.append(pill, span);
       const badge = createSeverityBadge(
         ext.diagnostic.dot,
         ext.diagnostic.errorCount,
         ext.diagnostic.warningCount,
       );
-      if (badge) li.append(badge);
-      li.addEventListener('click', () => callbacks.onOpenFile(ext.fullPath));
+      if (badge) row.append(badge);
+      row.addEventListener('click', () => {
+        uiState.selectedPath = ext.fullPath;
+        rerender();
+        callbacks.onOpenFile(ext.fullPath);
+      });
+      li.append(row);
       ul.append(li);
     }
     extSection.append(ul);
-    root.append(extSection);
+    treeScroll.append(extSection);
   }
 
+  root.append(treeScroll);
   container.append(root);
 }
 

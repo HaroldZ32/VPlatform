@@ -4,6 +4,7 @@ import { Context, Service } from 'cordis';
 import { createLspRange0Based, createSourceSpan1Based } from '@vplatform/contracts';
 import VEditEditorService, {
   detectLanguageId,
+  highlightSourceToHtml,
   renderFallbackEditorPanel,
 } from '../dist/index.js';
 
@@ -558,4 +559,263 @@ test('saveDocument keeps document dirty and reports written snapshot if buffer c
 
   await editorFiber.dispose();
   await env.root.fiber.dispose();
+});
+
+test('highlightSourceToHtml highlights SystemVerilog, VHDL, Tcl, escapes HTML, and caps oversized text', () => {
+  const svHtml = highlightSourceToHtml(
+    '// comment <tag>\nmodule top #(parameter W = 8\'hFF) (\n  input logic clk,\n  output logic [7:0] q\n);\n  `define MACRO 1\n  $display("hi & bye");\nendmodule',
+    'systemverilog',
+  );
+  assert.match(svHtml, /<span class="vp-syn-comment">\/\/ comment &lt;tag&gt;<\/span>/);
+  assert.match(svHtml, /<span class="vp-syn-keyword">module<\/span>/);
+  assert.match(svHtml, /<span class="vp-syn-type">logic<\/span>/);
+  assert.match(svHtml, /<span class="vp-syn-number">8'hFF<\/span>/);
+  assert.match(svHtml, /<span class="vp-syn-preproc">`define<\/span>/);
+  assert.match(svHtml, /<span class="vp-syn-func">\$display<\/span>/);
+  assert.match(svHtml, /<span class="vp-syn-string">"hi &amp; bye"<\/span>/);
+
+  const vhdlHtml = highlightSourceToHtml('-- vhdl comment\nentity alu is\n  port (a : in std_logic);\nend entity;', 'vhdl');
+  assert.match(vhdlHtml, /<span class="vp-syn-comment">-- vhdl comment<\/span>/);
+  assert.match(vhdlHtml, /<span class="vp-syn-keyword">entity<\/span>/);
+  assert.match(vhdlHtml, /<span class="vp-syn-type">std_logic<\/span>/);
+
+  const tclHtml = highlightSourceToHtml('# constraint\ncreate_clock -period 10 [get_ports clk]', 'tcl');
+  assert.match(tclHtml, /<span class="vp-syn-comment"># constraint<\/span>/);
+  assert.match(tclHtml, /<span class="vp-syn-keyword">create_clock<\/span>/);
+
+  // Oversized text falls back cleanly to HTML-escaped plain text without emitting span tags.
+  const huge = '<wire> '.repeat(30_000);
+  const hugeHtml = highlightSourceToHtml(huge, 'systemverilog');
+  assert.equal(hugeHtml.includes('<span'), false);
+  assert.ok(hugeHtml.startsWith('&lt;wire&gt; '));
+});
+
+test('editor.saveAll, editor.format, and editor.gotoDefinition execute end-to-end against LSP', async () => {
+  const files = new Map([
+    ['/proj/top.sv', 'module top;\n  sub u0();\nendmodule\n'],
+    ['/proj/sub.sv', 'module sub;\nendmodule\n'],
+  ]);
+  const env = createMockKernelForEditor(files);
+  await env.init();
+
+  env.root.lsp.registerLanguageServer({
+    id: 'mock-sv-lsp',
+    languageIds: ['systemverilog'],
+    request: async (method) => {
+      if (method === 'textDocument/definition') {
+        return {
+          uri: 'file:///proj/sub.sv',
+          range: { start: { line: 0, character: 7 }, end: { line: 0, character: 10 } },
+        };
+      }
+      if (method === 'textDocument/formatting') {
+        return [
+          {
+            range: { start: { line: 1, character: 0 }, end: { line: 1, character: 11 } },
+            newText: '    sub u0();',
+          },
+        ];
+      }
+      return undefined;
+    },
+    notify() {},
+  });
+
+  const editorFiber = env.root.use(VEditEditorService, { openPanelOnStart: false });
+  await editorFiber;
+
+  await env.root.editor.openFile('/proj/top.sv');
+  // Format via command applies TextEdit[] into active buffer.
+  const formattedEdits = await env.root.command.executeCommand('editor.format');
+  assert.equal(Array.isArray(formattedEdits), true);
+  assert.equal(formattedEdits.length, 1);
+  assert.equal(
+    env.root.editor.getDocumentText('/proj/top.sv'),
+    'module top;\n    sub u0();\nendmodule\n',
+  );
+  assert.equal(env.root.editor.getOpenDocuments()[0].isDirty, true);
+
+  // SaveAll persists dirty documents.
+  await env.root.command.executeCommand('editor.saveAll');
+  assert.equal(files.get('/proj/top.sv'), 'module top;\n    sub u0();\nendmodule\n');
+  assert.equal(env.root.editor.getOpenDocuments()[0].isDirty, false);
+
+  // GotoDefinition jumps to sub.sv and sets it as the active document.
+  const defRes = await env.root.command.executeCommand('editor.gotoDefinition', { line: 1, character: 4 });
+  assert.ok(defRes);
+  const docs = env.root.editor.getOpenDocuments();
+  assert.equal(docs.length, 2);
+  const subDoc = docs.find((d) => d.path === '/proj/sub.sv');
+  assert.ok(subDoc);
+  assert.equal(subDoc.activeRange?.start.line, 0);
+  assert.equal(subDoc.activeRange?.start.character, 7);
+
+  await editorFiber.dispose();
+  await env.root.fiber.dispose();
+});
+
+test('editor.format discards stale LSP edits if the document version changes mid-request', async () => {
+  const files = new Map([['/proj/race_fmt.sv', 'module m;\n  wire a;\nendmodule\n']]);
+  const env = createMockKernelForEditor(files);
+  await env.init();
+
+  let resolveFormat;
+  env.root.lsp.registerLanguageServer({
+    id: 'mock-slow-fmt',
+    languageIds: ['systemverilog'],
+    request: async (method) => {
+      if (method === 'textDocument/formatting') {
+        return new Promise((resolve) => {
+          resolveFormat = resolve;
+        });
+      }
+      return undefined;
+    },
+    notify() {},
+  });
+
+  const editorFiber = env.root.use(VEditEditorService, { openPanelOnStart: false });
+  await editorFiber;
+  await env.root.editor.openFile('/proj/race_fmt.sv');
+
+  // Start async format against v1, then user inserts a line (v2) before LSP responds.
+  const fmtPromise = env.root.command.executeCommand('editor.format');
+  const userEdited = 'module m;\n  wire newly_typed;\n  wire a;\nendmodule\n';
+  env.root.editor.updateBuffer('/proj/race_fmt.sv', userEdited);
+
+  // LSP returns stale whole-file edits computed for v1.
+  resolveFormat([
+    {
+      range: { start: { line: 0, character: 0 }, end: { line: 3, character: 0 } },
+      newText: 'module m;\n    wire a;\nendmodule\n',
+    },
+  ]);
+  const applied = await fmtPromise;
+  assert.deepEqual(applied, [], 'stale formatting edits must be rejected when doc.version moved');
+  assert.equal(
+    env.root.editor.getDocumentText('/proj/race_fmt.sv'),
+    userEdited,
+    'newer user edits must never be overwritten by stale formatting response',
+  );
+
+  await editorFiber.dispose();
+  await env.root.fiber.dispose();
+});
+
+test('renderFallbackEditorPanel scrolls to requested activeRange even on two-render openSpan sequence', () => {
+  class ScrollMockEl {
+    constructor(tagName) {
+      this.tagName = tagName.toUpperCase();
+      this.className = '';
+      this.textContent = '';
+      this.style = { display: '' };
+      this.children = [];
+      this.parentNode = null;
+      this.scrollTop = 0;
+      this.scrollLeft = 0;
+      this._value = '';
+    }
+    get value() {
+      return this._value;
+    }
+    set value(v) {
+      this._value = String(v);
+    }
+    get innerHTML() {
+      return '';
+    }
+    set innerHTML(val) {
+      if (val === '') {
+        for (const ch of this.children) ch.parentNode = null;
+        this.children.length = 0;
+      }
+    }
+    append(...nodes) {
+      for (const n of nodes) {
+        n.parentNode = this;
+        this.children.push(n);
+      }
+    }
+    addEventListener() {}
+  }
+
+  function findByClass(node, cls) {
+    if (node.className === cls) return node;
+    for (const ch of node.children) {
+      const found = findByClass(ch, cls);
+      if (found) return found;
+    }
+    return undefined;
+  }
+
+  const prevDocument = globalThis.document;
+  globalThis.document = { createElement: (tag) => new ScrollMockEl(tag) };
+  try {
+    const container = new ScrollMockEl('div');
+    const longText = Array.from({ length: 150 }, (_, i) => `wire w_${i};`).join('\n');
+    const baseDoc = {
+      uri: 'file:///proj/big.sv',
+      path: '/proj/big.sv',
+      languageId: 'systemverilog',
+      version: 1,
+      isDirty: false,
+      lineCount: 150,
+    };
+    const noopCallbacks = {
+      onSelectDoc() {},
+      onEditDoc() {},
+      onSaveDoc() {},
+      onCloseDoc() {},
+      onJumpUpstream() {},
+    };
+
+    // Pass 1: openFile() renders destination document before activeRange is assigned.
+    renderFallbackEditorPanel(
+      container,
+      { activeDoc: baseDoc, activeText: longText, openDocs: [baseDoc], diagnostics: [], decorations: [] },
+      noopCallbacks,
+    );
+    const textarea = findByClass(container, 'vp-vedit-textarea');
+    const highlight = findByClass(container, 'vp-vedit-highlight');
+    const gutter = findByClass(container, 'vp-vedit-gutter');
+    assert.equal(textarea.scrollTop, 0);
+
+    // Pass 2: openSpan() assigns activeRange at line 100 with empty decorations (switchedDoc=false).
+    const jumpedDoc = {
+      ...baseDoc,
+      activeRange: createLspRange0Based({
+        uri: baseDoc.uri,
+        start: { line: 100, character: 0 },
+        end: { line: 100, character: 8 },
+      }),
+    };
+    renderFallbackEditorPanel(
+      container,
+      { activeDoc: jumpedDoc, activeText: longText, openDocs: [jumpedDoc], diagnostics: [], decorations: [] },
+      noopCallbacks,
+    );
+    const expectedTop = 100 * 21 - 120;
+    assert.equal(textarea.scrollTop, expectedTop, 'must scroll to requested activeRange on second render');
+    assert.equal(highlight.scrollTop, expectedTop);
+    assert.equal(gutter.scrollTop, expectedTop);
+
+    // Pass 3: jumping to another line in the same file scrolls again.
+    const jumpedDoc2 = {
+      ...baseDoc,
+      activeRange: createLspRange0Based({
+        uri: baseDoc.uri,
+        start: { line: 40, character: 2 },
+        end: { line: 40, character: 6 },
+      }),
+    };
+    renderFallbackEditorPanel(
+      container,
+      { activeDoc: jumpedDoc2, activeText: longText, openDocs: [jumpedDoc2], diagnostics: [], decorations: [] },
+      noopCallbacks,
+    );
+    const expectedTop2 = 40 * 21 - 120;
+    assert.equal(textarea.scrollTop, expectedTop2);
+  } finally {
+    globalThis.document = prevDocument;
+  }
 });
