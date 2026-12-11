@@ -905,37 +905,49 @@ test('vp-plugin-vericore resolves diagnosticId to real hier_path, correlates RCA
     },
     onRunFormal: (params) => {
       formalRequests.push(params);
+      // Simulate real async FormalJobManager lifecycle: submit -> running -> completed.
+      if (params.job_id === 'formal-9') {
+        if (formalRequests.length === 2) {
+          return { job_id: 'formal-9', module_name: 'loop_blk', state: 'running', report: null };
+        }
+        return {
+          job_id: 'formal-9',
+          module_name: 'loop_blk',
+          state: 'completed',
+          report: {
+            module_name: 'loop_blk',
+            status: 'completed',
+            results: [
+              {
+                property: {
+                  id: 'p-oob',
+                  rule_id: 'VC-L4-DYNAMIC-OOB',
+                  signal: 'idx',
+                  span: {
+                    file: '/proj/soc/rtl/loop_blk.sv',
+                    start_line: 2,
+                    start_col: 1,
+                    end_line: 2,
+                    end_col: 10,
+                  },
+                },
+                verdict: 'falsified',
+                counterexample: {
+                  vcd_path: '/tmp/formal/loop_blk_cex.vcd',
+                  total_cycles: 4,
+                  trigger_cycle: 2,
+                  key_signals: [{ signal: 'idx', width: 4, value: '1111' }],
+                },
+              },
+            ],
+          },
+        };
+      }
       return {
         job_id: 'formal-9',
         module_name: params.module,
-        state: 'completed',
-        report: {
-          module_name: params.module,
-          status: 'completed',
-          results: [
-            {
-              property: {
-                id: 'p-oob',
-                rule_id: 'VC-L4-DYNAMIC-OOB',
-                signal: 'idx',
-                span: {
-                  file: '/proj/soc/rtl/loop_blk.sv',
-                  start_line: 2,
-                  start_col: 1,
-                  end_line: 2,
-                  end_col: 10,
-                },
-              },
-              verdict: 'falsified',
-              counterexample: {
-                vcd_path: '/tmp/formal/loop_blk_cex.vcd',
-                total_cycles: 4,
-                trigger_cycle: 2,
-                key_signals: [{ signal: 'idx', width: 4, value: '1111' }],
-              },
-            },
-          ],
-        },
+        state: 'queued',
+        report: null,
       };
     },
   });
@@ -968,23 +980,124 @@ test('vp-plugin-vericore resolves diagnosticId to real hier_path, correlates RCA
   assert.equal(cone.nodes[0].highlight, 'root_cause');
   assert.equal(cone.nodes[1].highlight, 'loop_member');
 
-  // Verify vericore.runFormal command invokes RPC and jumps waveform to counterexample VCD.
+  // Verify vericore.runFormal submits async (`wait: false`), polls `{ job_id }` until terminal,
+  // and jumps waveform to counterexample VCD without hitting the 30s single-RPC deadline.
   const formalRes = await env.root.command.executeCommand('vericore.runFormal', {
     module: 'loop_blk',
     maxDepth: 12,
+    timeoutSec: 120,
+    pollIntervalMs: 10,
   });
-  assert.equal(formalRequests.length, 1);
+  assert.equal(formalRequests.length, 3);
   assert.equal(formalRequests[0].module, 'loop_blk');
-  assert.equal(formalRequests[0].wait, true);
+  assert.equal(formalRequests[0].wait, false);
   assert.equal(formalRequests[0].max_depth, 12);
+  assert.equal(formalRequests[0].timeout_sec, 120);
+  assert.deepEqual(formalRequests[1], { job_id: 'formal-9' });
+  assert.deepEqual(formalRequests[2], { job_id: 'formal-9' });
   assert.equal(formalRes.ok, true);
   assert.equal(formalRes.waveformOpened, true);
   assert.equal(env.waveformTraces.length, 1);
   assert.equal(env.waveformTraces[0].wavePath, '/tmp/formal/loop_blk_cex.vcd');
   assert.equal(env.waveformTraces[0].focusTimePs, 20_000n);
 
+  // Verify `wait: false` returns the queued job immediately without polling.
+  formalRequests.length = 0;
+  const asyncRes = await env.root.command.executeCommand('vericore.runFormal', {
+    module: 'loop_blk',
+    wait: false,
+  });
+  assert.equal(formalRequests.length, 1);
+  assert.equal(asyncRes.ok, true);
+  assert.equal(asyncRes.state, 'queued');
+  assert.equal(asyncRes.jobId, 'formal-9');
+
   // Unmount cleanly removes command too.
   await fiber.dispose();
   assert.equal(env.commands.has('vericore.runFormal'), false);
+  await env.root.fiber.dispose();
+});
+
+test('ensureClusterIndex paginates beyond single page and preserves absolute finding indices', async () => {
+  const totalFindings = 2_005;
+  const allFindings = Array.from({ length: totalFindings }, (_, i) => ({
+    finding: {
+      rule_id: i === 2_002 ? 'VC-L2-UNDRIVEN-SIGNAL' : 'VC-L3-UNDRIVEN-IN-TERM',
+      rule_name: i === 2_002 ? 'Undriven Signal' : 'Undriven Input',
+      tier: i === 2_002 ? 'L2' : 'L3',
+      severity: 'Warning',
+      message: `Finding #${i}`,
+      span: {
+        file: '/proj/soc/rtl/big_soc.sv',
+        start_line: i + 1,
+        start_col: 1,
+        end_line: i + 1,
+        end_col: 12,
+      },
+      hier_path: `soc_top.u_${i}`,
+      signal: `sig_${i}`,
+      ast_fingerprint: `fp-${i}`,
+    },
+    waived_by: null,
+  }));
+
+  const diagQueries = [];
+  const env = buildMinimalKernel({
+    toolAvailable: true,
+    extraExtensions: ['vericore/analysis/getRootCauseClusters'],
+    onGetDiagnostics: (_callIdx, params) => {
+      diagQueries.push(params);
+      const offset = params.offset ?? 0;
+      const limit = params.limit ?? 500;
+      const filtered = allFindings.filter(
+        (item) =>
+          (!params.rule_id || item.finding.rule_id === params.rule_id) &&
+          (!params.hier_prefix || item.finding.hier_path.startsWith(params.hier_prefix)),
+      );
+      return {
+        total: filtered.length,
+        revision: 42,
+        items: filtered.slice(offset, offset + limit),
+      };
+    },
+    onGetClusters: () => ({
+      total: 1,
+      clusters: [
+        {
+          cluster_id: 'rca-tail',
+          root_finding_index: 2_002,
+          root_rule_id: 'VC-L2-UNDRIVEN-SIGNAL',
+          root_hier_path: 'soc_top.u_2002.sig_2002',
+          root_message: 'Finding #2002',
+          derived_finding_indices: [2_003, 2_004],
+          affected_modules: ['soc_top'],
+        },
+      ],
+    }),
+  });
+  await env.init();
+  const fiber = env.root.use(VeriCorePlugin);
+  await fiber;
+  await new Promise((r) => setImmediate(r));
+
+  // Filtered query matching findings on page 2 (> 2000) must still correlate `cluster_id` and `root_diagnostic_id`!
+  const filteredPage = await env.root.diagnostics.queryDiagnostics({
+    rule_id: 'VC-L2-UNDRIVEN-SIGNAL',
+    offset: 0,
+    limit: 50,
+  });
+  assert.equal(filteredPage.total, 1);
+  assert.equal(filteredPage.items[0].cluster_id, 'rca-tail');
+
+  const clusters = await env.root.diagnostics.getRootCauseClusters();
+  assert.equal(clusters.length, 1);
+  assert.equal(clusters[0].root_diagnostic_id, filteredPage.items[0].id);
+  assert.equal(clusters[0].derived_count, 2);
+
+  // Confirm pagination fetched page 1 (offset 0) AND page 2 (offset 2000).
+  assert.ok(diagQueries.some((q) => q.offset === 0 && q.include_waived === true));
+  assert.ok(diagQueries.some((q) => q.offset === 2_000 && q.include_waived === true));
+
+  await fiber.dispose();
   await env.root.fiber.dispose();
 });

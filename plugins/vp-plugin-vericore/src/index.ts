@@ -67,6 +67,8 @@ export interface VeriCoreRunFormalOptions {
   readonly artifactDir?: string;
   readonly refuteCombLoops?: boolean;
   readonly autoOpenWaveform?: boolean;
+  /** Optional polling interval in ms when awaiting async formal jobs (defaults to 250ms). */
+  readonly pollIntervalMs?: number;
 }
 
 export interface VeriCoreRunFormalResult {
@@ -225,6 +227,47 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
     return startPromise;
   };
 
+  const DIAGNOSTIC_INDEX_PAGE_SIZE = 2_000;
+
+  const fetchAllDiagnostics = async (
+    d: DaemonHandle,
+  ): Promise<{ revision?: number; items: RawVeriCoreEvaluatedFinding[] }> => {
+    const allItems: RawVeriCoreEvaluatedFinding[] = [];
+    let offset = 0;
+    let total: number | undefined;
+    let revision: number | undefined;
+
+    while (!disposed) {
+      const page = await d.request<
+        Record<string, unknown>,
+        { total?: number; revision?: number; items?: RawVeriCoreEvaluatedFinding[] }
+      >('vericore/analysis/getDiagnostics', {
+        include_waived: true,
+        offset,
+        limit: DIAGNOSTIC_INDEX_PAGE_SIZE,
+      });
+      if (typeof page.revision === 'number') {
+        revision = page.revision;
+      }
+      const batch = page.items ?? [];
+      if (batch.length === 0) {
+        break;
+      }
+      allItems.push(...batch);
+      offset += batch.length;
+      if (typeof page.total === 'number') {
+        total = page.total;
+        if (offset >= total) {
+          break;
+        }
+      } else if (batch.length < DIAGNOSTIC_INDEX_PAGE_SIZE) {
+        break;
+      }
+    }
+
+    return { revision, items: allItems };
+  };
+
   const ensureClusterIndex = async (
     d: DaemonHandle,
     targetRevision?: number,
@@ -261,18 +304,11 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
         }
       }
 
-      const full = await d.request<
-        Record<string, unknown>,
-        { revision?: number; items?: RawVeriCoreEvaluatedFinding[] }
-      >('vericore/analysis/getDiagnostics', {
-        include_waived: true,
-        offset: 0,
-        limit: 10_000,
-      });
+      const full = await fetchAllDiagnostics(d);
       if (typeof full.revision === 'number') {
         lastRevision = full.revision;
       }
-      const allItems = full.items ?? [];
+      const allItems = full.items;
       for (let i = 0; i < allItems.length; i += 1) {
         const raw = allItems[i];
         if (!raw) continue;
@@ -626,20 +662,12 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
       }
       let targetHier = diagIdToHierPath.get(diagnosticId);
       if (!targetHier && diagnosticId.startsWith(`${PROVIDER_ID}:`)) {
-        // Hydrate diagnostic-id -> hier_path index once if caller jumped directly to a diagnostic ID.
-        const page = await d
-          .request<
-            Record<string, unknown>,
-            { revision?: number; items?: RawVeriCoreEvaluatedFinding[] }
-          >('vericore/analysis/getDiagnostics', {
-            include_waived: true,
-            offset: 0,
-            limit: 10_000,
-          })
-          .catch(() => ({ items: [] as RawVeriCoreEvaluatedFinding[] }));
-        const pageItems = page.items ?? [];
-        for (let i = 0; i < pageItems.length; i += 1) {
-          const raw = pageItems[i];
+        // Hydrate diagnostic-id -> hier_path index across all pages if caller jumped directly by ID.
+        const full = await fetchAllDiagnostics(d).catch(() => ({
+          items: [] as RawVeriCoreEvaluatedFinding[],
+        }));
+        for (let i = 0; i < full.items.length; i += 1) {
+          const raw = full.items[i];
           if (!raw) continue;
           const mapped = mapEvaluatedFinding(raw, i);
           const coneHier = resolveDiagnosticHierPath(raw.finding.hier_path, raw.finding.signal);
@@ -839,9 +867,13 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
           };
         }
 
+        // Always submit with `wait: false` so long-running formal runs neither block the
+        // vericore-cli LSP thread nor trip DaemonSupervisor's 30s single-RPC timeout; when
+        // caller wants completion (`wait !== false`), poll `{ job_id }` until terminal state.
+        const shouldWait = opts.wait !== false;
         const rpcParams: Record<string, unknown> = {
           module: moduleName,
-          wait: opts.wait ?? true,
+          wait: false,
         };
         if (typeof opts.maxDepth === 'number') rpcParams.max_depth = opts.maxDepth;
         if (typeof opts.timeoutSec === 'number') rpcParams.timeout_sec = opts.timeoutSec;
@@ -851,10 +883,43 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
           rpcParams.refute_comb_loops = opts.refuteCombLoops;
         }
 
-        const snap = await d.request<Record<string, unknown>, RawFormalJobSnapshot>(
+        let snap = await d.request<Record<string, unknown>, RawFormalJobSnapshot>(
           'vericore/analysis/runFormal',
           rpcParams,
         );
+
+        if (shouldWait && snap.job_id) {
+          const pollMs = Math.max(10, opts.pollIntervalMs ?? 250);
+          // Formal runs run two subprocess phases (frontend + solver), so allow 2x timeout + grace.
+          const configuredTimeoutSec = Math.max(1, opts.timeoutSec ?? 30);
+          const deadlineMs = Date.now() + (configuredTimeoutSec * 2 + 15) * 1000;
+          while (
+            !disposed &&
+            (snap.state === 'queued' || snap.state === 'running') &&
+            Date.now() < deadlineMs
+          ) {
+            await new Promise((resolve) => setTimeout(resolve, pollMs));
+            if (disposed) break;
+            snap = await d.request<{ job_id: string }, RawFormalJobSnapshot>(
+              'vericore/analysis/runFormal',
+              { job_id: snap.job_id },
+            );
+          }
+        }
+
+        if (shouldWait && (snap.state === 'queued' || snap.state === 'running')) {
+          return {
+            ok: false,
+            jobId: snap.job_id,
+            moduleName: snap.module_name,
+            state: 'timed_out',
+            report: snap.report,
+            traceSpecs: [],
+            waveformOpened: false,
+            reason: `Formal job '${snap.job_id}' did not reach a terminal state before polling deadline`,
+          };
+        }
+
         const traceSpecs = mapFormalReportToTraceSpecs(snap);
         let waveformOpened = false;
         const firstTrace = traceSpecs[0];
