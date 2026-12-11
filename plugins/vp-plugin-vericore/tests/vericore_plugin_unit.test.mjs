@@ -3,6 +3,8 @@ import test from 'node:test';
 import { Context, Service } from 'cordis';
 import VeriCorePlugin, {
   buildConfigureParams,
+  computeFallbackCacheDir,
+  isReadOnlyCacheError,
   mapConeSubgraph,
   mapEvaluatedFinding,
   mapFormalReportToTraceSpecs,
@@ -17,6 +19,8 @@ function buildMinimalKernel({
   onGetClusters = undefined,
   onGetCone = undefined,
   onRunFormal = undefined,
+  onBuildIndex = undefined,
+  socketPath = '/tmp/vplatform-1000/vp-plugin-vericore_daemon-1.sock',
   extraExtensions = [],
   includeCommandAndWaveform = false,
   sourceFiles = ['/proj/soc/rtl/alu.sv'],
@@ -101,6 +105,7 @@ function buildMinimalKernel({
       return {
         daemonId: spec.daemonId,
         pid: 9001,
+        socketPath,
         request: async (method, params) => {
           daemonCalls.push({ op: 'request', method, params });
           if (method === 'initialize') {
@@ -120,7 +125,13 @@ function buildMinimalKernel({
               },
             };
           }
-          if (method === 'vericore/workspace/configure' || method === 'vericore/workspace/buildIndex') {
+          if (method === 'vericore/workspace/configure') {
+            return { ok: true };
+          }
+          if (method === 'vericore/workspace/buildIndex') {
+            if (onBuildIndex) {
+              return onBuildIndex(params);
+            }
             return { ok: true };
           }
           if (method === 'vericore/waiver/audit') {
@@ -1097,6 +1108,47 @@ test('ensureClusterIndex paginates beyond single page and preserves absolute fin
   // Confirm pagination fetched page 1 (offset 0) AND page 2 (offset 2000).
   assert.ok(diagQueries.some((q) => q.offset === 0 && q.include_waived === true));
   assert.ok(diagQueries.some((q) => q.offset === 2_000 && q.include_waived === true));
+
+  await fiber.dispose();
+  await env.root.fiber.dispose();
+});
+
+test('syncWorkspaceSnapshot falls back to user-private 0700 cache_dir when workspace root is read-only', async () => {
+  assert.equal(isReadOnlyCacheError(new Error('I/O error at /ro/.vericore/cache: Permission denied (os error 13)')), true);
+  assert.equal(isReadOnlyCacheError(new Error('Read-only file system (os error 30)')), true);
+  assert.equal(isReadOnlyCacheError(new Error('syntax error in top.sv')), false);
+
+  const fallback = computeFallbackCacheDir('/nfs/release/soc_v1', '/tmp/vplatform-1000/vp-plugin-vericore_daemon-1.sock');
+  assert.ok(fallback && fallback.startsWith('/tmp/vplatform-1000/vericore-cache/'));
+
+  let buildAttempts = 0;
+  const revEvents = [];
+  const env = buildMinimalKernel({
+    toolAvailable: true,
+    onBuildIndex: () => {
+      buildAttempts += 1;
+      if (buildAttempts === 1) {
+        throw new Error('RPC -32000: I/O error at /proj/soc/.vericore/cache/ilm: Permission denied (os error 13)');
+      }
+      return { ok: true };
+    },
+  });
+  await env.init();
+  env.root.on('analysis/revisionChanged', (ev) => revEvents.push(ev));
+
+  const fiber = env.root.use(VeriCorePlugin);
+  await fiber;
+  await new Promise((r) => setTimeout(r, 20));
+
+  const cfgCalls = env.daemonCalls.filter((c) => c.method === 'vericore/workspace/configure');
+  assert.equal(cfgCalls.length, 2, 'must reconfigure once with private fallback cache_dir');
+  assert.equal(cfgCalls[0].params.cache_dir, '/proj/soc/.vericore/cache');
+  assert.ok(
+    String(cfgCalls[1].params.cache_dir).startsWith('/tmp/vplatform-1000/vericore-cache/'),
+    `expected user-private 0700 fallback cache_dir, got ${cfgCalls[1].params.cache_dir}`,
+  );
+  assert.equal(buildAttempts, 2);
+  assert.ok(revEvents.length >= 1, 'fallback buildIndex must emit analysis/revisionChanged');
 
   await fiber.dispose();
   await env.root.fiber.dispose();

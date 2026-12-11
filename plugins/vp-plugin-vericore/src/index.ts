@@ -12,7 +12,9 @@ import type {
 import {
   PROVIDER_ID,
   buildConfigureParams,
+  computeFallbackCacheDir,
   diagnosticIdentityKey,
+  isReadOnlyCacheError,
   mapConeSubgraph,
   mapEvaluatedFinding,
   mapFormalReportToTraceSpecs,
@@ -27,7 +29,9 @@ import {
 export {
   PROVIDER_ID,
   buildConfigureParams,
+  computeFallbackCacheDir,
   diagnosticIdentityKey,
+  isReadOnlyCacheError,
   mapConeSubgraph,
   mapEvaluatedFinding,
   mapFormalReportToTraceSpecs,
@@ -372,8 +376,23 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
     const d = await ensureDaemon();
     if (!d || disposed) return;
     try {
-      await d.request('vericore/workspace/configure', buildConfigureParams(snapshot));
-      await d.request('vericore/workspace/buildIndex', {});
+      const configureParams = buildConfigureParams(snapshot);
+      await d.request('vericore/workspace/configure', configureParams);
+      try {
+        await d.request('vericore/workspace/buildIndex', {});
+      } catch (buildErr) {
+        const fallbackCache = isReadOnlyCacheError(buildErr)
+          ? computeFallbackCacheDir(snapshot.rootDir, d.socketPath)
+          : undefined;
+        if (!fallbackCache || disposed) {
+          throw buildErr;
+        }
+        await d.request('vericore/workspace/configure', {
+          ...configureParams,
+          cache_dir: fallbackCache,
+        });
+        await d.request('vericore/workspace/buildIndex', {});
+      }
       await emitRevisionChanged(snapshot.sourceFiles.map((f) => `file://${f}`));
     } catch {
       // Graceful degradation if project has uncompilable files or daemon restarts.
