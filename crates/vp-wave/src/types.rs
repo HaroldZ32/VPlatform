@@ -66,13 +66,13 @@ fn remap_prefix(path: &str, from_prefix: &str, to_prefix: &str) -> String {
     if path == from {
         return to.to_string();
     }
-    if let Some(rest) = path.strip_prefix(from) {
-        if rest.starts_with('.') || rest.starts_with('[') {
-            if to.is_empty() {
-                return rest.trim_start_matches('.').to_string();
-            }
-            return format!("{to}{rest}");
+    if let Some(rest) = path.strip_prefix(from)
+        && (rest.starts_with('.') || rest.starts_with('['))
+    {
+        if to.is_empty() {
+            return rest.trim_start_matches('.').to_string();
         }
+        return format!("{to}{rest}");
     }
     path.to_string()
 }
@@ -113,6 +113,28 @@ pub fn split_signal_bit_slice(path: &str) -> (&str, Option<BitSliceQuery>) {
     }
 }
 
+impl BitSliceQuery {
+    fn positions(self, width: usize, var_range: Option<(i64, i64)>) -> Option<(usize, usize)> {
+        let (first, last) = match var_range {
+            Some(range) => range,
+            None => (i64::try_from(width.checked_sub(1)?).ok()?, 0),
+        };
+        let to_position = |index: i64| {
+            if !(first.min(last)..=first.max(last)).contains(&index) {
+                return None;
+            }
+            let offset = usize::try_from(first.abs_diff(index)).ok()?;
+            (offset < width).then_some(offset)
+        };
+        Some((to_position(self.msb)?, to_position(self.lsb)?))
+    }
+
+    pub(crate) fn width(self, width: u32, var_range: Option<(i64, i64)>) -> Option<u32> {
+        let (start, end) = self.positions(width as usize, var_range)?;
+        u32::try_from(start.abs_diff(end) + 1).ok()
+    }
+}
+
 /// Extracts a bit slice `[slice.msb:slice.lsb]` from an MSB-first bit string whose declared
 /// index range is `var_range` (defaults to `[width-1 : 0]`).
 #[must_use]
@@ -122,33 +144,13 @@ pub fn extract_bit_slice(
     slice: BitSliceQuery,
 ) -> Option<String> {
     let bits: Vec<char> = bit_str.chars().collect();
-    if bits.is_empty() {
-        return None;
-    }
-    let (var_msb, var_lsb) = var_range.unwrap_or(((bits.len() as i64) - 1, 0));
-    let descending = var_msb >= var_lsb;
-    let to_pos = |idx: i64| -> Option<usize> {
-        let offset = if descending {
-            var_msb.checked_sub(idx)?
-        } else {
-            idx.checked_sub(var_msb)?
-        };
-        let pos = usize::try_from(offset).ok()?;
-        (pos < bits.len()).then_some(pos)
+    let (start, end) = slice.positions(bits.len(), var_range)?;
+    let value = if start <= end {
+        bits[start..=end].iter().collect()
+    } else {
+        bits[end..=start].iter().rev().collect()
     };
-
-    let mut out = String::new();
-    let step: i64 = if slice.msb >= slice.lsb { -1 } else { 1 };
-    let mut cur = slice.msb;
-    loop {
-        let pos = to_pos(cur)?;
-        out.push(bits[pos]);
-        if cur == slice.lsb {
-            break;
-        }
-        cur += step;
-    }
-    Some(out)
+    Some(value)
 }
 
 /// Formats an MSB-first 4-state/9-state logic bit string according to `ValueFormat`.
@@ -176,17 +178,18 @@ pub fn format_logic_bits(raw_bits: &str, width: u32, format: ValueFormat) -> Str
             }
         }
         ValueFormat::Signed => {
-            if upper.len() <= 128 && upper.bytes().all(|b| b == b'0' || b == b'1') {
-                if let Ok(u) = u128::from_str_radix(&upper, 2) {
-                    let bits = upper.len() as u32;
-                    let signed = if bits < 128 && upper.starts_with('1') {
-                        let sign_ext = (!0u128) << bits;
-                        (u | sign_ext) as i128
-                    } else {
-                        u as i128
-                    };
-                    return signed.to_string();
-                }
+            if upper.len() <= 128
+                && upper.bytes().all(|b| b == b'0' || b == b'1')
+                && let Ok(u) = u128::from_str_radix(&upper, 2)
+            {
+                let bits = upper.len() as u32;
+                let signed = if bits < 128 && upper.starts_with('1') {
+                    let sign_ext = (!0u128) << bits;
+                    (u | sign_ext) as i128
+                } else {
+                    u as i128
+                };
+                return signed.to_string();
             }
             format_4state_hex(&upper)
         }
@@ -216,7 +219,7 @@ pub fn format_4state_hex(upper_bits: &str) -> String {
 
     let mut hex = String::with_capacity(2 + padded.len() / 4);
     hex.push_str("0x");
-    for chunk in padded.as_bytes().chunks_exact(4) {
+    for chunk in padded.as_bytes().as_chunks::<4>().0 {
         if chunk.iter().all(|&b| b == b'0' || b == b'1') {
             let val = ((chunk[0] - b'0') << 3)
                 | ((chunk[1] - b'0') << 2)

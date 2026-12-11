@@ -104,6 +104,109 @@ entry = "web/index.mjs"
   }
 });
 
+test('Fast kernel tasks deliver both pipes before completion over 5-FD IPC', { timeout: 8000 }, async () => {
+  const hostBin = path.join(REPO_ROOT, 'target/release/vplatform-host');
+  const bridge = new ZeroPortHostBridge({ hostBinary: hostBin });
+  bridge.start();
+  const ctx = await createWorkbenchKernel({ transport: wrapBridgeAsHostTransport(bridge) });
+  try {
+    const runs = await Promise.all(Array.from({ length: 6 }, async (_, index) => {
+      const output = [];
+      const run = await ctx.task.spawnTask({
+        label: `fast task ${index}`, ownerPluginId: 'test', command: '/bin/sh',
+        args: ['-c', 'printf "%s\\n" "stdout-$1"; printf "%s\\n" "stderr-$1" >&2', 'task', String(index)],
+      }, (bytes) => output.push(Buffer.from(bytes)));
+      const done = await run.done;
+      assert.equal(done.taskId, run.taskId);
+      assert.equal(done.state, 'exited');
+      assert.equal(done.exitCode, 0);
+      assert.deepEqual(Buffer.concat(output).toString('utf8').trim().split('\n').sort(), [
+        `stderr-${index}`, `stdout-${index}`,
+      ]);
+      return run.streamId;
+    }));
+    assert.equal(new Set(runs).size, runs.length);
+  } finally {
+    await ctx.fiber.dispose();
+    await bridge.shutdown();
+  }
+});
+
+test('Plugin disposal cancels its real task and suppresses subsequent output', { timeout: 8000 }, async () => {
+  const hostBinary = path.join(REPO_ROOT, 'target/release/vplatform-host');
+  const bridge = new ZeroPortHostBridge({ hostBinary });
+  bridge.start();
+  const ctx = await createWorkbenchKernel({ transport: wrapBridgeAsHostTransport(bridge) });
+  try {
+    const output = [];
+    let pending;
+    const plugin = ctx.use({
+      inject: ['task'],
+      apply(pluginCtx) {
+        pending = pluginCtx.task.spawnTask({
+          label: 'owned task', ownerPluginId: 'test', command: '/bin/sh',
+          args: ['-c', 'sleep 4; printf "late output\\n"'],
+        }, (bytes) => output.push(Buffer.from(bytes)));
+      },
+    });
+    await plugin;
+    const run = await pending;
+    const staleCancellation = await bridge.request('host/task.cancel', {
+      task_id: run.taskId, stream_id: run.streamId + 1,
+    });
+    assert.equal(staleCancellation.cancelled, false);
+    assert.ok((await ctx.task.listActiveTasks()).some(({ taskId }) => taskId === run.taskId));
+    const completion = assert.rejects(run.done, /task owner was disposed/i);
+    await plugin.dispose();
+    await completion;
+    const until = performance.now() + 1000;
+    while ((await ctx.task.listActiveTasks()).some(({ taskId }) => taskId === run.taskId)) {
+      assert.ok(performance.now() < until, 'disposed task stayed active');
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.deepEqual(output, []);
+  } finally {
+    await ctx.fiber.dispose();
+    await bridge.shutdown();
+  }
+});
+
+test('Host shutdown and restart settle old tasks once and isolate the next session', { timeout: 8000 }, async () => {
+  const hostBinary = path.join(REPO_ROOT, 'target/release/vplatform-host');
+  const bridge = new ZeroPortHostBridge({ hostBinary });
+  let closures = 0;
+  bridge.onNotification(({ method }) => { if (method === 'host/transport.closed') closures += 1; });
+  bridge.start();
+  const ctx = await createWorkbenchKernel({ transport: wrapBridgeAsHostTransport(bridge) });
+  try {
+    for (let cycle = 1; cycle <= 12; cycle += 1) {
+      const old = await ctx.task.spawnTask({
+        taskId: 'reused', label: 'old session task', ownerPluginId: 'test',
+        command: '/bin/sleep', args: ['5'],
+      });
+      const oldDone = assert.rejects(old.done, /host disconnected/i);
+      await bridge.shutdown();
+      assert.equal(closures, cycle, 'shutdown waits for one close notification per host');
+      bridge.start();
+      const ping = await bridge.request('host/ping');
+      assert.equal(ping.tcp_listeners, 0);
+      await oldDone;
+      const output = [];
+      const current = await ctx.task.spawnTask({
+        taskId: 'reused', label: 'new session task', ownerPluginId: 'test',
+        command: '/bin/sh', args: ['-c', 'printf current'],
+      }, (bytes) => output.push(Buffer.from(bytes)));
+      assert.notEqual(current.streamId, old.streamId);
+      assert.equal((await current.done).exitCode, 0);
+      assert.equal(Buffer.concat(output).toString(), 'current');
+      assert.equal(closures, cycle);
+    }
+  } finally {
+    await ctx.fiber.dispose();
+    await bridge.shutdown();
+  }
+});
+
 test('Full-stack M1-T1 E2E: vplatform-host (vp-workspace) <-> Cordis kernel <-> plugin-workspace (0 TCP ports)', async () => {
   const hostBin = path.join(REPO_ROOT, 'target/release/vplatform-host');
   assert.ok(fs.existsSync(hostBin), `Expected release binary at ${hostBin}`);
@@ -710,14 +813,22 @@ test('M1-T4 E2E: Search CJK jump/replace, real Git VCS, HostCleanEnv binary-pipe
         'Search hit jump on CJK line must land at exact UTF-16 col 13',
       );
 
-      const repRes = await ctx.command.executeCommand('search.replace', {
-        query: 'target_sig',
-        replacement: 'clean_sig',
-        dry_run: false,
-        expected_total_matches: 1,
-      });
+      const replace = { query: 'target_sig', replacement: 'clean_sig' };
+      await assert.rejects(ctx.command.executeCommand('search.replace', { ...replace, dry_run: false }), /preview/i);
+      const preview = await ctx.command.executeCommand('search.replace', replace);
+      assert.match(preview.previews[0].sample_before, /target_sig/);
+      assert.match(preview.previews[0].sample_after, /clean_sig/);
+      const apply = { ...replace, dry_run: false, preview_id: preview.preview_id };
+      const original = fs.readFileSync(svFile, 'utf8');
+      ctx.editor.updateBuffer(opened.uri, `${original}// unsaved edit\n`);
+      await assert.rejects(ctx.command.executeCommand('search.replace', apply), /save or close/i);
+      assert.equal(fs.readFileSync(svFile, 'utf8'), original);
+      assert.match(ctx.editor.getDocumentText(opened.uri), /unsaved edit/);
+      ctx.editor.updateBuffer(opened.uri, original);
+      const repRes = await ctx.command.executeCommand('search.replace', apply);
       assert.equal(repRes.files_modified, 1);
       assert.ok(fs.readFileSync(svFile, 'utf8').includes('clean_sig'));
+      assert.equal(ctx.editor.getDocumentText(opened.uri), fs.readFileSync(svFile, 'utf8'));
 
       // 2. Real Git VCS via HostCleanEnv: status -> stage -> commit -> modify -> diff -> confirmation gate.
       let vcsSt = await ctx.command.executeCommand('vcs.status');

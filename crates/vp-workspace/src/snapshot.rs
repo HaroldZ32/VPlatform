@@ -5,7 +5,7 @@ use crate::config::{
     ConfigWarning, GeneratorSpec, LoadedWorkspaceConfig, PROJECT_CONFIG_FILE, RootSource,
     SimVerificationSpec, TargetConfig, TargetKind, load_workspace_config,
 };
-use crate::env::{Env, Variables};
+use crate::env::{Env, Variables, XdgDirs};
 use crate::filelist::{
     FilelistDiagnostic, normalize_define, normalize_path, parse_filelists, resolve_against,
 };
@@ -44,6 +44,10 @@ pub struct TargetSnapshot {
     pub source_files: Vec<String>,
     pub external_files: Vec<String>,
     pub include_dirs: Vec<String>,
+    #[serde(default)]
+    pub lib_dirs: Vec<String>,
+    #[serde(default)]
+    pub library_source_files: Vec<String>,
     pub defines: Vec<String>,
     pub libdb_paths: Vec<String>,
     pub constraint_paths: Vec<String>,
@@ -107,6 +111,8 @@ pub struct WorkspaceOpenResult {
 pub enum WatchedAssetKind {
     #[serde(rename = "libdb")]
     LibDb,
+    LibraryDir,
+    LibrarySource,
     Constraint,
     Policy,
     Waiver,
@@ -203,13 +209,26 @@ fn collect_watched_fingerprints(
     target_name: &str,
     snapshot: &TargetSnapshot,
     referenced_filelists: &[String],
+    env: &Env,
 ) -> BTreeMap<String, AssetFingerprint> {
     let mut tracked: Vec<(String, WatchedAssetKind)> = Vec::new();
+    if let Some(path) = XdgDirs::from_env(env).user_config_file() {
+        tracked.push((
+            path.to_string_lossy().into_owned(),
+            WatchedAssetKind::Config,
+        ));
+    }
     let cfg_path = Path::new(&snapshot.root_dir)
         .join(PROJECT_CONFIG_FILE)
         .to_string_lossy()
         .into_owned();
     tracked.push((cfg_path, WatchedAssetKind::Config));
+    for p in &snapshot.lib_dirs {
+        tracked.push((p.clone(), WatchedAssetKind::LibraryDir));
+    }
+    for p in &snapshot.library_source_files {
+        tracked.push((p.clone(), WatchedAssetKind::LibrarySource));
+    }
     for p in &snapshot.libdb_paths {
         tracked.push((p.clone(), WatchedAssetKind::LibDb));
     }
@@ -226,14 +245,7 @@ fn collect_watched_fingerprints(
     // Track configured top-level filelists and all referenced nested `-f`/`-F` filelists even
     // when currently missing on disk so creation or delete-then-recreate triggers hot-reload.
     let root = &loaded.root_dir;
-    let target_cfg = loaded.config.targets.get(target_name);
-    for raw in loaded
-        .config
-        .project
-        .filelists
-        .iter()
-        .chain(target_cfg.into_iter().flat_map(|tc| tc.filelists.iter()))
-    {
+    for raw in configured_filelists(loaded, target_name) {
         let resolved = resolve_against(root, raw).to_string_lossy().into_owned();
         tracked.push((resolved, WatchedAssetKind::Filelist));
     }
@@ -266,6 +278,12 @@ fn fingerprints_to_statuses(fps: &BTreeMap<String, AssetFingerprint>) -> Vec<Wat
         .collect()
 }
 
+#[derive(Debug, Clone)]
+struct RejectedConfig {
+    warnings: Vec<ConfigWarning>,
+    observations: BTreeMap<String, AssetFingerprint>,
+}
+
 /// Stateful host-side workspace session managing active target, runtime variable overrides,
 /// watched `.libdb`/constraint asset fingerprints, and deterministic snapshot generation.
 #[derive(Debug, Clone)]
@@ -278,6 +296,7 @@ pub struct WorkspaceSession {
     active_snapshot: TargetSnapshot,
     referenced_filelists: Vec<String>,
     watched_fingerprints: BTreeMap<String, AssetFingerprint>,
+    rejected_config: Option<RejectedConfig>,
 }
 
 impl WorkspaceSession {
@@ -299,6 +318,7 @@ impl WorkspaceSession {
             &active_target,
             &active_snapshot,
             &referenced_filelists,
+            &env,
         );
         Self {
             env,
@@ -309,6 +329,7 @@ impl WorkspaceSession {
             active_snapshot,
             referenced_filelists,
             watched_fingerprints,
+            rejected_config: None,
         }
     }
 
@@ -322,13 +343,26 @@ impl WorkspaceSession {
         list_target_summaries(&self.loaded)
     }
 
+    /// Configuration diagnostics from the latest load attempt, including rejected edits.
+    #[must_use]
+    pub fn config_warnings(&self) -> &[ConfigWarning] {
+        self.rejected_config
+            .as_ref()
+            .map_or(&self.loaded.warnings, |rejected| &rejected.warnings)
+    }
+
+    #[must_use]
+    pub fn config_reload_rejected(&self) -> bool {
+        self.rejected_config.is_some()
+    }
+
     #[must_use]
     pub fn open_result(&self) -> WorkspaceOpenResult {
         WorkspaceOpenResult {
             snapshot: self.active_snapshot.clone(),
             targets: self.targets(),
             root_source: self.loaded.root_source,
-            config_warnings: self.loaded.warnings.clone(),
+            config_warnings: self.config_warnings().to_vec(),
             provenance: self.loaded.provenance.clone(),
         }
     }
@@ -356,6 +390,7 @@ impl WorkspaceSession {
             &self.active_target,
             &self.active_snapshot,
             &self.referenced_filelists,
+            &self.env,
         );
         Ok(self.open_result())
     }
@@ -363,7 +398,26 @@ impl WorkspaceSession {
     /// Reloads `vplatform.toml`, `.f / -F` filelists, and `.libdb`/constraint fingerprints from disk.
     #[must_use]
     pub fn reload(&mut self) -> WorkspaceOpenResult {
-        self.loaded = load_workspace_config(&self.start_dir, &self.env);
+        self.apply_reload(None);
+        self.open_result()
+    }
+
+    fn apply_reload(&mut self, observed: Option<BTreeMap<String, AssetFingerprint>>) -> bool {
+        let loaded = load_workspace_config(&self.start_dir, &self.env);
+        if loaded.warnings.iter().any(|warning| {
+            matches!(
+                warning.code.as_str(),
+                "config.unreadable" | "config.parse_failed" | "config.merge_failed"
+            )
+        }) {
+            self.rejected_config = Some(RejectedConfig {
+                warnings: loaded.warnings,
+                observations: observed.unwrap_or_else(|| self.observe_watched_assets()),
+            });
+            return false;
+        }
+        self.rejected_config = None;
+        self.loaded = loaded;
         self.active_target = choose_target_name(&self.loaded, Some(&self.active_target));
         let (snap, refs) = build_target_snapshot_with_refs(
             &self.loaded,
@@ -378,8 +432,9 @@ impl WorkspaceSession {
             &self.active_target,
             &self.active_snapshot,
             &self.referenced_filelists,
+            &self.env,
         );
-        self.open_result()
+        true
     }
 
     /// Merges interactive user-supplied variables (e.g. from the Missing Variables modal)
@@ -406,6 +461,7 @@ impl WorkspaceSession {
             &self.active_target,
             &self.active_snapshot,
             &self.referenced_filelists,
+            &self.env,
         );
         self.open_result()
     }
@@ -418,6 +474,7 @@ impl WorkspaceSession {
             &self.active_target,
             &self.active_snapshot,
             &self.referenced_filelists,
+            &self.env,
         );
         fingerprints_to_statuses(&current)
     }
@@ -429,31 +486,63 @@ impl WorkspaceSession {
     /// `TargetSnapshot` (producing a new `snapshot_id`) and returns the hot-reload report.
     #[must_use]
     pub fn poll_watched_assets(&mut self) -> Option<WorkspaceHotReloadReport> {
-        let mut changed_map: BTreeMap<String, WatchedAssetChange> = BTreeMap::new();
-        for (path, old_fp) in &self.watched_fingerprints {
-            let now_fp = fingerprint_asset(path, old_fp.kind);
-            if now_fp != *old_fp {
-                let change = match (old_fp.exists, now_fp.exists) {
-                    (false, true) => AssetChangeKind::Added,
-                    (true, false) => AssetChangeKind::Removed,
-                    _ => AssetChangeKind::Modified,
-                };
+        let observed = self.observe_watched_assets();
+        let previous = self
+            .rejected_config
+            .as_ref()
+            .map_or(&self.watched_fingerprints, |rejected| {
+                &rejected.observations
+            });
+        let mut changed_map = BTreeMap::new();
+        for (path, now) in &observed {
+            let old = previous.get(path);
+            if old == Some(now) {
+                continue;
+            }
+            let change = match (old.is_some_and(|fp| fp.exists), now.exists) {
+                (false, true) => AssetChangeKind::Added,
+                (true, false) => AssetChangeKind::Removed,
+                _ => AssetChangeKind::Modified,
+            };
+            changed_map.insert(
+                path.clone(),
+                WatchedAssetChange {
+                    path: path.clone(),
+                    kind: now.kind,
+                    change,
+                },
+            );
+        }
+        for (path, old) in previous {
+            if old.exists && !observed.contains_key(path) {
                 changed_map.insert(
                     path.clone(),
                     WatchedAssetChange {
                         path: path.clone(),
-                        kind: old_fp.kind,
-                        change,
+                        kind: old.kind,
+                        change: AssetChangeKind::Removed,
                     },
                 );
             }
         }
-        if changed_map.is_empty() {
+        let changed = !changed_map.is_empty();
+        if !changed && !self.config_reload_rejected() {
             return None;
         }
 
         let prev_fps = self.watched_fingerprints.clone();
-        let result = self.reload();
+        if !self.apply_reload(Some(observed)) {
+            if !changed {
+                return None;
+            }
+            return Some(WorkspaceHotReloadReport {
+                reloaded: false,
+                changed_assets: changed_map.into_values().collect(),
+                result: self.open_result(),
+                watched_assets: self.watched_assets(),
+            });
+        }
+        let result = self.open_result();
 
         // Also surface newly added/removed paths introduced by a reloaded `vplatform.toml`.
         for (path, new_fp) in &self.watched_fingerprints {
@@ -486,6 +575,26 @@ impl WorkspaceSession {
             result,
             watched_assets,
         })
+    }
+
+    fn observe_watched_assets(&self) -> BTreeMap<String, AssetFingerprint> {
+        let mut observed: BTreeMap<_, _> = self
+            .watched_fingerprints
+            .iter()
+            .map(|(path, fp)| (path.clone(), fingerprint_asset(path, fp.kind)))
+            .collect();
+        if configured_filelists(&self.loaded, &self.active_target)
+            .next()
+            .is_none()
+        {
+            for path in discover_top_level_filelists(&self.loaded.root_dir) {
+                let path = path.to_string_lossy().into_owned();
+                observed
+                    .entry(path.clone())
+                    .or_insert_with(|| fingerprint_asset(&path, WatchedAssetKind::Filelist));
+            }
+        }
+        observed
     }
 
     /// Lists project files (bounded to `max_depth`) annotated with `inFilelist` plus
@@ -578,7 +687,7 @@ fn build_target_snapshot_with_refs(
     // top-level `*.f` files sorted lexicographically inside `root_dir`.
     let mut configured_fls: Vec<PathBuf> = Vec::new();
     let mut fl_seen = BTreeSet::new();
-    for raw in proj.filelists.iter().chain(target_cfg.filelists.iter()) {
+    for raw in configured_filelists(loaded, target_name) {
         let p = resolve_against(root, raw);
         if fl_seen.insert(p.clone()) {
             configured_fls.push(p);
@@ -689,6 +798,16 @@ fn build_target_snapshot_with_refs(
         source_files,
         external_files,
         include_dirs,
+        lib_dirs: parsed
+            .lib_dirs
+            .into_iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect(),
+        library_source_files: parsed
+            .library_source_files
+            .into_iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect(),
         defines,
         libdb_paths: resolve_list(&proj.libdb_paths, &target_cfg.libdb_paths),
         constraint_paths: resolve_list(&proj.constraint_paths, &target_cfg.constraint_paths),
@@ -702,10 +821,10 @@ fn build_target_snapshot_with_refs(
     };
 
     let mut hash_input = serde_json::to_vec(&snapshot).unwrap_or_default();
-    // Mix watched `.libdb`/constraint/policy/waiver/filelist fingerprints into `snapshot_id`
-    // so in-place edits to constraints or libraries always advance the snapshot digest.
+    // Mix watched asset fingerprints into `snapshot_id` so in-place edits to constraints or
+    // libraries always advance the snapshot digest.
     let asset_fps =
-        collect_watched_fingerprints(loaded, target_name, &snapshot, &referenced_filelists);
+        collect_watched_fingerprints(loaded, target_name, &snapshot, &referenced_filelists, env);
     for (path, fp) in &asset_fps {
         hash_input.extend_from_slice(path.as_bytes());
         hash_input.push(0);
@@ -721,6 +840,20 @@ fn build_target_snapshot_with_refs(
     }
     snapshot.snapshot_id = sha256_hex(&hash_input);
     (snapshot, referenced_filelists)
+}
+
+fn configured_filelists<'a>(
+    loaded: &'a LoadedWorkspaceConfig,
+    target_name: &str,
+) -> impl Iterator<Item = &'a String> {
+    loaded.config.project.filelists.iter().chain(
+        loaded
+            .config
+            .targets
+            .get(target_name)
+            .into_iter()
+            .flat_map(|target| &target.filelists),
+    )
 }
 
 fn discover_top_level_filelists(root: &Path) -> Vec<PathBuf> {
@@ -844,7 +977,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
     }
     padded.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in padded.chunks_exact(64) {
+    for chunk in padded.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -912,6 +1045,154 @@ mod tests {
     use std::collections::BTreeMap;
     use std::fs;
     use tempfile::TempDir;
+
+    #[test]
+    fn auto_filelists_and_config_layers_hot_reload() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path().join("project");
+        let user_config = dir.path().join("vplatform/vplatform.toml");
+        fs::create_dir_all(root.join("lib")).expect("create project and library directory");
+        fs::create_dir_all(dir.path().join("vplatform")).expect("create user config directory");
+        fs::write(root.join("top.sv"), "module top; leaf u(); endmodule").expect("write top");
+        fs::write(root.join("lib/leaf.sv"), "module leaf; endmodule").expect("write library");
+        let env = Env::from_pairs([("XDG_CONFIG_HOME", dir.path().to_string_lossy().as_ref())]);
+        let mut session = WorkspaceSession::open(&root, None, BTreeMap::new(), env);
+        assert!(session.active_snapshot().filelists.is_empty());
+
+        let filelist = root.join("added.f");
+        fs::write(root.join("lib/ignored.v"), "module ignored; endmodule")
+            .expect("write excluded library file");
+        fs::write(&filelist, "top.sv\n-y lib\n-y ./lib\n+libext+.sv\n").expect("add filelist");
+        let added = session
+            .poll_watched_assets()
+            .expect("discover new filelist");
+        assert!(
+            added
+                .changed_assets
+                .iter()
+                .any(|c| c.path.ends_with("added.f") && c.change == AssetChangeKind::Added)
+        );
+        assert_eq!(added.result.snapshot.source_files.len(), 1);
+        let snapshot = serde_json::to_value(&added.result.snapshot).expect("serialize snapshot");
+        assert_eq!(snapshot["libDirs"], serde_json::json!([root.join("lib")]));
+        assert_eq!(
+            snapshot["librarySourceFiles"],
+            serde_json::json!([root.join("lib/leaf.sv")])
+        );
+        assert!(added.result.snapshot.diagnostics.is_empty());
+
+        let project_config = root.join("vplatform.toml");
+        fs::write(&project_config, "[project]\nfilelists = ['explicit.f']\n")
+            .expect("create config");
+        let configured = session
+            .poll_watched_assets()
+            .expect("project config created");
+        assert!(configured.result.snapshot.source_files.is_empty());
+        fs::write(root.join("unconfigured.f"), "top.sv\n").expect("add an unconfigured filelist");
+        assert!(session.poll_watched_assets().is_none());
+        fs::remove_file(&project_config).expect("remove config");
+        assert_eq!(
+            session
+                .poll_watched_assets()
+                .expect("project config removed")
+                .result
+                .snapshot
+                .filelists
+                .len(),
+            2
+        );
+
+        fs::remove_file(&filelist).expect("remove discovered filelist");
+        let removed = session.poll_watched_assets().expect("discover removal");
+        assert!(
+            removed
+                .changed_assets
+                .iter()
+                .any(|c| c.path.ends_with("added.f") && c.change == AssetChangeKind::Removed)
+        );
+        assert_eq!(removed.result.snapshot.filelists.len(), 1);
+        assert!(session.poll_watched_assets().is_none());
+
+        fs::write(&user_config, "[project]\ndefines = ['USER_CONFIG=1']\n")
+            .expect("create user config");
+        let changed = session.poll_watched_assets().expect("user config created");
+        assert_eq!(changed.result.snapshot.defines, ["USER_CONFIG=1"]);
+        fs::remove_file(&user_config).expect("remove user config");
+        let changed = session.poll_watched_assets().expect("user config removed");
+        assert!(changed.result.snapshot.defines.is_empty());
+    }
+
+    #[test]
+    fn library_edit_and_malformed_config_preserve_the_last_good_snapshot() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path().join("project");
+        let user_config = dir.path().join("vplatform/vplatform.toml");
+        fs::create_dir_all(root.join("lib")).expect("create project and library directory");
+        fs::create_dir_all(user_config.parent().expect("config directory"))
+            .expect("create user config directory");
+        let library = root.join("lib/leaf.vx");
+        fs::write(&library, "module leaf; endmodule").expect("write library");
+        fs::write(root.join("top.sv"), "module top; leaf u(); endmodule").expect("write source");
+        fs::write(root.join("design.f"), "top.sv\n-y lib\n+libext+.vx\n").expect("write filelist");
+        fs::write(&user_config, "[project]\ninclude_dirs = ['lib']\n").expect("write config");
+        let env = Env::from_pairs([("XDG_CONFIG_HOME", dir.path().to_string_lossy().as_ref())]);
+        let mut session = WorkspaceSession::open(&root, None, BTreeMap::new(), env);
+
+        let original = session.active_snapshot().snapshot_id.clone();
+        fs::write(&library, "module leaf; wire changed; endmodule").expect("modify library");
+        let changed = session
+            .poll_watched_assets()
+            .expect("selected library modification");
+        assert!(changed.reloaded);
+        assert_ne!(changed.result.snapshot.snapshot_id, original);
+        assert!(changed.changed_assets.iter().any(|change| {
+            change.path == library.to_string_lossy() && change.change == AssetChangeKind::Modified
+        }));
+
+        let good = changed.result.snapshot.snapshot_id;
+        fs::write(&user_config, "[project\n").expect("write malformed config");
+        let rejected = session
+            .poll_watched_assets()
+            .expect("rejected config report");
+        assert!(!rejected.reloaded);
+        assert_eq!(rejected.result.snapshot.snapshot_id, good);
+        assert_eq!(
+            rejected.result.snapshot.include_dirs,
+            [root.join("lib").to_string_lossy()]
+        );
+        assert_eq!(
+            rejected.result.config_warnings[0].code,
+            "config.parse_failed"
+        );
+        assert_eq!(
+            session.open_result().config_warnings,
+            rejected.result.config_warnings
+        );
+        let watch_keys = |assets: &[super::WatchedAssetStatus]| {
+            assets
+                .iter()
+                .map(|asset| (asset.path.clone(), asset.kind))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            watch_keys(&rejected.watched_assets),
+            watch_keys(&changed.watched_assets)
+        );
+        assert!(session.poll_watched_assets().is_none());
+
+        fs::write(&user_config, "[project]\ninclude_dirs = ['recovered']\n")
+            .expect("repair config");
+        let recovered = session
+            .poll_watched_assets()
+            .expect("valid config recovered");
+        assert!(recovered.reloaded);
+        assert_eq!(
+            recovered.result.snapshot.include_dirs,
+            [root.join("recovered").to_string_lossy()]
+        );
+        assert!(recovered.result.config_warnings.is_empty());
+        assert!(session.poll_watched_assets().is_none());
+    }
 
     #[test]
     fn sha256_matches_fips_test_vector() {

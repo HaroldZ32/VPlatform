@@ -71,7 +71,9 @@ feat(packaging): add high-version Linux private runtime bundler and dual-env iso
 
 - 采用 `MAJOR.MINOR.PATCH`；首个里程碑版本为 **`v0.1.0`**（0.x 表示外部插件 SDK 仍在快速迭代）。
 - `Cargo.toml`（`[workspace.package].version`）与根目录 `package.json`（`version`）必须保持版本一致；`.github/workflows/release.yml` 在构建前会**强制校验 Tag 版本号与两份清单完全相等**。
-- 预发布使用 `-rc.N` 后缀（例如 `v0.1.0-rc.1`）。
+- 预发布使用 `-rc.N` 后缀（例如 `v0.1.0-rc.1`）。插件清单中的稳定版范围按 RC 对应的 `X.Y.Z` 判定，显式预发布范围仍遵循 Cargo SemVer 的预发布规则。SDK 的 `validate`、`pack` 和 `unpack` 默认以该 SDK 的发布版本校验，可用 `--host-version` 指定另一宿主版本。
+- `vplatform-host` 和它依赖的 `vp-wave` 通过便携发布包交付，Cargo 清单声明 `publish = false`，内部依赖使用工作区路径。调整版本后运行 `cargo check --workspace --all-targets` 更新 `Cargo.lock`，再用 `cargo +1.90.0 check --locked --workspace --all-targets` 验证最低工具链。
+- 发布 SDK 的两份 `package.json` 在打包时同步为工作区版本。`vp-plugin --version` 和 `create-vp-plugin --version` 均从本地输出 SDK 版本。离线脚手架构建需 Node.js 22.13.0 或更新版本。
 - Tag 打在 `main` 上（`release/<ver>` 合入 `main` 之后），必须为 **annotated tag**：
 
 ```sh
@@ -90,18 +92,21 @@ git push origin v0.1.0
 
 | 附件 | 说明 |
 | :--- | :--- |
-| `vplatform-<ver>-linux-x86_64.tar.zst` | 免 FUSE 可重定位便携包（含高版本私有 `runtime/ld-linux` 与 `glibc` 闭包、`bin/vplatform-host`、微端 `shell/` 与 `web/`、`plugins/` 与 `tools/packs/` 扩展槽、`THIRD_PARTY_NOTICES.md`） |
+| `vplatform-<ver>-linux-x86_64.tar.zst` | 免 FUSE 可重定位桌面包，含固定版本的 Electron 及其许可声明、独立 GUI 库、私有运行时、Rust 宿主和扩展槽。解压后运行 `./vplatform` 启动工作台。 |
 | `vplatform-sdk-<ver>.tar.gz` | 独立外部插件开发 SDK 包（`@vplatform/contracts` 编译产物与清单类型，供独立外部插件仓离线消费） |
 | `SHA256SUMS` | 全部发布包及关键二进制的 SHA-256 校验清单 |
 
 **产物绝不提交到 Git**（`.gitignore` 已屏蔽 `packaging/runtime/out/`、`*.tar.zst`、`*.tar.gz`、`*.AppImage`）。
 
-本地复现打包命令：
+在 Ubuntu 24.04 构建机上按发布工作流准备 GTK、NSS、X11 等 GUI 运行库及 Xvfb 后，运行以下命令。默认打包会下载 `scripts/versions.env` 固定的 Electron ZIP，并在解压前检查 SHA-256。离线构建可传 `--electron-archive /path/to/electron.zip` 使用同一校验。桌面验收从最终归档重新解压并启动工作台。
 
 ```sh
 bash packaging/runtime/build.sh
 bash packaging/runtime/verify-runtime.sh
+bash packaging/runtime/verify-desktop.sh
 ```
+
+用 `bash packaging/runtime/build.sh --headless` 可单独生成 `vplatform-<ver>-headless-linux-x86_64.tar.zst` 和 `SHA256SUMS-headless`。解压后运行 `./vplatform --headless` 或 `./vplatform serve --stdio-mux`。
 
 ---
 

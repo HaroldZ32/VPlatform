@@ -4,6 +4,7 @@ import type {
   LspDiagnosticItem,
   PatchPreviewRequest,
 } from '@vplatform/contracts';
+import { createInlineCompletion } from './inlineCompletion.js';
 import { highlightSourceToHtml } from './syntaxHighlight.js';
 
 /**
@@ -28,6 +29,7 @@ export interface MonacoRuntimeAdapter {
 export interface EditorPanelRenderModel {
   readonly activeDoc?: EditorDocumentState;
   readonly activeText: string;
+  readonly saveError?: string;
   readonly openDocs: ReadonlyArray<EditorDocumentState>;
   readonly diagnostics: ReadonlyArray<LspDiagnosticItem>;
   readonly decorations: ReadonlyArray<EditorDecorationSpec>;
@@ -43,6 +45,8 @@ export interface EditorPanelCallbacks {
   onSaveDoc(uri: string): void;
   onCloseDoc(uri: string): void;
   onJumpUpstream(): void;
+  onInlineCompletion?(prefix: string, suffix: string): Promise<string | undefined>;
+  onCompletionError?(error: unknown): void;
   onFormatDoc?(): void;
   onGotoDefinition?(pos?: { line: number; character: number }): void;
 }
@@ -60,6 +64,8 @@ interface FallbackDomScaffold {
   readonly findCaseChk: HTMLInputElement;
   readonly findCountEl: HTMLElement;
   readonly diffSlot: HTMLElement;
+  readonly saveStatus: HTMLElement;
+  readonly inlineCompletion: ReturnType<typeof createInlineCompletion>;
   readonly gutter: HTMLElement;
   readonly highlightPre: HTMLElement;
   readonly textarea: HTMLTextAreaElement;
@@ -67,6 +73,7 @@ interface FallbackDomScaffold {
   readonly diagHeader: HTMLElement;
   readonly diagList: HTMLElement;
   activeUri?: string;
+  activeDoc?: EditorDocumentState;
   activeLang: string;
   lastHighlightedText?: string;
   lastHighlightedLang?: string;
@@ -79,6 +86,17 @@ interface FallbackDomScaffold {
 }
 
 const scaffoldByContainer = new WeakMap<HTMLElement, FallbackDomScaffold>();
+
+export async function triggerFallbackInlineCompletion(container: HTMLElement): Promise<boolean> {
+  const scaffold = scaffoldByContainer.get(container);
+  if (!scaffold?.activeDoc) return false;
+  scaffold.textarea.focus();
+  return scaffold.inlineCompletion.trigger();
+}
+
+export function cancelFallbackInlineCompletion(container: HTMLElement): void {
+  scaffoldByContainer.get(container)?.inlineCompletion.cancel();
+}
 
 function computeCursorLineCol(text: string, offset: number): { line: number; col: number } {
   const safe = Math.max(0, Math.min(offset, text.length));
@@ -308,6 +326,8 @@ function ensureScaffold(
 
   const diffSlot = document.createElement('div');
   diffSlot.className = 'vp-vedit-diff-slot';
+  const saveStatus = document.createElement('div');
+  saveStatus.setAttribute?.('role', 'alert');
 
   // Code surface: line-number gutter + syntax-highlighted overlay + persistent focused textarea.
   const editorBody = document.createElement('div');
@@ -343,7 +363,7 @@ function ensureScaffold(
   diagList.className = 'vp-vedit-diag-list';
   diagSection.append(diagHeader, diagList);
 
-  workspaceArea.append(toolbar, findBar, diffSlot, editorBody, diagSection);
+  workspaceArea.append(toolbar, findBar, diffSlot, saveStatus, editorBody, diagSection);
   root.append(tabs, empty, workspaceArea);
   container.append(root);
 
@@ -360,6 +380,9 @@ function ensureScaffold(
     findCaseChk,
     findCountEl,
     diffSlot,
+    saveStatus,
+    inlineCompletion: createInlineCompletion(textarea, highlightPre, async (prefix, suffix) =>
+      scaffold.callbacks.onInlineCompletion?.(prefix, suffix)),
     gutter,
     highlightPre,
     textarea,
@@ -447,6 +470,7 @@ function ensureScaffold(
   });
 
   textarea.addEventListener('input', () => {
+    scaffold.inlineCompletion.cancel();
     highlightPre.innerHTML = `${highlightSourceToHtml(textarea.value, scaffold.activeLang)}\n`;
     scaffold.lastHighlightedText = textarea.value;
     scaffold.lastHighlightedLang = scaffold.activeLang;
@@ -456,8 +480,18 @@ function ensureScaffold(
     }
   });
 
-  textarea.addEventListener('keyup', updateCursorStatus);
+  textarea.addEventListener('blur', () => scaffold.inlineCompletion.cancel());
+  textarea.addEventListener('compositionstart', () => scaffold.inlineCompletion.cancel());
+  textarea.addEventListener('select', () => {
+    scaffold.inlineCompletion.cursorChanged();
+    updateCursorStatus();
+  });
+  textarea.addEventListener('keyup', () => {
+    scaffold.inlineCompletion.cursorChanged();
+    updateCursorStatus();
+  });
   textarea.addEventListener('click', (ev) => {
+    scaffold.inlineCompletion.cursorChanged();
     updateCursorStatus();
     if (ev.ctrlKey || ev.metaKey) {
       const pos = computeCursorLineCol(textarea.value, textarea.selectionStart ?? 0);
@@ -466,8 +500,21 @@ function ensureScaffold(
   });
 
   textarea.addEventListener('keydown', (ev) => {
+    if (ev.isComposing) return;
+    if (ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey && ev.key === '\\') {
+      ev.preventDefault();
+      void scaffold.inlineCompletion.trigger().catch((error: unknown) =>
+        scaffold.callbacks.onCompletionError?.(error));
+      return;
+    }
+    if (ev.key === 'Escape' && scaffold.inlineCompletion.cancel()) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      return;
+    }
     if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 's') {
       ev.preventDefault();
+      ev.stopPropagation();
       if (scaffold.activeUri) scaffold.callbacks.onSaveDoc(scaffold.activeUri);
       return;
     }
@@ -489,6 +536,8 @@ function ensureScaffold(
     }
     if (ev.key === 'Tab') {
       ev.preventDefault();
+      if (!ev.shiftKey && scaffold.inlineCompletion.accept()) return;
+      scaffold.inlineCompletion.cancel();
       const start = textarea.selectionStart ?? 0;
       const end = textarea.selectionEnd ?? start;
       const before = textarea.value.slice(0, start);
@@ -513,6 +562,14 @@ export function renderFallbackEditorPanel(
   callbacks: EditorPanelCallbacks,
 ): void {
   const s = ensureScaffold(container, callbacks);
+
+  if (s.activeDoc?.documentId !== model.activeDoc?.documentId ||
+      s.activeDoc?.version !== model.activeDoc?.version || s.activeDoc?.uri !== model.activeDoc?.uri) {
+    s.inlineCompletion.cancel();
+  }
+  s.activeDoc = model.activeDoc;
+  s.saveStatus.textContent = model.saveError ?? '';
+  s.saveStatus.hidden = !model.saveError;
 
   // Update pill tab bar in place with per-tab close button.
   s.tabs.innerHTML = '';
@@ -547,6 +604,7 @@ export function renderFallbackEditorPanel(
     s.activeUri = undefined;
     s.activeLang = 'plaintext';
     s.textarea.value = '';
+    s.diffSlot.innerHTML = '';
     s.highlightPre.innerHTML = '';
     s.gutter.innerHTML = '';
     s.lastHighlightedText = undefined;
@@ -564,10 +622,8 @@ export function renderFallbackEditorPanel(
   s.workspaceArea.style.display = 'flex';
 
   const ln = (active.activeRange?.start.line ?? 0) + 1;
-  const col = (active.activeRange?.start.character ?? 0) + 1;
   s.breadcrumb.textContent = active.path;
   s.breadcrumb.title = active.path;
-  s.posInfo.textContent = `Ln ${ln}, Col ${col}`;
   s.langBadge.textContent = active.languageId.toUpperCase();
 
   // Update Patch Diff Preview slot without touching the persistent textarea.
@@ -577,7 +633,7 @@ export function renderFallbackEditorPanel(
     const diffBox = document.createElement('div');
     diffBox.className = 'vp-vedit-diff-preview';
     const heading = document.createElement('strong');
-    heading.textContent = `Patch Preview: ${req.title}`;
+    heading.textContent = `Patch Preview: ${req.title} (${req.uri})`;
     diffBox.append(heading);
 
     if (req.verificationBadge) {
@@ -617,6 +673,9 @@ export function renderFallbackEditorPanel(
   }
 
   syncHighlightAndGutter(s, model.activeText, active.languageId, model.diagnostics, ln);
+  s.inlineCompletion.render();
+  const cursor = computeCursorLineCol(s.textarea.value, s.textarea.selectionStart ?? 0);
+  s.posInfo.textContent = `Ln ${cursor.line}, Col ${cursor.col}`;
 
   const rangeKey = active.activeRange
     ? `${active.uri}:${active.activeRange.start.line}:${active.activeRange.start.character}:${active.activeRange.end.line}:${active.activeRange.end.character}`

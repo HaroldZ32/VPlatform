@@ -42,36 +42,35 @@ pub fn open_inherited_fd(fd: i32) -> io::Result<File> {
 /// Sends `SIGTERM` to process group `pgid`, waits up to `grace` for all processes in the group
 /// to exit, and escalates to `SIGKILL` if any survive.
 pub fn terminate_process_group(pgid: u32, grace: Duration) {
-    if pgid == 0 {
-        return;
-    }
-    let Ok(pgid_i32) = i32::try_from(pgid) else {
-        return;
-    };
-    let neg_pgid = -pgid_i32;
+    terminate_process_groups([pgid], grace);
+}
 
-    #[allow(unsafe_code)]
-    // SAFETY: `kill(-pgid, SIGTERM)` targets the isolated child process group created via `process_group(0)`.
-    let rc = unsafe { libc::kill(neg_pgid, libc::SIGTERM) };
-    if rc != 0 {
-        // Already exited (ESRCH) or inaccessible.
-        return;
-    }
-
+pub(crate) fn terminate_process_groups(pgids: impl IntoIterator<Item = u32>, grace: Duration) {
     let deadline = Instant::now() + grace;
-    while Instant::now() < deadline {
-        #[allow(unsafe_code)]
-        // SAFETY: Signal 0 only probes whether any process remains in the group.
-        let alive = unsafe { libc::kill(neg_pgid, 0) } == 0;
-        if !alive {
-            return;
+    let mut remaining: Vec<i32> = pgids
+        .into_iter()
+        .filter_map(|pid| i32::try_from(pid).ok().filter(|pid| *pid > 0))
+        .map(|pid| -pid)
+        .filter(|&group| signal_group(group, libc::SIGTERM))
+        .collect();
+    while !remaining.is_empty() && Instant::now() < deadline {
+        remaining.retain(|&group| signal_group(group, 0));
+        if !remaining.is_empty() {
+            thread::sleep(
+                Duration::from_millis(10).min(deadline.saturating_duration_since(Instant::now())),
+            );
         }
-        thread::sleep(Duration::from_millis(20));
     }
+    for group in remaining {
+        signal_group(group, libc::SIGKILL);
+    }
+}
 
+fn signal_group(group: i32, signal: i32) -> bool {
     #[allow(unsafe_code)]
-    // SAFETY: Escalates termination to `SIGKILL` on the isolated child process group after grace elapsed.
-    let _ = unsafe { libc::kill(neg_pgid, libc::SIGKILL) };
+    // SAFETY: Callers pass the negated positive ID of an isolated child process group.
+    let result = unsafe { libc::kill(group, signal) };
+    result == 0
 }
 
 /// Ensures the user-private `0700` socket directory (`/tmp/vplatform-<uid>`) exists with strict permissions.

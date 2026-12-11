@@ -10,7 +10,9 @@ description = "Engine-neutral Git & Subversion (SVN) VCS backend with disjoint r
 workspace = true
 
 [dependencies]
+roxmltree = "0.20"
 serde.workspace = true
+time = { version = "0.3", features = ["parsing"] }
 
 [dev-dependencies]
 tempfile.workspace = true

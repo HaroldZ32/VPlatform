@@ -356,26 +356,36 @@ pub fn log_page_with<R: CommandRunner>(
             }
         }
         Backend::Svn => {
+            // SVN filters by path history before applying the limit. Skipping by repository
+            // revision number would miss entries whenever other paths were committed.
+            let fetch_count = offset
+                .saturating_add(clamped_limit + 1)
+                .min(i32::MAX as usize);
             let args = vec![
                 "log".to_string(),
-                "-l".to_string(),
-                clamped_limit.to_string(),
+                "--xml".to_string(),
+                format!("--limit={fetch_count}"),
             ];
-            match command_runner.run("svn", &working_tree, &args) {
-                Ok(out) if out.success => CommitPage {
-                    backend,
-                    commits: parse_svn_log(&out.stdout),
-                    offset,
-                    has_more: false,
-                    note: None,
-                },
-                Ok(out) => CommitPage {
-                    backend,
-                    commits: Vec::new(),
-                    offset,
-                    has_more: false,
-                    note: Some(first_line(&out.stderr, "svn log failed")),
-                },
+            let page = command_runner
+                .run("svn", &working_tree, &args)
+                .and_then(|out| {
+                    if !out.success {
+                        return Err(first_line(&out.stderr, "svn log failed"));
+                    }
+                    parse_svn_log_page(&out.stdout, offset, clamped_limit)
+                });
+            match page {
+                Ok(mut commits) => {
+                    let has_more = commits.len() > clamped_limit;
+                    commits.truncate(clamped_limit);
+                    CommitPage {
+                        backend,
+                        commits,
+                        offset,
+                        has_more,
+                        note: None,
+                    }
+                }
                 Err(err) => CommitPage {
                     backend,
                     commits: Vec::new(),
@@ -668,38 +678,46 @@ pub fn parse_git_log(text: &str) -> Vec<CommitEntry> {
     out
 }
 
-#[must_use]
-pub fn parse_svn_log(text: &str) -> Vec<CommitEntry> {
-    let mut out = Vec::new();
-    let mut lines = text.lines().peekable();
-    while let Some(line) = lines.next() {
-        if line.starts_with("r") && line.contains(" | ") {
-            let cols: Vec<&str> = line.split(" | ").collect();
-            if cols.len() >= 3 {
-                let rev = cols[0].trim().to_string();
-                let author = cols[1].trim().to_string();
-                let mut subject = String::new();
-                for next in lines.by_ref() {
-                    if next.starts_with("--------") {
-                        break;
-                    }
-                    let trimmed = next.trim();
-                    if !trimmed.is_empty() && subject.is_empty() {
-                        subject = trimmed.to_string();
-                    }
-                }
-                out.push(CommitEntry {
-                    short_hash: rev.clone(),
-                    hash: rev,
-                    author,
-                    email: String::new(),
-                    time: 0,
-                    subject,
-                });
-            }
-        }
+fn parse_svn_log_page(text: &str, offset: usize, limit: usize) -> Result<Vec<CommitEntry>, String> {
+    use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+    let doc =
+        roxmltree::Document::parse(text).map_err(|err| format!("invalid svn log XML: {err}"))?;
+    let root = doc.root_element();
+    if !root.has_tag_name("log") {
+        return Err("invalid svn log XML: expected <log>".to_string());
     }
-    out
+    root.children()
+        .filter(|node| node.has_tag_name("logentry"))
+        .skip(offset)
+        .take(limit + 1)
+        .map(|entry| {
+            let revision = entry
+                .attribute("revision")
+                .and_then(|raw| raw.parse::<u64>().ok())
+                .ok_or_else(|| "invalid svn log XML: missing or invalid revision".to_string())?;
+            let field = |tag| {
+                entry
+                    .children()
+                    .find(|node| node.has_tag_name(tag))
+                    .and_then(|node| node.text())
+            };
+            let time = field("date")
+                .map(|date| OffsetDateTime::parse(date, &Rfc3339))
+                .transpose()
+                .map_err(|err| format!("invalid SVN date for r{revision}: {err}"))?
+                .map_or(0, OffsetDateTime::unix_timestamp);
+            let hash = format!("r{revision}");
+            Ok(CommitEntry {
+                short_hash: hash.clone(),
+                hash,
+                author: field("author").unwrap_or_default().to_string(),
+                email: String::new(),
+                time,
+                subject: field("msg").map_or_else(String::new, |msg| first_line(msg, "")),
+            })
+        })
+        .collect()
 }
 
 #[must_use]
@@ -780,6 +798,88 @@ mod tests {
     use std::process::Command;
     use tempfile::TempDir;
     use write::{GIT_WRITE_ALLOWED, SVN_WRITE_ALLOWED, SystemWriteRunner, WriteOp};
+
+    #[test]
+    fn svn_history_pages_sparse_revisions_with_dates_and_subjects() {
+        if !["svn", "svnadmin"].into_iter().all(|tool| {
+            Command::new(tool)
+                .arg("--version")
+                .output()
+                .is_ok_and(|out| out.status.success())
+        }) {
+            eprintln!("skipping real SVN history test: svn and svnadmin are required");
+            return;
+        }
+        let dir = TempDir::new().expect("create temp directory");
+        let repo = dir.path().join("repo");
+        let checkout = dir.path().join("checkout");
+        let repo_url = format!("file://{}", repo.display());
+        let checked = |tool: &str, args: &[&str]| {
+            let out = Command::new(tool)
+                .args(args)
+                .output()
+                .expect("start SVN tool");
+            assert!(
+                out.status.success(),
+                "{tool} {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        checked("svnadmin", &["create", repo.to_str().unwrap()]);
+        for (entry, subject) in [
+            ("trunk", "create trunk"),
+            ("outside", "outside trunk"),
+            ("trunk/one", "<middle> & relevant\n\nsecond line"),
+            ("outside/two", "also outside"),
+            ("trunk/two", "latest relevant"),
+        ] {
+            checked(
+                "svn",
+                &["mkdir", &format!("{repo_url}/{entry}"), "-m", subject],
+            );
+        }
+        checked(
+            "svn",
+            &[
+                "checkout",
+                &format!("{repo_url}/trunk"),
+                checkout.to_str().unwrap(),
+            ],
+        );
+        let date = dir.path().join("date");
+        std::fs::write(&date, "2024-02-29T12:34:56.123456Z").expect("write known date");
+        checked(
+            "svnadmin",
+            &[
+                "setrevprop",
+                repo.to_str().unwrap(),
+                "-r",
+                "3",
+                "svn:date",
+                date.to_str().unwrap(),
+            ],
+        );
+
+        let first = log_page_with(&checkout, 0, 1, &runner::SystemRunner);
+        assert_eq!(first.note, None);
+        assert!(first.has_more);
+        assert_eq!(first.commits[0].hash, "r5");
+        let second = log_page_with(&checkout, 1, 1, &runner::SystemRunner);
+        assert_eq!(second.note, None);
+        assert_eq!(second.offset, 1);
+        assert!(second.has_more);
+        assert_eq!(second.commits[0].hash, "r3");
+        assert_eq!(second.commits[0].subject, "<middle> & relevant");
+        assert_eq!(second.commits[0].time, 1_709_210_096);
+        let last = log_page_with(&checkout, 2, 2, &runner::SystemRunner);
+        assert_eq!(last.note, None);
+        assert!(!last.has_more);
+        assert_eq!(last.commits.len(), 1);
+        assert_eq!(last.commits[0].hash, "r1");
+        let past_end = log_page_with(&checkout, 3, 2, &runner::SystemRunner);
+        assert!(past_end.commits.is_empty());
+        assert!(!past_end.has_more);
+    }
 
     #[test]
     fn read_and_write_allowlists_are_strictly_disjoint() {

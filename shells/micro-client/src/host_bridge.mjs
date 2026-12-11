@@ -14,15 +14,11 @@ import {
 } from '../../../packages/contracts/dist/binaryFrame.js';
 
 export class ZeroPortHostBridge {
-  #child = null;
+  #session = null;
   #nextId = 1;
-  #pending = new Map();
   #notifHandlers = new Set();
   #binaryHandlers = new Set();
   #errorHandlers = new Set();
-  #controlBuf = Buffer.alloc(0);
-  #binaryDecoder = new BinaryFrameStreamDecoder();
-  #binaryIn = null;
 
   constructor({ hostBinary, vpRoot, extraEnv = {} }) {
     this.hostBinary = hostBinary;
@@ -31,7 +27,7 @@ export class ZeroPortHostBridge {
   }
 
   start() {
-    if (this.#child) return;
+    if (this.#session) return;
     const args = ['serve', '--binary-in-fd', '3', '--binary-out-fd', '4'];
     if (this.vpRoot) {
       args.push('--vp-root', this.vpRoot);
@@ -44,45 +40,51 @@ export class ZeroPortHostBridge {
       stdio: ['pipe', 'pipe', 'inherit', 'pipe', 'pipe'],
       env: childEnv,
     });
-    this.#child = child;
-    this.#binaryIn = child.stdio[3];
-    const binaryOut = child.stdio[4];
+    let resolveClosed;
+    const closed = new Promise((resolve) => { resolveClosed = resolve; });
+    const session = {
+      child,
+      closed,
+      closing: false,
+      closeNotified: false,
+      failure: undefined,
+      binaryIn: child.stdio[3],
+      binaryDecoder: new BinaryFrameStreamDecoder(),
+      pending: new Map(),
+      controlBuf: Buffer.alloc(0),
+    };
+    this.#session = session;
 
-    child.stdout.on('data', (chunk) => this.#onControlData(chunk));
-    binaryOut.on('data', (chunk) => {
-      const frames = this.#binaryDecoder.push(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
-      for (const f of frames) {
-        for (const fn of this.#binaryHandlers) {
-          fn(f);
-        }
-      }
+    child.stdout.on('data', (chunk) => {
+      if (this.#session === session) this.#onControlData(session, chunk);
+    });
+    child.stdio[4].on('data', (chunk) => {
+      if (this.#session !== session || session.closeNotified) return;
+      const frames = session.binaryDecoder.push(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+      for (const frame of frames) for (const listener of this.#binaryHandlers) listener(frame);
     });
 
     child.on('error', (err) => {
-      const wrapped = new Error(`Failed to spawn vplatform-host '${this.hostBinary}': ${err.message}`);
-      for (const [, waiter] of this.#pending) {
-        waiter.reject(wrapped);
-      }
-      this.#pending.clear();
-      this.#child = null;
-      this.#binaryIn = null;
-      for (const fn of this.#errorHandlers) {
-        fn(wrapped);
-      }
+      session.closing = true;
+      session.failure = new Error(`Failed to spawn vplatform-host '${this.hostBinary}': ${err.message}`);
+      for (const listener of this.#errorHandlers) listener(session.failure);
     });
-
-    child.on('exit', (code, signal) => {
-      for (const [, waiter] of this.#pending) {
-        waiter.reject(new Error(`vplatform-host exited (code=${code}, signal=${signal})`));
+    child.once('exit', () => { session.closing = true; });
+    child.once('close', (code, signal) => {
+      const error = session.failure ?? new Error(`vplatform-host closed (code=${code}, signal=${signal})`);
+      for (const waiter of session.pending.values()) waiter.reject(error);
+      session.pending.clear();
+      this.#session = null;
+      try {
+        this.#announceClose(session, error.message);
+      } finally {
+        resolveClosed();
       }
-      this.#pending.clear();
-      this.#child = null;
-      this.#binaryIn = null;
     });
   }
 
   get pid() {
-    return this.#child?.pid ?? null;
+    return this.#session?.child.pid ?? null;
   }
 
   onNotification(handler) {
@@ -101,86 +103,93 @@ export class ZeroPortHostBridge {
   }
 
   request(method, params = {}) {
-    if (!this.#child) {
-      return Promise.reject(new Error('ZeroPortHostBridge is not started'));
+    const session = this.#session;
+    if (!session || session.closing) {
+      return Promise.reject(new Error('ZeroPortHostBridge is not running'));
     }
     const id = this.#nextId++;
     const payload = { jsonrpc: '2.0', id, method, params };
     return new Promise((resolve, reject) => {
-      this.#pending.set(id, { resolve, reject });
-      this.#writeJsonRpc(payload);
+      session.pending.set(id, { resolve, reject });
+      this.#writeJsonRpc(session, payload);
     });
   }
 
   notify(method, params = {}) {
-    if (!this.#child) return;
-    this.#writeJsonRpc({ jsonrpc: '2.0', method, params });
+    const session = this.#session;
+    if (!session || session.closing) return;
+    this.#writeJsonRpc(session, { jsonrpc: '2.0', method, params });
   }
 
   sendBinaryFrame(streamId, flags, payload) {
-    if (!this.#binaryIn) {
+    const session = this.#session;
+    if (!session || session.closing) {
       throw new Error('Binary pipe fd 3 is not open');
     }
     const bytes = encodeBinaryFrame(streamId, flags, payload);
-    this.#binaryIn.write(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+    session.binaryIn.write(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
   }
 
   async shutdown() {
-    const child = this.#child;
-    if (!child) return;
-    const exitPromise = new Promise((resolve) => {
-      const done = () => {
-        child.off('exit', done);
-        child.off('error', done);
-        resolve();
-      };
-      child.once('exit', done);
-      child.once('error', done);
-    });
+    const session = this.#session;
+    if (!session) return;
+    const endInput = !session.closing;
+    session.closing = true;
     try {
-      child.stdin.end();
-      this.#binaryIn?.end();
-    } catch {
-      // Pipe already closed.
+      // Retire task listeners before EOF can cause host-side cancellation events.
+      this.#announceClose(session, 'vplatform-host shutdown requested');
+    } finally {
+      if (endInput) {
+        session.child.stdin.end();
+        session.binaryIn.end();
+      }
     }
-    await exitPromise;
+    await session.closed;
   }
 
-  #writeJsonRpc(obj) {
+  #announceClose(session, reason) {
+    if (session.closeNotified) return;
+    session.closeNotified = true;
+    for (const listener of [...this.#notifHandlers]) {
+      listener({ method: 'host/transport.closed', params: { reason } });
+    }
+  }
+
+  #writeJsonRpc(session, obj) {
     const body = Buffer.from(JSON.stringify(obj), 'utf8');
     const header = Buffer.from(`Content-Length: ${body.byteLength}\r\n\r\n`, 'ascii');
-    this.#child.stdin.write(Buffer.concat([header, body]));
+    session.child.stdin.write(Buffer.concat([header, body]));
   }
 
-  #onControlData(chunk) {
-    this.#controlBuf = Buffer.concat([this.#controlBuf, chunk]);
+  #onControlData(session, chunk) {
+    session.controlBuf = Buffer.concat([session.controlBuf, chunk]);
     while (true) {
-      const sep = this.#controlBuf.indexOf('\r\n\r\n');
+      const sep = session.controlBuf.indexOf('\r\n\r\n');
       if (sep === -1) break;
-      const headerStr = this.#controlBuf.subarray(0, sep).toString('ascii');
+      const headerStr = session.controlBuf.subarray(0, sep).toString('ascii');
       const m = /content-length:\s*(\d+)/i.exec(headerStr);
       if (!m) {
-        this.#controlBuf = Buffer.alloc(0);
+        session.controlBuf = Buffer.alloc(0);
         break;
       }
       const len = Number.parseInt(m[1], 10);
       const bodyStart = sep + 4;
-      if (this.#controlBuf.byteLength < bodyStart + len) break;
-      const raw = this.#controlBuf.subarray(bodyStart, bodyStart + len).toString('utf8');
-      this.#controlBuf = this.#controlBuf.subarray(bodyStart + len);
+      if (session.controlBuf.byteLength < bodyStart + len) break;
+      const raw = session.controlBuf.subarray(bodyStart, bodyStart + len).toString('utf8');
+      session.controlBuf = session.controlBuf.subarray(bodyStart + len);
       const msg = JSON.parse(raw);
 
       if (msg.id !== undefined && msg.method === undefined) {
-        const waiter = this.#pending.get(msg.id);
+        const waiter = session.pending.get(msg.id);
         if (waiter) {
-          this.#pending.delete(msg.id);
+          session.pending.delete(msg.id);
           if (msg.error) {
             waiter.reject(new Error(`RPC ${msg.error.code}: ${msg.error.message}`));
           } else {
             waiter.resolve(msg.result);
           }
         }
-      } else if (msg.method) {
+      } else if (msg.method && !session.closeNotified) {
         for (const fn of this.#notifHandlers) {
           fn(msg);
         }

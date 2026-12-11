@@ -205,9 +205,10 @@ run_ldd_closure() {
 }
 
 run_runtime_pack() {
-    echo "==> [gate: runtime-pack] build portable high-version runtime & verify dual-env isolation"
+    echo "==> [gate: runtime-pack] build portable desktop archive & verify runtime and workbench startup"
     bash "${REPO_ROOT}/packaging/runtime/build.sh"
     bash "${REPO_ROOT}/packaging/runtime/verify-runtime.sh"
+    bash "${REPO_ROOT}/packaging/runtime/verify-desktop.sh"
 }
 
 case "${JOB}" in

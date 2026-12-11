@@ -11,7 +11,7 @@ pub mod lod;
 pub mod types;
 pub mod wellen_backend;
 
-pub use external_backend::{BackendProcessEnv, SubprocessWaveBackend};
+pub use external_backend::{BackendProcessEnv, ManagedChild, SubprocessWaveBackend};
 pub use lod::{
     LOD_HEADER_BYTES, LOD_MAGIC, LOD_VERSION, LodBucketKind, LodFrame, LodLabel, LodRun, LodTrack,
     MAX_LOD_FRAME_BYTES, build_and_encode_bounded_lod_frame, build_lod_track, decode_lod_frame,
@@ -204,6 +204,26 @@ impl WaveSessionManager {
     where
         F: FnOnce(&ExternalBackendSpec) -> std::process::Command,
     {
+        self.open_with_spawner(path, explicit_backend_id, build_command, |command| {
+            command
+                .spawn()
+                .map(|child| Box::new(child) as Box<dyn ManagedChild>)
+        })
+    }
+
+    /// Opens `path` using caller-supplied command and process spawner callbacks so the host can
+    /// register external waveform subprocesses with its shared process-group shutdown registry.
+    pub fn open_with_spawner<F, S>(
+        &mut self,
+        path: &Path,
+        explicit_backend_id: Option<&str>,
+        build_command: F,
+        spawn_child: S,
+    ) -> Result<WaveSummary, WaveError>
+    where
+        F: FnOnce(&ExternalBackendSpec) -> std::process::Command,
+        S: FnOnce(&mut std::process::Command) -> std::io::Result<Box<dyn ManagedChild>>,
+    {
         if !path.exists() {
             return Err(WaveError::Io(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -217,11 +237,12 @@ impl WaveSessionManager {
             .cloned()
         {
             let cmd = build_command(&spec);
-            Box::new(SubprocessWaveBackend::open_with_command(
+            Box::new(SubprocessWaveBackend::open_with_spawner(
                 session_id.clone(),
                 &spec.id,
                 path,
                 cmd,
+                spawn_child,
             )?)
         } else if let Some(id) = explicit_backend_id
             && id != "builtin-wellen"

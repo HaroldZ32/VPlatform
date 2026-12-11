@@ -266,16 +266,28 @@ app.whenReady().then(async () => {
       state.hasDockview &&
       (!expectWorkspace || state.workspace.startsWith('Workspace ready:')) &&
       smokeErrors.length === 0;
-    if (ok && process.env.VP_GUI_CAPTURE_PNG) {
+    let dialogOpened = false;
+    if (ok && process.env.VP_GUI_SMOKE_DIALOG === '1') {
+      void dialog
+        .showOpenDialog(mainWin, {
+          title: 'Open RTL Workspace Folder',
+          properties: ['openDirectory'],
+        })
+        .catch(() => {});
+      await new Promise((r) => setTimeout(r, 1500));
+      dialogOpened = !mainWin.isDestroyed();
+    }
+    const finalOk = ok && (process.env.VP_GUI_SMOKE_DIALOG !== '1' || dialogOpened) && smokeErrors.length === 0;
+    if (finalOk && process.env.VP_GUI_CAPTURE_PNG) {
       await new Promise((r) => setTimeout(r, 1200));
       const img = await mainWin.webContents.capturePage();
       fs.writeFileSync(process.env.VP_GUI_CAPTURE_PNG, img.toPNG());
     }
     console.log(
-      `${ok ? 'VP_GUI_SMOKE_OK' : 'VP_GUI_SMOKE_FAIL'} ${JSON.stringify({ state, smokeErrors })}`,
+      `${finalOk ? 'VP_GUI_SMOKE_OK' : 'VP_GUI_SMOKE_FAIL'} ${JSON.stringify({ state, dialogOpened, smokeErrors })}`,
     );
     await bridge.shutdown();
-    app.exit(ok ? 0 : 1);
+    app.exit(finalOk ? 0 : 1);
   }
 });
 

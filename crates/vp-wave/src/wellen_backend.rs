@@ -3,8 +3,9 @@
 use crate::WaveBackend;
 use crate::lod::{LodFrame, build_and_encode_bounded_lod_frame};
 use crate::types::{
-    ScopePrefixMap, SignalTrackTransitions, ValueFormat, ViewportLodRequest, WaveError, WaveScope,
-    WaveSignalMeta, WaveSummary, extract_bit_slice, format_logic_bits, split_signal_bit_slice,
+    BitSliceQuery, ScopePrefixMap, SignalTrackTransitions, ValueFormat, ViewportLodRequest,
+    WaveError, WaveScope, WaveSignalMeta, WaveSummary, extract_bit_slice, format_logic_bits,
+    split_signal_bit_slice,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -150,44 +151,52 @@ impl WellenWaveBackend {
         &self,
         raw_path: &str,
         scope_map: Option<&ScopePrefixMap>,
-    ) -> Option<(usize, SignalRef, Option<crate::types::BitSliceQuery>)> {
-        let mapped = match scope_map {
-            Some(m) => m.rtl_to_wave(raw_path),
-            None => raw_path.to_string(),
+    ) -> Option<(usize, SignalRef, Option<BitSliceQuery>, u32)> {
+        let find = |path: &str| {
+            if let Some(&entry) = self.path_to_signal.get(path.trim()) {
+                return Some((entry, None));
+            }
+            let (base, slice) = split_signal_bit_slice(path);
+            Some((*self.path_to_signal.get(base)?, slice))
         };
-        let (base, slice) = split_signal_bit_slice(&mapped);
-        if let Some(&(sig_idx, _var_ref, sig_ref)) = self.path_to_signal.get(base) {
-            return Some((sig_idx, sig_ref, slice));
-        }
-        // Fallback: try unmapped path directly if user already passed wave-native hierarchy.
-        let (raw_base, raw_slice) = split_signal_bit_slice(raw_path);
-        if let Some(&(sig_idx, _var_ref, sig_ref)) = self.path_to_signal.get(raw_base) {
-            return Some((sig_idx, sig_ref, raw_slice));
-        }
-        None
+        let ((sig_idx, var_ref, sig_ref), slice) = scope_map
+            .and_then(|map| find(&map.rtl_to_wave(raw_path)))
+            .or_else(|| find(raw_path))?;
+        let meta = &self.signals[sig_idx];
+        let width = match slice {
+            Some(slice) => {
+                let var = &self.hierarchy[var_ref];
+                if var.is_real() || var.is_string() {
+                    return None;
+                }
+                slice.width(meta.width, meta.index_range)?
+            }
+            None => meta.width,
+        };
+        Some((sig_idx, sig_ref, slice, width))
     }
 
     fn format_value(
-        &self,
         val: SignalValue<'_>,
         meta: &WaveSignalMeta,
-        slice: Option<crate::types::BitSliceQuery>,
+        slice: Option<BitSliceQuery>,
+        width: u32,
         format: ValueFormat,
-    ) -> String {
-        match val {
+    ) -> Option<String> {
+        if let Some(slice) = slice {
+            let bits = val.to_bit_string()?;
+            let sliced = extract_bit_slice(&bits, meta.index_range, slice)?;
+            return Some(format_logic_bits(&sliced, width, format));
+        }
+        Some(match val {
             SignalValue::Real(r) => format!("{r}"),
             SignalValue::String(s) => s.to_string(),
-            other => {
-                let raw_bits = other.to_bit_string().unwrap_or_else(|| "X".to_string());
-                if let Some(s) = slice {
-                    if let Some(sliced) = extract_bit_slice(&raw_bits, meta.index_range, s) {
-                        let w = u32::try_from(sliced.len()).unwrap_or(1);
-                        return format_logic_bits(&sliced, w, format);
-                    }
-                }
-                format_logic_bits(&raw_bits, meta.width, format)
-            }
-        }
+            other => format_logic_bits(
+                &other.to_bit_string().unwrap_or_else(|| "X".to_string()),
+                width,
+                format,
+            ),
+        })
     }
 }
 
@@ -229,10 +238,10 @@ impl WaveBackend for WellenWaveBackend {
                         return false;
                     }
                 }
-                if let Some(ref f) = filter_lower {
-                    if !sig.full_path.to_ascii_lowercase().contains(f) {
-                        return false;
-                    }
+                if let Some(ref f) = filter_lower
+                    && !sig.full_path.to_ascii_lowercase().contains(f)
+                {
+                    return false;
                 }
                 true
             })
@@ -258,9 +267,9 @@ impl WaveBackend for WellenWaveBackend {
         let mut resolved = Vec::with_capacity(paths.len());
         let mut needed_refs = Vec::with_capacity(paths.len());
         for p in paths {
-            if let Some((sig_idx, sig_ref, slice)) = self.resolve_query_path(p, scope_map) {
+            if let Some(entry @ (_, sig_ref, _, _)) = self.resolve_query_path(p, scope_map) {
                 needed_refs.push(sig_ref);
-                resolved.push((p.clone(), Some((sig_idx, sig_ref, slice))));
+                resolved.push((p.clone(), Some(entry)));
             } else {
                 resolved.push((p.clone(), None));
             }
@@ -273,7 +282,7 @@ impl WaveBackend for WellenWaveBackend {
 
         let mut out = BTreeMap::new();
         for (orig_path, entry) in resolved {
-            let Some((sig_idx, sig_ref, slice)) = entry else {
+            let Some((sig_idx, sig_ref, slice, width)) = entry else {
                 continue;
             };
             let Some(signal) = self.loaded_signals.get(&sig_ref) else {
@@ -286,7 +295,9 @@ impl WaveBackend for WellenWaveBackend {
             let elem = offset.elements.saturating_sub(1);
             let val = signal.get_value_at(&offset, elem);
             let meta = &self.signals[sig_idx];
-            out.insert(orig_path, self.format_value(val, meta, slice, format));
+            if let Some(value) = Self::format_value(val, meta, slice, width, format) {
+                out.insert(orig_path, value);
+            }
         }
         Ok(out)
     }
@@ -298,11 +309,11 @@ impl WaveBackend for WellenWaveBackend {
         let mut resolved = Vec::with_capacity(req.paths.len());
         let mut needed_refs = Vec::with_capacity(req.paths.len());
         for p in &req.paths {
-            if let Some((sig_idx, sig_ref, slice)) =
+            if let Some(entry @ (_, sig_ref, _, _)) =
                 self.resolve_query_path(p, req.scope_map.as_ref())
             {
                 needed_refs.push(sig_ref);
-                resolved.push((p.clone(), Some((sig_idx, sig_ref, slice))));
+                resolved.push((p.clone(), Some(entry)));
             } else {
                 resolved.push((p.clone(), None));
             }
@@ -313,7 +324,7 @@ impl WaveBackend for WellenWaveBackend {
         let mut track_inputs = Vec::with_capacity(resolved.len());
 
         for (i, (orig_path, entry)) in resolved.into_iter().enumerate() {
-            let Some((sig_idx, sig_ref, slice)) = entry else {
+            let Some((sig_idx, sig_ref, slice, width)) = entry else {
                 track_inputs.push(SignalTrackTransitions {
                     handle_id: u32::try_from(i).unwrap_or(0),
                     path: orig_path,
@@ -328,7 +339,7 @@ impl WaveBackend for WellenWaveBackend {
                 track_inputs.push(SignalTrackTransitions {
                     handle_id: meta.handle_id,
                     path: orig_path,
-                    width: meta.width,
+                    width,
                     initial_value: None,
                     transitions: Vec::new(),
                 });
@@ -338,7 +349,7 @@ impl WaveBackend for WellenWaveBackend {
             let initial_value = start_idx_opt.and_then(|t_idx| {
                 let offset = signal.get_offset(t_idx)?;
                 let val = signal.get_value_at(&offset, offset.elements.saturating_sub(1));
-                Some(self.format_value(val, meta, slice, req.format))
+                Self::format_value(val, meta, slice, width, req.format)
             });
 
             // Collect transitions strictly inside `(start_fs, end_fs]` using exact femtosecond binary
@@ -376,20 +387,18 @@ impl WaveBackend for WellenWaveBackend {
                     let count = offset.elements.max(1);
                     for elem in 0..count {
                         let val = signal.get_value_at(&offset, elem);
-                        let formatted = self.format_value(val, meta, slice, req.format);
-                        transitions.push((t_ps, formatted));
+                        if let Some(value) = Self::format_value(val, meta, slice, width, req.format)
+                        {
+                            transitions.push((t_ps, value));
+                        }
                     }
                 }
             }
 
-            let effective_width = slice
-                .map(|s| u32::try_from((s.msb - s.lsb).unsigned_abs() + 1).unwrap_or(1))
-                .unwrap_or(meta.width);
-
             track_inputs.push(SignalTrackTransitions {
                 handle_id: meta.handle_id,
                 path: orig_path,
-                width: effective_width,
+                width,
                 initial_value,
                 transitions,
             });

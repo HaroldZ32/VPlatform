@@ -189,8 +189,7 @@ fn main() -> ExitCode {
             let stdin = io::stdin();
             let stdout = io::stdout();
             if stdio_mux {
-                if let Err(err) = serve_host_mux_loop(BufReader::new(stdin.lock()), stdout, vp_root)
-                {
+                if let Err(err) = serve_host_mux_loop(BufReader::new(stdin), stdout, vp_root) {
                     eprintln!("vplatform-host serve --stdio-mux error: {err}");
                     return ExitCode::FAILURE;
                 }
@@ -218,13 +217,9 @@ fn main() -> ExitCode {
                 None => None,
             };
 
-            if let Err(err) = serve_host_loop(
-                BufReader::new(stdin.lock()),
-                stdout,
-                bin_in,
-                bin_out,
-                vp_root,
-            ) {
+            if let Err(err) =
+                serve_host_loop(BufReader::new(stdin), stdout, bin_in, bin_out, vp_root)
+            {
                 eprintln!("vplatform-host serve error: {err}");
                 return ExitCode::FAILURE;
             }

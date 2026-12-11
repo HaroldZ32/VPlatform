@@ -1,14 +1,29 @@
 # VPlatform — 面向 EDA 研发的微内核统一插件工作台
 
-> **当前状态**：Architecture & Plugin Convention Baseline（v1.1，架构蓝图、中立契约与插件扩展公约已定稿，即将进入 M0 底座搭建）  
+> **当前状态**：工作台已实现 M1 基础 RTL 研发、M2 原理图与 AI 修复、M3 波形和远程连接。各里程碑的验收记录对应 [M1 `608bd1c`](./evidence/m1/README.md)、[M2 `ed10ef0`](./evidence/m2/README.md) 和 [M3 `580081d`](./evidence/m3/README.md)。Electron 是便携桌面的默认入口，Tauri 与 SSH 是可选入口。M4 的离线插件 SDK 随发布包提供，Scala HDL 与 cocotb 的独立集成按路线图推进。
+>
 > **核心理念**：借鉴 **Cordis / DeepSeek Harness** 的 **“万物皆插件（Everything is a Plugin）”** 与 **“一切引擎皆对等插件（Zero Privileged Tools）”** 构想，以引擎中立微内核、零端口自包含微端与高版本私有运行时，统一承载 RTL 编码、静态签核、按需原理图、波形调试、上游硬件生成、下游自测仿真与沙盒闭环 AI 修复。
 
 ---
 
+## 快速启动（Linux x86_64）
+
+从同一个 Release 下载 `vplatform-<版本>-linux-x86_64.tar.zst` 和 `SHA256SUMS`，在有 X11 或 VNC 会话的机器上运行以下命令。将 `0.1.0` 改为下载的版本号。
+
+```bash
+version=0.1.0
+sha256sum --check --ignore-missing SHA256SUMS
+zstd -dc "vplatform-${version}-linux-x86_64.tar.zst" | tar -xf -
+cd "vplatform-${version}-linux-x86_64"
+./vplatform --workspace /path/to/rtl-project
+```
+
+便携包附带 Electron、Rust 宿主和外部引擎适配层。项目所需的计算引擎和商业 EDA 工具可按需单独配置。无图形会话时可用 `./vplatform serve --stdio-mux` 连接远程客户端。用独立插件 SDK 开发扩展时，解压 `vplatform-sdk-<版本>.tar.gz`，按包内 `README-SDK.md` 使用 Node.js 22.13.0 或更新版本离线构建。
+
 ## 核心架构特性
 
 * **引擎中立的 Cordis 微内核 + Dockview 多屏布局**：内核与 `@vplatform/contracts` 保持 **100% 引擎与厂商中立**；通过 `inject` 依赖拓扑与 `ctx.effect()` LIFO 逆序卸载实现零泄漏热插拔；通过 `Dockview` 原生支持多标签、分屏、折叠侧栏与多显示器 Popout 浮窗；通过声明式 `Profile` 按研发场景按需装配。
-* **开箱即用自包含微端 + 全链路“真·零端口”**：内置薄 Chromium 纯渲染微端（0 Node.js 业务逻辑，支持 `VNC Crisp Mode`），前端内核与外部插件分别经 `app://workbench/` 与只读 `app://plugins/<id>/` 加载，通过 Chromium `MessagePort` → OS 匿名管道（`stdin/stdout` + 二进制 `fd 3/4`）→ 纯 Rust 宿主 `vplatform-host` → `0700` 私有 Unix Domain Socket 连接任意受管引擎侧车，**全机 0 个 TCP 监听端口**，彻底杜绝多人共享 VNC 服务器抢端口与越权风险，同时保留未来平滑切换至 Tauri V2 / SSH 远程模式的传输抽象。
+* **开箱即用自包含微端 + 全链路“真·零端口”**：内置薄 Chromium 纯渲染微端（0 Node.js 业务逻辑，支持 `VNC Crisp Mode`），前端内核与外部插件分别经 `app://workbench/` 与只读 `app://plugins/<id>/` 加载，通过 Chromium `MessagePort` → OS 匿名管道（`stdin/stdout` + 二进制 `fd 3/4`）→ 纯 Rust 宿主 `vplatform-host` → `0700` 私有 Unix Domain Socket 连接任意受管引擎侧车，**全机 0 个 TCP 监听端口**，彻底杜绝多人共享 VNC 服务器抢端口与越权风险，同时提供可选的 Tauri V2 壳与 SSH 远程传输。
 * **高版本 Linux 私有运行时闭包 + 双环境隔离**：随包提供现代 `ld-linux` / `glibc` / `libstdc++` / X11 与 CJK 字体闭包，实现 **CentOS 7.9（`glibc 2.17` / `kernel 3.10`）与现代 Rocky 9 / Ubuntu 24.04 单包免 root、免 FUSE 通跑**；内置与第三方现代原生插件侧车运行于 `PlatformBundledEnv`，而内置终端、商业 EDA 工具（VCS / Verdi / SpyGlass）与宿主 Python/JVM 工具链运行于净化还原的 `HostCleanEnv`，互不污染。
 * **一等离线外部插件扩展能力**：支持通过 `plugin.toml` + 标准 ESM（`web/index.mjs`）+ `importmap` 单例共享零重编扩展；支持 `$VP_ROOT/plugins/`、**企业共享只读 NFS 目录 `$VPLATFORM_PLUGIN_PATH`** 与 `~/.vplatform/plugins/` 三级离线发现，团队放一份插件包即可全组 VNC 自动生效。
 

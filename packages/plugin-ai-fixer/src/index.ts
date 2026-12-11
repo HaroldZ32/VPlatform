@@ -313,6 +313,9 @@ export function apply(ctx: Context, config: AiFixerPluginConfig = {}): void {
     }
 
     const attemptId = `fix-${++attemptSeq}`;
+    const editorBefore = ctx.get('editor');
+    const source = normalizeFileUri(finding.span.file);
+    const initialDoc = editorBefore?.getDocumentState(source.uri) ?? editorBefore?.getDocumentState(source.filePath);
     const packet = await buildContextPacket(finding);
     const coneNodeCount = packet.cone?.nodes.length ?? 0;
     const coneEdgeCount = packet.cone?.edges.length ?? 0;
@@ -424,66 +427,50 @@ export function apply(ctx: Context, config: AiFixerPluginConfig = {}): void {
       });
     }
 
-    if (editor.getDocumentText(packet.uri) === undefined) {
-      await editor.openFile(packet.filePath, { focus: true }).catch(() => {});
+    const staleSource = (message: string): FixAttemptRecord => recordAttempt({
+      attemptId,
+      findingId: finding.id,
+      ruleId: finding.rule_id,
+      uri: packet.uri,
+      status: 'stale-source',
+      decision: 'rejected',
+      candidate: best.candidate,
+      verificationBadge: badge,
+      evaluatedCandidates: evaluated,
+      cluster: packet.cluster,
+      coneNodeCount,
+      coneEdgeCount,
+      upstreamMapping: packet.upstreamMapping,
+      message,
+    });
+    let document = editor.getDocumentState(initialDoc?.uri ?? packet.uri);
+    if (!document && !initialDoc) {
+      try {
+        document = await editor.openFile(packet.filePath, { focus: true });
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        return staleSource(`Cannot open '${packet.filePath}' for patch review. ${detail}`);
+      }
     }
-
-    // Reject stale full-file replacements if the user edited the document while candidate
-    // generation or sandbox verification was awaiting completion.
-    const liveBeforePreview = editor.getDocumentText(packet.uri);
-    if (liveBeforePreview !== undefined && liveBeforePreview !== packet.originalText) {
-      return recordAttempt({
-        attemptId,
-        findingId: finding.id,
-        ruleId: finding.rule_id,
-        uri: packet.uri,
-        status: 'stale-source',
-        candidate: best.candidate,
-        verificationBadge: badge,
-        evaluatedCandidates: evaluated,
-        cluster: packet.cluster,
-        coneNodeCount,
-        coneEdgeCount,
-        upstreamMapping: packet.upstreamMapping,
-        message: `Document '${packet.filePath}' changed while generating/verifying patch; refusing to preview stale full-file replacement.`,
-      });
+    if (!document || (initialDoc && (initialDoc.documentId !== document.documentId || initialDoc.version !== document.version)) ||
+        editor.getDocumentText(document.uri) !== packet.originalText) {
+      return staleSource(`Document '${packet.filePath}' changed while generating or verifying the patch.`);
     }
 
     const decision = await editor.previewPatchDiff({
       title: `${best.candidate.title} (${finding.rule_id})`,
-      uri: packet.uri,
+      uri: document.uri,
+      documentRevision: document,
       originalText: packet.originalText,
       proposedText: best.candidate.proposedText,
       verificationBadge: badge,
     });
-
-    if (decision === 'accepted') {
-      const liveAfterPreview = editor.getDocumentText(packet.uri);
-      if (
-        liveAfterPreview !== undefined &&
-        liveAfterPreview !== packet.originalText &&
-        liveAfterPreview !== best.candidate.proposedText
-      ) {
-        return recordAttempt({
-          attemptId,
-          findingId: finding.id,
-          ruleId: finding.rule_id,
-          uri: packet.uri,
-          status: 'stale-source',
-          decision: 'rejected',
-          candidate: best.candidate,
-          verificationBadge: badge,
-          evaluatedCandidates: evaluated,
-          cluster: packet.cluster,
-          coneNodeCount,
-          coneEdgeCount,
-          upstreamMapping: packet.upstreamMapping,
-          message: `Document '${packet.filePath}' changed while Diff approval was open; refusing to overwrite newer edits.`,
-        });
-      }
-      if (liveAfterPreview !== best.candidate.proposedText) {
-        editor.updateBuffer(packet.uri, best.candidate.proposedText);
-      }
+    const live = editor.getDocumentState(document.uri);
+    const expectedVersion = document.version + (decision === 'accepted' ? 1 : 0);
+    const expectedText = decision === 'accepted' ? best.candidate.proposedText : packet.originalText;
+    if (!live || live.documentId !== document.documentId || live.version !== expectedVersion ||
+        editor.getDocumentText(document.uri) !== expectedText) {
+      return staleSource(`Document '${packet.filePath}' changed while patch review was open.`);
     }
 
     return recordAttempt({

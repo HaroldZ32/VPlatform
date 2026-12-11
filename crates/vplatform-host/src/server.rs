@@ -1,20 +1,24 @@
 //! Dual-channel JSON-RPC 2.0 host server for `vplatform-host`.
 
 use crate::HOST_VERSION;
-use crate::discovery::{DiscoveryReport, default_search_roots, discover_plugins};
+use crate::discovery::{DiscoveryReport, DiscoveryTier, default_search_roots, discover_plugins};
 use crate::env_isolation::HostEnvSnapshot;
+use crate::processes::ProcessGroups;
 use crate::pty::{PtyManager, PtySpawnRequest};
-use crate::supervisor::{DaemonSupervisor, DynamicDaemonSpec, NotifySink};
+use crate::streams::StreamIds;
+use crate::supervisor::{DaemonRestartPolicy, DaemonSupervisor, DynamicDaemonSpec, NotifySink};
 use crate::sys_unix::{count_listening_tcp_sockets, inspect_self_loader_maps};
 use crate::tasks::{BinarySink, TaskRunner, TaskSpawnRequest};
 use semver::Version;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::hash::{BuildHasher, RandomState};
 use std::io::{self, BufRead, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
+use std::time::{Duration, Instant};
 use vp_fim::{
     ApiKey as FimApiKey, CompletionRequest, FimSettings, HttpTransport, Protocol as FimProtocol,
     complete_with_transport,
@@ -24,7 +28,7 @@ use vp_protocol::{
     read_jsonrpc_frame, read_mux_frame, write_binary_frame, write_jsonrpc_frame, write_mux_binary,
     write_mux_control,
 };
-use vp_search::{TreeOptions, replace_in_files, search_tree};
+use vp_search::{ReplaceRequest, ReplaceSession, TreeOptions, search_tree};
 use vp_vcs::runner::{CommandOutput, CommandRunner, ensure_read_only};
 use vp_vcs::write::{
     WriteError, WriteInvocation, WriteOp, WriteRequest, WriteRunner, ensure_write_allowed,
@@ -32,7 +36,7 @@ use vp_vcs::write::{
 use vp_wave::{
     ExternalBackendSpec, ScopePrefixMap, ValueFormat, ViewportLodRequest, WaveSessionManager,
 };
-use vp_workspace::{Env as WorkspaceEnv, WorkspaceSession};
+use vp_workspace::{Env as WorkspaceEnv, ResolutionStage, WorkspaceSession};
 
 const MAX_FIM_IN_FLIGHT: usize = 4;
 
@@ -45,11 +49,15 @@ pub struct HostServer {
     binary_sink: Option<BinarySink>,
     discovery: DiscoveryReport,
     supervisor: DaemonSupervisor,
+    daemon_host_session: String,
     tasks: TaskRunner,
     pty: Arc<PtyManager>,
+    processes: Arc<ProcessGroups>,
+    streams: Arc<StreamIds>,
     wave: WaveSessionManager,
     next_wave_stream_id: AtomicU32,
     workspace: Option<WorkspaceSession>,
+    search_replace: ReplaceSession,
     fim_settings: FimSettings,
     fim_generation: Arc<AtomicU64>,
     fim_in_flight: Arc<AtomicUsize>,
@@ -67,16 +75,38 @@ impl HostServer {
         let env_snap = HostEnvSnapshot::from_process_env();
         let search_roots = default_search_roots(vp_root.as_deref());
         let discovery = discover_plugins(&search_roots, &host_version);
-        let supervisor = DaemonSupervisor::new(env_snap.clone(), Arc::clone(&notify_sink));
-        let tasks = TaskRunner::new(
-            env_snap.clone(),
-            Arc::clone(&notify_sink),
-            binary_sink.clone(),
+        let processes = Arc::new(ProcessGroups::default());
+        let streams = Arc::new(StreamIds::default());
+        let daemon_host_session = format!(
+            "{:016x}{:016x}",
+            RandomState::new().hash_one(0_u8),
+            RandomState::new().hash_one(1_u8),
         );
-        let pty = Arc::new(PtyManager::new(
+        let daemon_sink: NotifySink = {
+            let host_session = daemon_host_session.clone();
+            let notify = Arc::clone(&notify_sink);
+            Arc::new(move |mut event| {
+                if let Some(params) = event.get_mut("params").and_then(Value::as_object_mut) {
+                    params.insert("host_session".to_owned(), json!(host_session));
+                }
+                notify(event);
+            })
+        };
+        let supervisor =
+            DaemonSupervisor::with_processes(env_snap.clone(), daemon_sink, Arc::clone(&processes));
+        let tasks = TaskRunner::with_resources(
             env_snap.clone(),
             Arc::clone(&notify_sink),
             binary_sink.clone(),
+            Arc::clone(&processes),
+            Arc::clone(&streams),
+        );
+        let pty = Arc::new(PtyManager::with_resources(
+            env_snap.clone(),
+            Arc::clone(&notify_sink),
+            binary_sink.clone(),
+            Arc::clone(&processes),
+            Arc::clone(&streams),
         ));
         Self {
             vp_root,
@@ -86,11 +116,15 @@ impl HostServer {
             binary_sink,
             discovery,
             supervisor,
+            daemon_host_session,
             tasks,
             pty,
+            processes,
+            streams,
             wave: WaveSessionManager::new(),
             next_wave_stream_id: AtomicU32::new(20_000),
             workspace: None,
+            search_replace: ReplaceSession::default(),
             fim_settings: FimSettings::disabled(),
             fim_generation: Arc::new(AtomicU64::new(0)),
             fim_in_flight: Arc::new(AtomicUsize::new(0)),
@@ -174,7 +208,10 @@ impl HostServer {
                     .get("daemon_id")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                let stopped = self.supervisor.stop(daemon_id);
+                let stopped = self.daemon_session_matches(&params)
+                    && self
+                        .supervisor
+                        .stop(daemon_id, params.get("generation").and_then(Value::as_u64));
                 (
                     reply_opt(
                         id,
@@ -191,7 +228,19 @@ impl HostServer {
             }
             "host/task.cancel" => {
                 let task_id = params.get("task_id").and_then(Value::as_str).unwrap_or("");
-                let cancelled = self.tasks.cancel(task_id);
+                let stream_id = match params.get("stream_id") {
+                    Some(value) => match value.as_u64().and_then(|id| u32::try_from(id).ok()) {
+                        Some(id) => Some(id),
+                        None => {
+                            return (
+                                reply_opt(id, Err((-32602, "invalid task stream_id".to_string()))),
+                                false,
+                            );
+                        }
+                    },
+                    None => None,
+                };
+                let cancelled = self.tasks.cancel(task_id, stream_id);
                 (
                     reply_opt(
                         id,
@@ -379,20 +428,18 @@ impl HostServer {
     pub fn shutdown(&mut self) {
         self.shutting_down.store(true, Ordering::SeqCst);
         self.fim_generation.fetch_add(1, Ordering::SeqCst);
+        self.processes.shutdown();
         self.wave.close_all();
-        self.pty.shutdown_all();
-        self.tasks.shutdown_all();
-        self.supervisor.shutdown_all();
     }
 
     fn on_daemon_ensure_started(&self, params: &Value) -> Result<Value, (i32, String)> {
-        if let Some(daemon_id) = params.get("daemon_id").and_then(Value::as_str)
+        let spec = if let Some(daemon_id) = params.get("daemon_id").and_then(Value::as_str)
             && params.get("command").is_none()
             && let Some((plugin_id, short_id)) = daemon_id.split_once(':')
             && let Some(plugin) = self.discovery.active.iter().find(|p| p.id == plugin_id)
             && let Some(dm) = plugin.manifest.daemons.iter().find(|d| d.id == short_id)
         {
-            let spec = DynamicDaemonSpec {
+            DynamicDaemonSpec {
                 daemon_id: daemon_id.to_string(),
                 plugin_id: Some(plugin.id.clone()),
                 command: dm.command.clone(),
@@ -402,19 +449,47 @@ impl HostServer {
                 extra_env: BTreeMap::new(),
                 transport: dm.transport,
                 framing: dm.framing,
-            };
-            return self
-                .supervisor
-                .ensure_started(&spec, &self.discovery.active);
-        }
+                restart_policy: match dm.restart_policy.as_str() {
+                    "never" => DaemonRestartPolicy::Never,
+                    "on-crash" => DaemonRestartPolicy::OnCrash,
+                    policy => {
+                        return Err((
+                            -32602,
+                            format!("unsupported daemon restart policy '{policy}'"),
+                        ));
+                    }
+                },
+            }
+        } else {
+            serde_json::from_value(params.clone())
+                .map_err(|e| (-32602, format!("invalid daemon spec: {e}")))?
+        };
+        let mut started = self
+            .supervisor
+            .ensure_started(&spec, &self.discovery.active)?;
+        started["host_session"] = json!(self.daemon_host_session);
+        Ok(started)
+    }
 
-        let spec: DynamicDaemonSpec = serde_json::from_value(params.clone())
-            .map_err(|e| (-32602, format!("invalid daemon spec: {e}")))?;
-        self.supervisor
-            .ensure_started(&spec, &self.discovery.active)
+    fn daemon_session_matches(&self, params: &Value) -> bool {
+        params
+            .get("host_session")
+            .is_none_or(|session| session.as_str() == Some(self.daemon_host_session.as_str()))
+    }
+
+    fn require_daemon_session(&self, params: &Value) -> Result<(), (i32, String)> {
+        if self.daemon_session_matches(params) {
+            Ok(())
+        } else {
+            Err((
+                -32015,
+                "daemon handle belongs to a previous host session".to_owned(),
+            ))
+        }
     }
 
     fn on_daemon_request(&self, params: &Value) -> Result<Value, (i32, String)> {
+        self.require_daemon_session(params)?;
         let daemon_id = params
             .get("daemon_id")
             .and_then(Value::as_str)
@@ -424,10 +499,16 @@ impl HostServer {
             .and_then(Value::as_str)
             .ok_or_else(|| (-32602, "missing 'method'".to_string()))?;
         let inner_params = params.get("params").cloned().unwrap_or(Value::Null);
-        self.supervisor.request(daemon_id, method, inner_params)
+        self.supervisor.request(
+            daemon_id,
+            params.get("generation").and_then(Value::as_u64),
+            method,
+            inner_params,
+        )
     }
 
     fn on_daemon_notify(&self, params: &Value) -> Result<Value, (i32, String)> {
+        self.require_daemon_session(params)?;
         let daemon_id = params
             .get("daemon_id")
             .and_then(Value::as_str)
@@ -437,7 +518,12 @@ impl HostServer {
             .and_then(Value::as_str)
             .ok_or_else(|| (-32602, "missing 'method'".to_string()))?;
         let inner_params = params.get("params").cloned().unwrap_or(Value::Null);
-        self.supervisor.notify(daemon_id, method, inner_params)?;
+        self.supervisor.notify(
+            daemon_id,
+            params.get("generation").and_then(Value::as_u64),
+            method,
+            inner_params,
+        )?;
         Ok(json!({ "ok": true }))
     }
 
@@ -551,7 +637,9 @@ impl HostServer {
             .as_mut()
             .ok_or_else(|| (-32041, "no active workspace open".to_string()))?;
         let result = session.reload();
-        self.emit_workspace_snapshot(&result.snapshot);
+        if !session.config_reload_rejected() {
+            self.emit_workspace_snapshot(&result.snapshot);
+        }
         serde_json::to_value(&result)
             .map_err(|e| (-32000, format!("failed to serialize workspace result: {e}")))
     }
@@ -595,30 +683,33 @@ impl HostServer {
             .as_mut()
             .ok_or_else(|| (-32041, "no active workspace open".to_string()))?;
         if let Some(report) = session.poll_watched_assets() {
-            let changed_val = serde_json::to_value(&report.changed_assets).unwrap_or(Value::Null);
-            let assets_notif = json!({
-                "jsonrpc": "2.0",
-                "method": "workspace/assetsReloaded",
-                "params": {
-                    "snapshotId": report.result.snapshot.snapshot_id,
-                    "targetName": report.result.snapshot.target_name,
-                    "changedAssets": changed_val,
-                }
-            });
-            (self.notify_sink)(assets_notif);
-            self.emit_workspace_snapshot(&report.result.snapshot);
+            if report.reloaded {
+                let assets_notif = json!({
+                    "jsonrpc": "2.0",
+                    "method": "workspace/assetsReloaded",
+                    "params": {
+                        "snapshotId": report.result.snapshot.snapshot_id,
+                        "targetName": report.result.snapshot.target_name,
+                        "changedAssets": report.changed_assets,
+                    }
+                });
+                (self.notify_sink)(assets_notif);
+                self.emit_workspace_snapshot(&report.result.snapshot);
+            }
             Ok(json!({
-                "reloaded": true,
+                "reloaded": report.reloaded,
                 "changedAssets": report.changed_assets,
                 "snapshot": report.result.snapshot,
                 "targets": report.result.targets,
                 "watchedAssets": report.watched_assets,
+                "configWarnings": report.result.config_warnings,
             }))
         } else {
             Ok(json!({
                 "reloaded": false,
                 "changedAssets": [],
                 "watchedAssets": session.watched_assets(),
+                "configWarnings": session.config_warnings(),
             }))
         }
     }
@@ -738,75 +829,59 @@ impl HostServer {
     }
 
     fn on_tool_resolve(&self, params: &Value) -> Result<Value, (i32, String)> {
-        let explicit_path = params.get("explicit_path").and_then(Value::as_str);
-        let env_var = params.get("env_var").and_then(Value::as_str);
-        let plugin_id = params.get("plugin_id").and_then(Value::as_str);
-        let bundled_relpath = params.get("bundled_relpath").and_then(Value::as_str);
-        let path_name = params.get("path_name").and_then(Value::as_str);
+        let param = |key| {
+            params
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+        };
+        let plugin_id = param("plugin_id").filter(|name| is_tool_name(name));
+        let active_plugin =
+            plugin_id.and_then(|id| self.discovery.active.iter().find(|p| p.id == id));
+        let platform_root = self.vp_root.as_deref();
+        let relpath = param("bundled_relpath").map(Path::new).filter(|path| {
+            use std::path::Component;
+            path.components()
+                .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
+        });
+        let plugin_tool = |bundled| {
+            let plugin = active_plugin.filter(|p| (p.tier == DiscoveryTier::Bundled) == bundled)?;
+            Some(plugin.root_dir.join(relpath?))
+        };
+        let env_var = param("env_var");
 
-        // Unified resolution precedence:
-        // explicit > platform-bundled > plugin-pack > local-checkout > host-path > env
-        if let Some(exp) = explicit_path.filter(|s| !s.trim().is_empty()) {
-            let p = PathBuf::from(exp);
-            if p.is_file() {
-                return Ok(tool_found("explicit", &p, "Resolved from explicit setting"));
-            }
-        }
-
-        if let Some(rel) = bundled_relpath.filter(|s| !s.trim().is_empty()) {
-            if let Some(pid) = plugin_id
-                && let Some(plugin) = self.discovery.active.iter().find(|p| p.id == pid)
-            {
-                let candidate = plugin.root_dir.join(rel);
-                if candidate.is_file() {
-                    return Ok(tool_found(
-                        "platform-bundled",
-                        &candidate,
-                        "Resolved from plugin bundle directory",
-                    ));
+        for source in ResolutionStage::ORDER {
+            let candidate = match source {
+                ResolutionStage::Explicit => {
+                    first_executable(param("explicit_path").map(PathBuf::from))
                 }
-            }
-            if let Some(vp_root) = &self.vp_root {
-                if let Some(pid) = plugin_id {
-                    let pack = vp_root.join("tools").join("packs").join(pid).join(rel);
-                    if pack.is_file() {
-                        return Ok(tool_found(
-                            "plugin-pack",
-                            &pack,
-                            "Resolved from offline plugin pack",
-                        ));
-                    }
+                ResolutionStage::PlatformBundled => {
+                    let root_tool = platform_root.zip(relpath).map(|(root, rel)| root.join(rel));
+                    first_executable(plugin_tool(true).into_iter().chain(root_tool))
                 }
-                let root_candidate = vp_root.join(rel);
-                if root_candidate.is_file() {
-                    return Ok(tool_found(
-                        "platform-bundled",
-                        &root_candidate,
-                        "Resolved from platform bundle root",
-                    ));
+                ResolutionStage::PluginPack => {
+                    let pack_tool = platform_root
+                        .zip(plugin_id)
+                        .map(|(root, id)| root.join("tools").join("packs").join(id));
+                    let pack_tool = pack_tool.zip(relpath).map(|(root, rel)| root.join(rel));
+                    first_executable(pack_tool.into_iter().chain(plugin_tool(false)))
                 }
-            }
-        }
-
-        if let Some(bin_name) = path_name.filter(|s| !s.trim().is_empty())
-            && let Some(found) = find_on_path(bin_name)
-        {
-            return Ok(tool_found("host-path", &found, "Resolved from host PATH"));
-        }
-
-        if let Some(var_name) = env_var.filter(|s| !s.trim().is_empty())
-            && let Ok(val) = std::env::var(var_name)
-        {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                let p = PathBuf::from(trimmed);
-                if p.is_file() {
-                    return Ok(tool_found(
-                        "env",
-                        &p,
-                        &format!("Resolved from environment variable {var_name}"),
-                    ));
-                }
+                ResolutionStage::LocalCheckout => relpath.and_then(|rel| {
+                    let cwd = std::env::current_dir().ok()?;
+                    let plugin_tool = plugin_id.map(|id| cwd.join("plugins").join(id).join(rel));
+                    first_executable(plugin_tool.into_iter().chain([cwd.join(rel)]))
+                }),
+                ResolutionStage::HostPath => param("path_name")
+                    .filter(|name| is_tool_name(name))
+                    .and_then(find_on_path),
+                ResolutionStage::Env => first_executable(
+                    env_var
+                        .and_then(|name| std::env::var(name).ok())
+                        .map(|value| PathBuf::from(value.trim())),
+                ),
+            };
+            if let Some(path) = candidate {
+                return Ok(tool_found(source, &path, env_var));
             }
         }
 
@@ -814,7 +889,7 @@ impl HostServer {
             "available": false,
             "source": "missing",
             "resolved_path": null,
-            "note": "Optional tool binary not found in explicit, bundled, pack, PATH, or env locations",
+            "note": "Optional tool binary not executable in any configured location",
         }))
     }
 
@@ -900,27 +975,36 @@ impl HostServer {
         }))
     }
 
-    fn on_search_replace(&self, params: &Value) -> Result<Value, (i32, String)> {
+    fn on_search_replace(&mut self, params: &Value) -> Result<Value, (i32, String)> {
         let root = self.resolve_root_param(params)?;
-        let query = params
-            .get("query")
-            .and_then(Value::as_str)
-            .ok_or_else(|| (-32602, "missing 'query' parameter".to_string()))?;
-        let replacement = params
-            .get("replacement")
-            .and_then(Value::as_str)
-            .ok_or_else(|| (-32602, "missing 'replacement' parameter".to_string()))?;
-        let dry_run = params
-            .get("dry_run")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        let expected_total = params
-            .get("expected_total_matches")
-            .and_then(Value::as_u64)
-            .map(|v| v as usize);
-        let opts = self.build_tree_options(params);
-        let outcome = replace_in_files(&root, query, replacement, &opts, dry_run, expected_total)
-            .map_err(|e| (-32061, e.to_string()))?;
+        let required_string = |key: &str| {
+            params
+                .get(key)
+                .and_then(Value::as_str)
+                .ok_or_else(|| (-32602, format!("missing or invalid '{key}' parameter")))
+        };
+        let request = ReplaceRequest {
+            root: root.canonicalize().map_err(|e| {
+                (
+                    -32061,
+                    format!("invalid search root '{}': {e}", root.display()),
+                )
+            })?,
+            workspace: self
+                .workspace
+                .as_ref()
+                .map(|ws| ws.active_snapshot().snapshot_id.clone()),
+            query: required_string("query")?.to_owned(),
+            replacement: required_string("replacement")?.to_owned(),
+            options: self.build_tree_options(params),
+        };
+        let outcome = if params.get("dry_run").and_then(Value::as_bool) == Some(false) {
+            let preview_id = required_string("preview_id")?;
+            self.search_replace.apply(&request, preview_id)
+        } else {
+            self.search_replace.preview(request)
+        }
+        .map_err(|e| (-32061, e.to_string()))?;
         serde_json::to_value(outcome)
             .map_err(|e| (-32061, format!("failed to serialize replace outcome: {e}")))
     }
@@ -1042,37 +1126,32 @@ impl HostServer {
     }
 
     fn on_fim_configure(&mut self, params: &Value) -> Result<Value, (i32, String)> {
-        if let Some(enabled) = params.get("enabled").and_then(Value::as_bool) {
-            self.fim_settings.enabled = enabled;
+        let fields = params
+            .as_object()
+            .ok_or_else(|| (-32602, "FIM configuration must be an object".to_string()))?;
+        let mut staged = self.fim_settings.clone();
+        if let Some(enabled) = fim_config_field(fields, "enabled")? {
+            staged.enabled = enabled;
         }
-        if let Some(proto) = params.get("protocol") {
-            let parsed: FimProtocol = serde_json::from_value(proto.clone())
-                .map_err(|e| (-32602, format!("invalid FIM protocol: {e}")))?;
-            self.fim_settings.protocol = parsed;
+        if let Some(protocol) = fim_config_field::<FimProtocol>(fields, "protocol")? {
+            staged.protocol = protocol;
         }
-        if let Some(ep) = params.get("endpoint").and_then(Value::as_str) {
-            self.fim_settings.endpoint = ep.trim().to_string();
+        if let Some(endpoint) = fim_config_field::<String>(fields, "endpoint")? {
+            staged.endpoint = endpoint.trim().to_string();
         }
-        if let Some(model) = params.get("model").and_then(Value::as_str) {
-            self.fim_settings.model = model.trim().to_string();
+        if let Some(model) = fim_config_field::<String>(fields, "model")? {
+            staged.model = model.trim().to_string();
         }
-        if let Some(timeout_ms) = params.get("timeout_ms").and_then(Value::as_u64) {
-            self.fim_settings.timeout_ms = timeout_ms;
+        if let Some(timeout_ms) = fim_config_field(fields, "timeout_ms")? {
+            staged.timeout_ms = timeout_ms;
         }
-        if let Some(max_tokens) = params.get("max_tokens").and_then(Value::as_u64) {
-            self.fim_settings.max_tokens = u32::try_from(max_tokens).unwrap_or(u32::MAX);
+        if let Some(max_tokens) = fim_config_field::<u64>(fields, "max_tokens")? {
+            staged.max_tokens = u32::try_from(max_tokens).unwrap_or(u32::MAX);
         }
-        if let Some(api_key_val) = params.get("api_key") {
-            if api_key_val.is_null() {
-                self.fim_settings.api_key = None;
-            } else if let Some(raw) = api_key_val.as_str() {
-                self.fim_settings.api_key = if raw.trim().is_empty() {
-                    None
-                } else {
-                    Some(FimApiKey::new(raw))
-                };
-            }
+        if let Some(api_key) = fim_config_field::<Option<FimApiKey>>(fields, "api_key")? {
+            staged.api_key = api_key.filter(|key| !key.is_empty());
         }
+        self.fim_settings = staged;
         // Invalidate any in-flight FIM HTTP completions against the previous configuration.
         self.fim_generation.fetch_add(1, Ordering::SeqCst);
         self.on_fim_status()
@@ -1277,17 +1356,23 @@ impl HostServer {
         }
         let backend_id = params.get("backend_id").and_then(Value::as_str);
         let env_snap = self.env_snap.clone();
+        let processes = Arc::clone(&self.processes);
         let summary = self
             .wave
-            .open_with_command(&path, backend_id, |spec| {
-                env_snap.build_command(
-                    Path::new(&spec.command),
-                    &spec.args,
-                    spec.env_mode,
-                    None,
-                    &spec.extra_env,
-                )
-            })
+            .open_with_spawner(
+                &path,
+                backend_id,
+                |spec| {
+                    env_snap.build_command(
+                        Path::new(&spec.command),
+                        &spec.args,
+                        spec.env_mode,
+                        None,
+                        &spec.extra_env,
+                    )
+                },
+                |cmd| processes.spawn_managed_child(cmd),
+            )
             .map_err(|e| (-32000, e.to_string()))?;
         serde_json::to_value(summary)
             .map_err(|e| (-32000, format!("failed to serialize wave summary: {e}")))
@@ -1412,21 +1497,20 @@ impl HostServer {
             .transpose()?
             .unwrap_or_default();
 
-        let stream_id = match params.get("stream_id").and_then(Value::as_u64) {
-            Some(requested) => {
-                let id = u32::try_from(requested)
-                    .map_err(|_| (-32602, "stream_id out of u32 range".to_string()))?;
-                if id < 20_000 {
-                    return Err((
-                        -32602,
-                        "waveform stream_id must be >= 20000 (0..19999 reserved for echo/task/pty)"
-                            .to_string(),
-                    ));
-                }
-                id
-            }
-            None => self.next_wave_stream_id.fetch_add(1, Ordering::SeqCst),
-        };
+        let requested = params
+            .get("stream_id")
+            .filter(|value| !value.is_null())
+            .map(|value| {
+                value
+                    .as_u64()
+                    .and_then(|id| u32::try_from(id).ok())
+                    .ok_or_else(|| (-32602, "stream_id out of u32 range".to_string()))
+            })
+            .transpose()?;
+        let stream = self
+            .streams
+            .reserve(requested, &self.next_wave_stream_id, 20_000)?;
+        let stream_id = stream.id;
         let include_inline_bytes = params
             .get("include_inline_bytes")
             .and_then(Value::as_bool)
@@ -1569,25 +1653,63 @@ fn resolve_file_uri_or_path(raw: &str) -> Result<PathBuf, (i32, String)> {
     }
 }
 
-fn tool_found(source: &str, path: &Path, note: &str) -> Value {
-    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+fn fim_config_field<'a, T: serde::Deserialize<'a>>(
+    fields: &'a serde_json::Map<String, Value>,
+    name: &str,
+) -> Result<Option<T>, (i32, String)> {
+    fields
+        .get(name)
+        .map(T::deserialize)
+        .transpose()
+        .map_err(|_| (-32602, format!("invalid FIM {name}")))
+}
+
+fn tool_found(source: ResolutionStage, path: &Path, env_var: Option<&str>) -> Value {
+    let note = match source {
+        ResolutionStage::Explicit => "Resolved from explicit setting".to_string(),
+        ResolutionStage::PlatformBundled => "Resolved from platform bundle".to_string(),
+        ResolutionStage::PluginPack => "Resolved from offline plugin pack".to_string(),
+        ResolutionStage::LocalCheckout => "Resolved from local checkout".to_string(),
+        ResolutionStage::HostPath => "Resolved from host PATH".to_string(),
+        ResolutionStage::Env => format!(
+            "Resolved from environment variable {}",
+            env_var.unwrap_or_default()
+        ),
+    };
     json!({
         "available": true,
-        "source": source,
-        "resolved_path": canon.to_string_lossy(),
+        "source": source.as_str(),
+        "resolved_path": path.to_string_lossy(),
         "note": note,
     })
 }
 
-fn find_on_path(bin_name: &str) -> Option<PathBuf> {
-    let path_env = std::env::var_os("VP_ORIG_PATH").or_else(|| std::env::var_os("PATH"))?;
-    for dir in std::env::split_paths(&path_env) {
-        let candidate = dir.join(bin_name);
-        if candidate.is_file() {
-            return Some(candidate);
+fn is_tool_name(name: &str) -> bool {
+    Path::new(name)
+        .file_name()
+        .is_some_and(|file_name| file_name == name)
+}
+
+fn first_executable(candidates: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    candidates.into_iter().find_map(|path| {
+        let metadata = path.metadata().ok()?;
+        if metadata.is_file() && metadata.permissions().mode() & 0o111 != 0 {
+            return path.canonicalize().ok();
         }
-    }
-    None
+        None
+    })
+}
+
+fn find_on_path(bin_name: &str) -> Option<PathBuf> {
+    let original = std::env::var_os("VP_ORIG_PATH");
+    let path_env = if std::env::var_os("VP_ENV_SNAPSHOT_TAKEN").is_some() {
+        original.filter(|path| !path.is_empty())
+    } else {
+        original.or_else(|| std::env::var_os("PATH"))
+    }?;
+    first_executable(std::env::split_paths(&path_env).map(|dir| dir.join(bin_name)))
 }
 
 /// Runs the blocking control-plane JSON-RPC loop and optional binary echo/stream listener.
@@ -1599,7 +1721,7 @@ pub fn serve_host_loop<R, W, BR, BW>(
     vp_root: Option<PathBuf>,
 ) -> io::Result<()>
 where
-    R: BufRead,
+    R: BufRead + Send + 'static,
     W: Write + Send + 'static,
     BR: Read + Send + 'static,
     BW: Write + Send + 'static,
@@ -1622,7 +1744,7 @@ where
         sink
     });
 
-    let mut server = HostServer::new(vp_root, notify_sink, binary_sink.clone());
+    let server = HostServer::new(vp_root, notify_sink, binary_sink.clone());
 
     // Optional inbound binary channel handler:
     // - stream_id == 0 acts as a binary loopback echo for E2E verification.
@@ -1645,25 +1767,15 @@ where
             });
     }
 
-    while let Some(msg) = read_jsonrpc_frame(&mut control_in)? {
-        let (resp_opt, should_exit) = server.handle_message(msg);
-        if let Some(resp) = resp_opt {
-            let mut w = out_writer.lock().unwrap_or_else(|e| e.into_inner());
-            if let Err(err) = write_jsonrpc_frame(&mut *w, &resp) {
-                if err.kind() == io::ErrorKind::BrokenPipe {
-                    break;
-                }
-                server.shutdown();
-                return Err(err);
-            }
-        }
-        if should_exit {
-            break;
-        }
-    }
-
-    server.shutdown();
-    Ok(())
+    run_control_loop(
+        server,
+        move || read_jsonrpc_frame(&mut control_in).map(|msg| msg.map(MuxFrame::Control)),
+        move |response| {
+            let mut writer = out_writer.lock().unwrap_or_else(|e| e.into_inner());
+            write_jsonrpc_frame(&mut *writer, response)
+        },
+        None,
+    )
 }
 
 /// Runs the single-channel multiplexed stdio loop (`vplatform-host serve --stdio-mux`) designed
@@ -1677,7 +1789,7 @@ pub fn serve_host_mux_loop<R, W>(
     vp_root: Option<PathBuf>,
 ) -> io::Result<()>
 where
-    R: BufRead,
+    R: BufRead + Send + 'static,
     W: Write + Send + 'static,
 {
     let out_writer = Arc::new(Mutex::new(BufWriter::new(mux_out)));
@@ -1696,40 +1808,129 @@ where
         }
     });
 
-    let mut server = HostServer::new(vp_root, notify_sink, Some(Arc::clone(&binary_sink)));
-    let pty_mgr = server.pty_manager();
+    let server = HostServer::new(vp_root, notify_sink, Some(Arc::clone(&binary_sink)));
+    run_control_loop(
+        server,
+        move || read_mux_frame(&mut mux_in),
+        move |response| {
+            let mut writer = out_writer.lock().unwrap_or_else(|e| e.into_inner());
+            write_mux_control(&mut *writer, response)
+        },
+        Some(binary_sink),
+    )
+}
 
-    while let Some(frame) = read_mux_frame(&mut mux_in)? {
-        match frame {
-            MuxFrame::Control(msg) => {
-                let (resp_opt, should_exit) = server.handle_message(msg);
-                if let Some(resp) = resp_opt {
-                    let mut w = out_writer.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Err(err) = write_mux_control(&mut *w, &resp) {
-                        if err.kind() == io::ErrorKind::BrokenPipe {
-                            break;
-                        }
-                        server.shutdown();
-                        return Err(err);
+fn run_control_loop(
+    mut server: HostServer,
+    mut read_frame: impl FnMut() -> io::Result<Option<MuxFrame>> + Send + 'static,
+    mut write_response: impl FnMut(&Value) -> io::Result<()> + Send + 'static,
+    binary_sink: Option<BinarySink>,
+) -> io::Result<()> {
+    enum ControlEnd {
+        Input(io::Result<Instant>),
+        Dispatch(io::Result<()>),
+    }
+
+    let (frames_tx, frames_rx) = mpsc::sync_channel(256);
+    let (finished_tx, finished_rx) = mpsc::channel();
+    let reader_done = finished_tx.clone();
+    let shutting_down = Arc::clone(&server.shutting_down);
+    let processes = Arc::clone(&server.processes);
+    let abort_dispatch = Arc::new(AtomicBool::new(false));
+    let reader_abort = Arc::clone(&abort_dispatch);
+    let dispatcher_abort = Arc::clone(&abort_dispatch);
+    // Keep reading while a sidecar request, PTY write, or response write waits in the dispatcher.
+    thread::Builder::new()
+        .name("vp-control-rx".to_string())
+        .spawn(move || {
+            let result = loop {
+                let frame = match read_frame() {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => break Ok(Instant::now() + Duration::from_millis(800)),
+                    Err(error) => break Err(error),
+                };
+                match frames_tx.try_send(frame) {
+                    Ok(()) => {}
+                    Err(mpsc::TrySendError::Disconnected(_)) => return,
+                    Err(mpsc::TrySendError::Full(_)) => {
+                        break Err(io::Error::other("host input queue is full"));
                     }
                 }
-                if should_exit {
-                    break;
-                }
+            };
+            if result.is_err() {
+                reader_abort.store(true, Ordering::SeqCst);
             }
-            MuxFrame::Binary(bin_frame) => {
-                if bin_frame.header.stream_id == 0 {
-                    binary_sink(bin_frame);
-                } else {
-                    let _ =
-                        pty_mgr.write_by_stream_id(bin_frame.header.stream_id, &bin_frame.payload);
+            // Publish the input outcome before dropping the queue's sender and waking dispatch.
+            drop(reader_done.send(ControlEnd::Input(result)));
+        })?;
+
+    thread::Builder::new()
+        .name("vp-control-dispatch".to_string())
+        .spawn(move || {
+            let result = (|| {
+                for frame in frames_rx {
+                    if dispatcher_abort.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    match frame {
+                        MuxFrame::Control(msg) => {
+                            let (response, should_exit) = server.handle_message(msg);
+                            if let Some(response) = response
+                                && !dispatcher_abort.load(Ordering::SeqCst)
+                            {
+                                write_response(&response)?;
+                            }
+                            if should_exit {
+                                break;
+                            }
+                        }
+                        MuxFrame::Binary(frame) => {
+                            if frame.header.stream_id == 0 {
+                                if let Some(sink) = &binary_sink {
+                                    sink(frame);
+                                }
+                            } else {
+                                server
+                                    .pty
+                                    .write_by_stream_id(frame.header.stream_id, &frame.payload);
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            drop(finished_tx.send(ControlEnd::Dispatch(result)));
+            server.shutdown();
+        })?;
+
+    let first_end = finished_rx.recv().map_err(io::Error::other);
+    shutting_down.store(true, Ordering::SeqCst);
+    // Cancel supervised work immediately. Only clean EOF allows parsed requests to drain.
+    processes.shutdown();
+    let result = match first_end? {
+        ControlEnd::Dispatch(result) => result,
+        ControlEnd::Input(Err(error)) => Err(error),
+        ControlEnd::Input(Ok(deadline)) => {
+            match finished_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(ControlEnd::Dispatch(result)) => result,
+                Err(mpsc::RecvTimeoutError::Timeout) => Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "control requests did not finish before the stdin EOF deadline",
+                )),
+                Ok(ControlEnd::Input(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    Err(io::Error::other("control dispatcher did not finish"))
                 }
             }
         }
-    }
-
-    server.shutdown();
-    Ok(())
+    };
+    abort_dispatch.store(true, Ordering::SeqCst);
+    result.or_else(|error| {
+        if error.kind() == io::ErrorKind::BrokenPipe {
+            Ok(())
+        } else {
+            Err(error)
+        }
+    })
 }
 
 fn reply_opt(id: Option<Value>, res: Result<Value, (i32, String)>) -> Option<Value> {

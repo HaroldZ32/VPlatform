@@ -219,7 +219,7 @@ impl PluginManifest {
         let req = VersionReq::parse(&self.engines.vplatform).map_err(|e| {
             ManifestError::InvalidEngineRequirement(self.engines.vplatform.clone(), e)
         })?;
-        if !req.matches(host_version) {
+        if !matches_host_version(&req, host_version) {
             return Err(ManifestError::IncompatibleHostVersion {
                 plugin_id: self.plugin.id.clone(),
                 required: self.engines.vplatform.clone(),
@@ -252,6 +252,22 @@ impl PluginManifest {
 
         Ok(())
     }
+}
+
+fn matches_host_version(requirement: &VersionReq, host: &Version) -> bool {
+    if requirement.matches(host) {
+        return true;
+    }
+
+    // Release candidates use the corresponding stable host version for stable-only ranges.
+    let is_release_candidate = host
+        .pre
+        .as_str()
+        .strip_prefix("rc.")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|byte| byte.is_ascii_digit()));
+    is_release_candidate
+        && requirement.comparators.iter().all(|cmp| cmp.pre.is_empty())
+        && requirement.matches(&Version::new(host.major, host.minor, host.patch))
 }
 
 /// Returns `true` if `id` matches `^[a-z0-9][a-z0-9-]{1,48}$`.

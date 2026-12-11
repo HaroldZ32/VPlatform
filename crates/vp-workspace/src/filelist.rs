@@ -17,6 +17,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
+mod library;
+
 /// Maximum nesting depth for `-f` / `-F` recursion.
 pub const MAX_INCLUDE_DEPTH: u32 = 16;
 
@@ -59,6 +61,7 @@ pub struct ParsedFilelists {
     pub include_dirs: Vec<PathBuf>,
     pub defines: Vec<String>,
     pub lib_dirs: Vec<PathBuf>,
+    pub library_source_files: Vec<PathBuf>,
     pub missing_variables: Vec<String>,
     pub referenced_variables: BTreeMap<String, VariableLayer>,
     pub diagnostics: Vec<FilelistDiagnostic>,
@@ -157,6 +160,7 @@ struct Parser<'a> {
     define_seen: BTreeSet<String>,
     lib_dirs: Vec<PathBuf>,
     lib_dir_seen: BTreeSet<PathBuf>,
+    library_extensions: Vec<String>,
     missing: BTreeSet<String>,
     referenced: BTreeMap<String, VariableLayer>,
     diagnostics: Vec<FilelistDiagnostic>,
@@ -181,6 +185,7 @@ impl<'a> Parser<'a> {
             define_seen: BTreeSet::new(),
             lib_dirs: Vec::new(),
             lib_dir_seen: BTreeSet::new(),
+            library_extensions: Vec::new(),
             missing: BTreeSet::new(),
             referenced: BTreeMap::new(),
             diagnostics: Vec::new(),
@@ -189,7 +194,16 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn finish(self) -> ParsedFilelists {
+    fn finish(mut self) -> ParsedFilelists {
+        if self.library_extensions.is_empty() {
+            self.library_extensions
+                .extend([".v".to_string(), ".sv".to_string()]);
+        }
+        let library_source_files = library::resolve_library_sources(
+            &self.lib_dirs,
+            &self.library_extensions,
+            &self.source_seen,
+        );
         ParsedFilelists {
             filelists: self.filelists,
             referenced_filelists: self.referenced_filelists,
@@ -197,6 +211,7 @@ impl<'a> Parser<'a> {
             include_dirs: self.include_dirs,
             defines: self.defines,
             lib_dirs: self.lib_dirs,
+            library_source_files,
             missing_variables: self.missing.into_iter().collect(),
             referenced_variables: self.referenced,
             diagnostics: self.diagnostics,
@@ -256,7 +271,9 @@ impl<'a> Parser<'a> {
             if trimmed.is_empty() {
                 continue;
             }
-            self.consume_line(file, active_base, trimmed, line_no, depth);
+            for item in filelist_items(trimmed) {
+                self.consume_line(file, active_base, item, line_no, depth);
+            }
         }
         self.visiting.pop();
     }
@@ -312,6 +329,15 @@ impl<'a> Parser<'a> {
         }
         if let Some(rest) = text.strip_prefix("+define+") {
             self.consume_defines(rest, file, line_no);
+            return;
+        }
+        if let Some(rest) = text.strip_prefix("+libext+") {
+            self.library_extensions.extend(
+                rest.split('+')
+                    .map(str::trim)
+                    .filter(|ext| !ext.is_empty())
+                    .map(|ext| format!(".{}", ext.trim_start_matches('.').to_ascii_lowercase())),
+            );
             return;
         }
         if let Some(arg) = parse_flag_argument(text) {
@@ -565,6 +591,47 @@ pub fn normalize_define(raw: &str) -> Option<String> {
         Some(v) => Some(format!("{name}={v}")),
         None => Some(name.to_string()),
     }
+}
+
+fn filelist_items(text: &str) -> Vec<&str> {
+    let mut items = Vec::new();
+    let mut start = 0;
+    let mut quoted = None;
+    let mut escaped = false;
+    let mut after_space = false;
+    for (at, ch) in text.char_indices() {
+        if let Some(delimiter) = quoted {
+            if escaped {
+                escaped = false;
+            } else if ch == delimiter {
+                quoted = None;
+            } else if ch == '\\' && delimiter == '"' {
+                escaped = true;
+            }
+        } else {
+            let tail = &text[at..];
+            if after_space && matches!(ch, '+' | '-') && is_filelist_directive(tail) {
+                items.push(text[start..at].trim_end());
+                start = at;
+            }
+            if ch == '"' || (ch == '\'' && starts_single_quoted_segment(&text[..at], tail)) {
+                quoted = Some(ch);
+            }
+        }
+        after_space = ch.is_whitespace();
+    }
+    items.push(&text[start..]);
+    items
+}
+
+fn is_filelist_directive(text: &str) -> bool {
+    ["+incdir+", "+define+", "+libext+", "-D", "-I"]
+        .iter()
+        .any(|prefix| text.starts_with(prefix))
+        || matches!(
+            text.split_whitespace().next(),
+            Some("-f" | "-F" | "-v" | "-y")
+        )
 }
 
 enum FlagArgument<'a> {
@@ -874,6 +941,50 @@ mod tests {
     use std::collections::BTreeMap;
     use std::fs;
     use tempfile::TempDir;
+
+    #[test]
+    fn inline_library_flags_preserve_quotes_and_search_order() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path();
+        fs::create_dir(root.join("early +libext+literal")).expect("first library directory");
+        fs::create_dir(root.join("late")).expect("second library directory");
+        for (path, text) in [
+            (
+                "explicit_names.sv",
+                "module top; endmodule\nmodule automatic shadowed; endmodule\n// module leaf;",
+            ),
+            ("early +libext+literal/leaf.v", "module leaf; endmodule"),
+            ("early +libext+literal/leaf.vx", "module leaf; endmodule"),
+            (
+                "early +libext+literal/shadowed.vx",
+                "module shadowed; endmodule",
+            ),
+            ("late/leaf.vx", "module leaf; endmodule"),
+            ("late/other.vx", "module other; endmodule"),
+        ] {
+            fs::write(root.join(path), text).expect("write HDL fixture");
+        }
+        let filelist = root.join("design.f");
+        fs::write(
+            &filelist,
+            "explicit_names.sv\n-y 'early +libext+literal' -y late +libext+.vx+.v\n",
+        )
+        .expect("write filelist");
+        let variables = Variables::new(BTreeMap::new(), BTreeMap::new(), &Env::default());
+        let parsed = parse_filelists(&[filelist], root, &variables);
+        assert_eq!(
+            parsed.lib_dirs,
+            [root.join("early +libext+literal"), root.join("late")]
+        );
+        assert_eq!(
+            parsed.library_source_files,
+            [
+                root.join("early +libext+literal/leaf.vx"),
+                root.join("late/other.vx")
+            ],
+        );
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    }
 
     #[test]
     fn distinguishes_lowercase_f_top_relative_from_uppercase_f_local_relative() {

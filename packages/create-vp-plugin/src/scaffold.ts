@@ -1,6 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { isValidPluginId } from './validator.js';
+import { parseSemVer } from './semver.js';
+import { isValidPluginId, SDK_HOST_VERSION } from './validator.js';
+
+const OFFLINE_NODE_MINIMUM = '22.13.0';
 
 export interface ScaffoldOptions {
   readonly id: string;
@@ -163,19 +166,24 @@ commands = [
     devDependencies['@vplatform/contracts'] = `file:${relSdk || '.'}`;
   }
 
+  const stableContractsRange = '>=0.1.0 <1.0.0';
+  const contractsRange = parseSemVer(SDK_HOST_VERSION)?.prerelease.length
+    ? `${stableContractsRange} || =${SDK_HOST_VERSION}`
+    : stableContractsRange;
   const pkgJson = {
     name: pluginId,
     version: '0.1.0',
     license,
     private: true,
     type: 'module',
+    engines: { node: `>=${OFFLINE_NODE_MINIMUM}` },
     scripts: {
       build: 'node scripts/build.mjs',
       test: 'node --test tests/*.test.mjs',
     },
     peerDependencies: {
       cordis: '>=4.0.0-rc.15 <5.0.0',
-      '@vplatform/contracts': '>=0.1.0 <1.0.0',
+      '@vplatform/contracts': contractsRange,
     },
     ...(Object.keys(devDependencies).length > 0 ? { devDependencies } : {}),
   };
@@ -358,7 +366,7 @@ try {
 if (!usedEsbuild) {
   if (typeof module.stripTypeScriptTypes !== 'function') {
     throw new Error(
-      'esbuild is not installed and Node.js < 22.6 lacks module.stripTypeScriptTypes; install esbuild or upgrade Node.js >= 22.6.',
+      'Building offline requires Node.js ${OFFLINE_NODE_MINIMUM} or later. Upgrade Node or install esbuild.',
     );
   }
   const source = fs.readFileSync(ENTRY, 'utf8');
@@ -460,6 +468,8 @@ test('built web/index.mjs activates and cleanly disposes all effects', async () 
 Standalone out-of-tree extension plugin for **VPlatform** (zero kernel privilege, zero TCP ports).
 
 ## Build & Package Offline
+
+Use Node.js ${OFFLINE_NODE_MINIMUM} or later for the dependency-free build.
 
 \`\`\`bash
 # 1. Build host-importmap-compatible ESM bundle -> web/index.mjs

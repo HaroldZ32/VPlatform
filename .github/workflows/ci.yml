@@ -89,6 +89,22 @@ jobs:
       - name: Run TypeScript build & test gate
         run: bash scripts/gates.sh --job ts-build-test
 
+  rust-msrv:
+    name: Locked Rust Workspace Minimum Version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read workspace minimum Rust version
+        id: msrv
+        run: echo "version=$(awk -F'\"' '/^rust-version = / {print $2; exit}' Cargo.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+      - name: Check all targets with the locked dependencies
+        env:
+          RUST_MINIMUM: ${{ steps.msrv.outputs.version }}
+        run: cargo "+${RUST_MINIMUM}" check --locked --workspace --all-targets
+
   rust-clippy:
     name: Rust Workspace Clippy (-D warnings)
     runs-on: ubuntu-latest
@@ -171,7 +187,7 @@ jobs:
   runtime-closure-smoke:
     name: Portable High-Version Runtime Closure & Dual-Env Smoke
     needs: [boundaries-and-ts, rust-test-and-zero-port]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
@@ -185,10 +201,12 @@ jobs:
         with:
           toolchain: 1.99.0
 
-      - name: Install mold & zstd
+      - name: Install build and Electron runtime dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mold zstd
+          sudo apt-get install -y --no-install-recommends \
+            mold zstd unzip xvfb xauth fonts-dejavu-core fonts-noto-cjk gsettings-desktop-schemas \
+            libgtk-3-0t64 libnss3 libasound2t64 libgbm1 libxshmfence1 libxss1 libxtst6 libxcb-xkb1
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4

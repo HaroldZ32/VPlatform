@@ -325,7 +325,9 @@ export function resolveDiagnosticHierPath(
 export function buildConfigureParams(snapshot: TargetSnapshot): Record<string, unknown> {
   const sourceFiles: string[] = [];
   const vhdlFiles: string[] = [];
-  for (const file of snapshot.sourceFiles) {
+  // CI-VeriCore's `lib_dirs` RPC parameter is for Liberty cell libraries.
+  const hdlSources = new Set([...snapshot.sourceFiles, ...(snapshot.librarySourceFiles ?? [])]);
+  for (const file of hdlSources) {
     if (VHDL_EXT_RE.test(file)) {
       vhdlFiles.push(file);
     } else {

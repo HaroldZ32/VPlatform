@@ -1,5 +1,5 @@
 import type { Context } from 'cordis';
-import type {} from '@vplatform/contracts';
+import { FLAG_END_OF_STREAM, type Dispose } from '@vplatform/contracts';
 
 export const name = 'vp-plugin-terminal';
 export const inject = ['transport', 'layout', 'command'] as const;
@@ -11,6 +11,8 @@ export const inject = ['transport', 'layout', 'command'] as const;
  */
 export interface XtermRuntimeAdapter {
   mount(container: HTMLElement): void;
+  unmount?(): void;
+  removeSession?(ptyId: string): void;
   write(ptyId: string, data: string): void;
   onInput(cb: (ptyId: string, data: string) => void): () => void;
   onResize(cb: (ptyId: string, cols: number, rows: number) => void): () => void;
@@ -46,8 +48,8 @@ export interface TerminalPluginConfig {
 
 interface InternalPtySession {
   readonly info: PtySessionInfo;
-  readonly decoder: TextDecoder;
-  streamHandle?: { write(data: Uint8Array, flags?: number): void; close(): void };
+  readonly streamHandle?: { write(data: Uint8Array, flags?: number): void; close(): void };
+  readonly stopListening: Dispose;
   output: string;
   exited: boolean;
   exitCode: number | null;
@@ -57,7 +59,8 @@ interface TerminalDomScaffold {
   readonly root: HTMLElement;
   readonly headerEl: HTMLElement;
   readonly preEl: HTMLElement;
-  readonly inputEl: HTMLInputElement;
+  readonly inputForm: HTMLFormElement;
+  readonly viewport: HTMLElement;
   onSpawn: () => void;
   onKill: () => void;
   onSendLine: (line: string) => void;
@@ -109,14 +112,18 @@ function ensureTerminalScaffold(
   sendBtn.textContent = 'Send';
   inputForm.append(inputEl, sendBtn);
 
-  root.append(toolbar, preEl, inputForm);
+  const viewport = document.createElement('div');
+  viewport.className = 'vp-terminal-viewport';
+  viewport.hidden = true;
+  root.append(toolbar, viewport, preEl, inputForm);
   container.append(root);
 
   const scaffold: TerminalDomScaffold = {
     root,
     headerEl,
     preEl,
-    inputEl,
+    inputForm,
+    viewport,
     ...cbs,
   };
 
@@ -147,7 +154,13 @@ export function apply(ctx: Context, config: TerminalPluginConfig = {}): void {
   let activePtyId: string | undefined;
   let nextStreamId = 2000;
   let container: HTMLElement | undefined;
+  let panelError = '';
   let disposed = false;
+
+  const reportError = (err: unknown): void => {
+    panelError = err instanceof Error ? err.message : String(err);
+    rerender();
+  };
 
   const appendOutput = (ptyId: string, chunk: string): void => {
     const sess = sessions.get(ptyId);
@@ -160,42 +173,13 @@ export function apply(ctx: Context, config: TerminalPluginConfig = {}): void {
     rerender();
   };
 
-  // Subscribe to JSON-RPC PTY output (used when binary pipe is inactive) and exit events.
-  ctx.transport.onNotification<{ pty_id: string; stream_id: number; data: string }>(
-    'host/pty.output',
-    (ev) => {
-      if (disposed) return;
-      const sess = sessions.get(ev.pty_id);
-      if (!sess || sess.info.output_channel === 'binary') return;
-      appendOutput(ev.pty_id, ev.data);
-    },
-  );
-
-  ctx.transport.onNotification<{ pty_id: string; stream_id: number; exit_code: number | null }>(
-    'host/pty.exit',
-    (ev) => {
-      if (disposed) return;
-      const sess = sessions.get(ev.pty_id);
-      if (!sess) return;
-      const tail = sess.decoder.decode();
-      if (tail) {
-        appendOutput(ev.pty_id, tail);
-      }
-      sess.exited = true;
-      sess.exitCode = ev.exit_code;
-      sess.streamHandle?.close();
-      sess.streamHandle = undefined;
-      rerender();
-    },
-  );
-
+  const pendingListeners = new Set<Dispose>();
   ctx.effect(() => () => {
     disposed = true;
-    const ids = Array.from(sessions.keys());
-    for (const id of ids) {
-      const s = sessions.get(id);
-      s?.streamHandle?.close();
-      void ctx.transport.request('host/pty.kill', { pty_id: id }).catch(() => {});
+    for (const stop of pendingListeners) stop();
+    for (const [id, sess] of sessions) {
+      sess.stopListening();
+      if (!sess.exited) void ctx.transport.request('host/pty.kill', { pty_id: id }).catch(() => {});
     }
     sessions.clear();
     config.xtermAdapter?.dispose();
@@ -206,77 +190,107 @@ export function apply(ctx: Context, config: TerminalPluginConfig = {}): void {
     const defaultCwd = ctx.get('workspace')?.getActiveSnapshot()?.rootDir;
     const requestedStreamId = nextStreamId++;
     const decoder = new TextDecoder('utf-8');
-    let boundPtyId: string | undefined;
-    let earlyBuffer = '';
-
-    // Pre-subscribe to the binary stream BEFORE spawning so fast shell startup bytes are never missed.
-    const preStream = ctx.transport.openBinaryStream(requestedStreamId, (payload) => {
-      if (disposed || payload.byteLength === 0) return;
-      const decoded = decoder.decode(payload, { stream: true });
-      if (!decoded) return;
-      if (boundPtyId) {
-        appendOutput(boundPtyId, decoded);
-      } else {
-        earlyBuffer += decoded;
+    let sess: InternalPtySession | undefined;
+    let earlyOutput = '';
+    let exitCode: number | null | undefined;
+    let binaryEnded = false;
+    let connectionError: Error | undefined;
+    const listeners: Dispose[] = [];
+    const stopListening = () => {
+      for (const off of listeners.splice(0)) off();
+      pendingListeners.delete(stopListening);
+    };
+    const append = (chunk: string, channel: PtySessionInfo['output_channel']) => {
+      if (!chunk) return;
+      if (!sess) {
+        earlyOutput = (earlyOutput + chunk).slice(-maxBufferChars);
+      } else if (sess.info.output_channel === channel) {
+        appendOutput(sess.info.pty_id, chunk);
       }
-    });
-
+    };
+    const finish = () => {
+      if (!sess || exitCode === undefined || (sess.streamHandle && !binaryEnded)) return;
+      sess.exited = true;
+      sess.exitCode = exitCode;
+      stopListening();
+      rerender();
+    };
     let info: PtySessionInfo;
     try {
-      info = await ctx.transport.request<Record<string, unknown>, PtySessionInfo>(
-        'host/pty.spawn',
-        {
-          shell: opts.shell,
-          args: opts.args ?? [],
-          cwd: opts.cwd ?? defaultCwd,
-          cols: opts.cols ?? 80,
-          rows: opts.rows ?? 24,
-          extra_env: opts.extraEnv ?? {},
-          stream_id: requestedStreamId,
+      const stream = ctx.transport.openBinaryStream(requestedStreamId, (payload, flags) => {
+        append(decoder.decode(payload, { stream: true }), 'binary');
+        if (flags & FLAG_END_OF_STREAM) {
+          append(decoder.decode(), 'binary');
+          binaryEnded = true;
+          finish();
+        }
+      });
+      listeners.push(() => stream.close());
+      listeners.push(ctx.transport.onNotification<{ stream_id: number; data: string }>(
+        'host/pty.output', (ev) => {
+          if (ev.stream_id === requestedStreamId) append(ev.data, 'jsonrpc');
         },
-      );
+      ));
+      listeners.push(ctx.transport.onNotification<{ stream_id: number; exit_code: number | null }>(
+        'host/pty.exit', (ev) => {
+          if (ev.stream_id !== requestedStreamId) return;
+          exitCode = ev.exit_code;
+          finish();
+        },
+      ));
+      listeners.push(ctx.transport.onNotification<{ reason: string }>('host/transport.closed', ({ reason }) => {
+        connectionError = new Error(`Host disconnected: ${reason}`);
+        binaryEnded = true;
+        exitCode = null;
+        if (sess) {
+          append(decoder.decode(), 'binary');
+          finish();
+        } else {
+          stopListening();
+        }
+      }));
+      pendingListeners.add(stopListening);
+      info = await ctx.transport.request<Record<string, unknown>, PtySessionInfo>('host/pty.spawn', {
+        shell: opts.shell,
+        args: opts.args ?? [],
+        cwd: opts.cwd ?? defaultCwd,
+        cols: opts.cols ?? 80,
+        rows: opts.rows ?? 24,
+        extra_env: opts.extraEnv ?? {},
+        stream_id: requestedStreamId,
+      });
+      if (connectionError) throw connectionError;
+      if (info.stream_id !== requestedStreamId) throw new Error('Host returned an unexpected PTY stream ID');
+      if (disposed) {
+        void ctx.transport.request('host/pty.kill', { pty_id: info.pty_id }).catch(() => {});
+        return info;
+      }
+      const useBinary = info.output_channel === 'binary';
+      if (!useBinary) stream.close();
+      pendingListeners.delete(stopListening);
+      sess = { info, streamHandle: useBinary ? stream : undefined, stopListening, output: '', exited: false, exitCode: null };
     } catch (err) {
-      preStream.close();
+      stopListening();
       throw err;
     }
 
-    if (disposed) {
-      preStream.close();
-      void ctx.transport.request('host/pty.kill', { pty_id: info.pty_id }).catch(() => {});
-      return info;
-    }
-
-    const useBinary = info.output_channel === 'binary' && info.stream_id === requestedStreamId;
-    if (!useBinary) {
-      preStream.close();
-    }
-
-    const sess: InternalPtySession = {
-      info,
-      decoder,
-      streamHandle: useBinary ? preStream : undefined,
-      output: '',
-      exited: false,
-      exitCode: null,
-    };
     sessions.set(info.pty_id, sess);
-    boundPtyId = info.pty_id;
     activePtyId = info.pty_id;
+    panelError = '';
     config.xtermAdapter?.setActiveSession(activePtyId);
-    if (earlyBuffer) {
-      appendOutput(info.pty_id, earlyBuffer);
-    } else {
-      rerender();
-    }
+    appendOutput(info.pty_id, earlyOutput);
+    earlyOutput = '';
+    finish();
+    rerender();
     return info;
   };
 
   const writeSession = async (ptyId: string, data: string): Promise<void> => {
     const sess = sessions.get(ptyId);
-    if (!sess) {
-      throw new Error(`Unknown terminal session '${ptyId}'`);
+    if (!sess || sess.exited) {
+      throw new Error(`Terminal session '${ptyId}' is no longer running`);
     }
-    if (sess.streamHandle && sess.info.output_channel === 'binary') {
+    if (sess.streamHandle) {
       sess.streamHandle.write(utf8Encoder.encode(data));
       return;
     }
@@ -284,50 +298,55 @@ export function apply(ctx: Context, config: TerminalPluginConfig = {}): void {
   };
 
   const resizeSession = async (ptyId: string, cols: number, rows: number): Promise<void> => {
-    await ctx.transport.request('host/pty.resize', { pty_id: ptyId, cols, rows });
+    if (sessions.get(ptyId)?.exited === false) {
+      await ctx.transport.request('host/pty.resize', { pty_id: ptyId, cols, rows });
+    }
   };
 
   const killSession = async (ptyId: string): Promise<boolean> => {
     const sess = sessions.get(ptyId);
-    sess?.streamHandle?.close();
+    if (!sess) return false;
+    const killed = sess.exited ? false : (await ctx.transport.request<{ pty_id: string }, { killed: boolean }>(
+      'host/pty.kill', { pty_id: ptyId },
+    )).killed;
+    sess.stopListening();
     sessions.delete(ptyId);
+    config.xtermAdapter?.removeSession?.(ptyId);
     if (activePtyId === ptyId) {
-      activePtyId = sessions.keys().next().value;
+      activePtyId = Array.from(sessions.keys()).at(-1);
       config.xtermAdapter?.setActiveSession(activePtyId);
     }
-    const res = await ctx.transport.request<{ pty_id: string }, { killed: boolean }>(
-      'host/pty.kill',
-      { pty_id: ptyId },
-    );
+    panelError = '';
     rerender();
-    return res.killed;
+    return killed;
   };
 
-  const rerender = (): void => {
-    if (disposed || !container || config.xtermAdapter) return;
+  const rerender = (): TerminalDomScaffold | undefined => {
+    if (disposed || !container) return;
     const active = activePtyId ? sessions.get(activePtyId) : undefined;
     const s = ensureTerminalScaffold(container, {
-      onSpawn: () => {
-        void spawnSession().catch(() => {});
-      },
+      onSpawn: () => { void spawnSession().catch(reportError); },
       onKill: () => {
-        if (activePtyId) void killSession(activePtyId).catch(() => {});
+        if (activePtyId) void killSession(activePtyId).catch(reportError);
       },
       onSendLine: (line) => {
-        if (activePtyId) {
-          void writeSession(activePtyId, line).catch(() => {});
-        }
+        if (activePtyId) void writeSession(activePtyId, line).catch(reportError);
       },
     });
 
-    if (!active) {
+    if (panelError) {
+      s.headerEl.textContent = panelError;
+    } else if (active) {
+      const status = active.exited ? `exited(${active.exitCode ?? '?'})` : `pid=${active.info.pid}`;
+      s.headerEl.textContent = `Terminal [${active.info.env_mode}] ${active.info.shell} (${status})`;
+    } else {
       s.headerEl.textContent = 'Terminal [HostCleanEnv] — No active shell';
-      s.preEl.textContent = '';
-      return;
     }
-    const status = active.exited ? `exited(${active.exitCode ?? '?'})` : `pid=${active.info.pid}`;
-    s.headerEl.textContent = `Terminal [${active.info.env_mode}] ${active.info.shell} (${status})`;
-    s.preEl.textContent = stripAnsi(active.output);
+    s.viewport.hidden = !config.xtermAdapter;
+    s.preEl.hidden = Boolean(config.xtermAdapter);
+    s.inputForm.hidden = Boolean(config.xtermAdapter);
+    if (!config.xtermAdapter) s.preEl.textContent = stripAnsi(active?.output ?? '');
+    return s;
   };
 
   ctx.command.registerCommand({
@@ -405,23 +424,22 @@ export function apply(ctx: Context, config: TerminalPluginConfig = {}): void {
 
   ctx.layout.registerPanelComponent('terminal-panel', (el) => {
     container = el;
-    if (config.xtermAdapter) {
-      config.xtermAdapter.mount(el);
-      const offIn = config.xtermAdapter.onInput((id, data) => {
-        void writeSession(id, data).catch(() => {});
-      });
-      const offRes = config.xtermAdapter.onResize((id, cols, rows) => {
-        void resizeSession(id, cols, rows).catch(() => {});
-      });
-      return () => {
-        offIn();
-        offRes();
-        if (container === el) container = undefined;
-      };
-    }
-    rerender();
+    const scaffold = rerender();
+    const adapter = config.xtermAdapter;
+    const offIn = adapter?.onInput((id, data) => {
+      if (sessions.get(id)?.exited === false) void writeSession(id, data).catch(reportError);
+    });
+    const offRes = adapter?.onResize((id, cols, rows) => {
+      void resizeSession(id, cols, rows).catch(reportError);
+    });
+    if (scaffold) adapter?.mount(scaffold.viewport);
     return () => {
-      if (container === el) container = undefined;
+      offIn?.();
+      offRes?.();
+      if (container === el) {
+        adapter?.unmount?.();
+        container = undefined;
+      }
     };
   });
 

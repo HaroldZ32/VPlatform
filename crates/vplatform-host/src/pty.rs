@@ -10,10 +10,10 @@
 #![forbid(unsafe_code)]
 
 use crate::env_isolation::HostEnvSnapshot;
+use crate::processes::{Group, ProcessGroups};
+use crate::streams::StreamIds;
 use crate::supervisor::NotifySink;
-use crate::sys_unix::{
-    configure_pty_child_session, open_pty_pair, set_pty_winsize, terminate_process_group,
-};
+use crate::sys_unix::{configure_pty_child_session, open_pty_pair, set_pty_winsize};
 use crate::tasks::BinarySink;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -25,7 +25,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use vp_protocol::{BinaryFrame, ExecEnvMode, FLAG_END_OF_STREAM};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -70,6 +70,7 @@ pub struct PtySessionInfo {
 struct ActivePty {
     info: PtySessionInfo,
     master_writer: Arc<Mutex<File>>,
+    group: Arc<Group>,
 }
 
 pub struct PtyManager {
@@ -79,7 +80,8 @@ pub struct PtyManager {
     next_pty_seq: AtomicU64,
     next_stream_id: AtomicU32,
     sessions: Arc<Mutex<BTreeMap<String, ActivePty>>>,
-    stream_to_pty: Arc<Mutex<BTreeMap<u32, String>>>,
+    processes: Arc<ProcessGroups>,
+    streams: Arc<StreamIds>,
 }
 
 impl PtyManager {
@@ -89,6 +91,22 @@ impl PtyManager {
         notify_sink: NotifySink,
         binary_sink: Option<BinarySink>,
     ) -> Self {
+        Self::with_resources(
+            env_snap,
+            notify_sink,
+            binary_sink,
+            Arc::default(),
+            Arc::default(),
+        )
+    }
+
+    pub(crate) fn with_resources(
+        env_snap: HostEnvSnapshot,
+        notify_sink: NotifySink,
+        binary_sink: Option<BinarySink>,
+        processes: Arc<ProcessGroups>,
+        streams: Arc<StreamIds>,
+    ) -> Self {
         Self {
             env_snap,
             notify_sink,
@@ -96,27 +114,29 @@ impl PtyManager {
             next_pty_seq: AtomicU64::new(1),
             next_stream_id: AtomicU32::new(1000),
             sessions: Arc::new(Mutex::new(BTreeMap::new())),
-            stream_to_pty: Arc::new(Mutex::new(BTreeMap::new())),
+            processes,
+            streams,
         }
     }
 
     pub fn spawn(&self, req: PtySpawnRequest) -> Result<Value, (i32, String)> {
-        let pty_id = req
-            .pty_id
-            .unwrap_or_else(|| format!("pty-{}", self.next_pty_seq.fetch_add(1, Ordering::SeqCst)));
-        let stream_id = match req.stream_id.filter(|&id| id >= 1000) {
-            Some(requested) => {
-                let smap = self.stream_to_pty.lock().unwrap_or_else(|e| e.into_inner());
-                if smap.contains_key(&requested) {
-                    return Err((
-                        -32602,
-                        format!("PTY stream_id {requested} is already in use"),
-                    ));
-                }
-                requested
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let pty_id = match req.pty_id {
+            Some(id) if sessions.contains_key(&id) => {
+                return Err((-32602, format!("pty_id '{id}' is already active")));
             }
-            None => self.next_stream_id.fetch_add(1, Ordering::SeqCst),
+            Some(id) => id,
+            None => loop {
+                let id = format!("pty-{}", self.next_pty_seq.fetch_add(1, Ordering::Relaxed));
+                if !sessions.contains_key(&id) {
+                    break id;
+                }
+            },
         };
+        let stream = self
+            .streams
+            .reserve(req.stream_id, &self.next_stream_id, 1000)?;
+        let stream_id = stream.id;
         let cols = req.cols.max(10);
         let rows = req.rows.max(4);
 
@@ -167,10 +187,11 @@ impl PtyManager {
         cmd.stderr(Stdio::from(slave_err));
         configure_pty_child_session(&mut cmd);
 
-        let mut child = cmd
-            .spawn()
+        let group = self
+            .processes
+            .spawn(&mut cmd, None)
             .map_err(|e| (-32051, format!("failed to spawn PTY shell '{shell}': {e}")))?;
-        let pid = child.id();
+        let pid = group.pid;
 
         let output_channel = if self.binary_sink.is_some() {
             "binary"
@@ -187,23 +208,19 @@ impl PtyManager {
             env_mode: "host-clean",
             output_channel,
         };
-        {
-            let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            guard.insert(
-                pty_id.clone(),
-                ActivePty {
-                    info: info.clone(),
-                    master_writer: Arc::clone(&master_writer),
-                },
-            );
-        }
-        {
-            let mut smap = self.stream_to_pty.lock().unwrap_or_else(|e| e.into_inner());
-            smap.insert(stream_id, pty_id.clone());
-        }
+        sessions.insert(
+            pty_id.clone(),
+            ActivePty {
+                info: info.clone(),
+                master_writer,
+                group: Arc::clone(&group),
+            },
+        );
+        drop(sessions);
 
         let sessions_ref = Arc::clone(&self.sessions);
-        let stream_map_ref = Arc::clone(&self.stream_to_pty);
+        let pty_group = Arc::clone(&group);
+        let processes = Arc::clone(&self.processes);
         let notify_sink = Arc::clone(&self.notify_sink);
         let binary_sink = self.binary_sink.clone();
         let pid_id = pty_id.clone();
@@ -245,10 +262,26 @@ impl PtyManager {
             .ok();
 
         // Reaper thread waits for shell exit, joins reader, emits EOS + `host/pty.exit`.
-        let _ = thread::Builder::new()
+        let reaper = thread::Builder::new()
             .name(format!("vp-pty-wait-{pty_id}"))
             .spawn(move || {
-                let status = child.wait().ok();
+                let status = loop {
+                    let status = pty_group
+                        .child
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .try_wait();
+                    match status {
+                        Ok(Some(status)) => break Some(status),
+                        Ok(None) => thread::sleep(Duration::from_millis(20)),
+                        Err(error) => {
+                            eprintln!("failed to reap PTY {pid_id}: {error}");
+                            break None;
+                        }
+                    }
+                };
+                pty_group.terminate(Duration::from_millis(50));
+                processes.release(&pty_group);
                 if let Some(h) = reader_handle {
                     let _ = h.join();
                 }
@@ -257,12 +290,7 @@ impl PtyManager {
                 {
                     bs(eos);
                 }
-                if let Ok(mut guard) = sessions_ref.lock() {
-                    guard.remove(&pid_id);
-                }
-                if let Ok(mut smap) = stream_map_ref.lock() {
-                    smap.remove(&stream_id);
-                }
+                let mut sessions = sessions_ref.lock().unwrap_or_else(|e| e.into_inner());
                 notify_sink(json!({
                     "jsonrpc": "2.0",
                     "method": "host/pty.exit",
@@ -272,7 +300,24 @@ impl PtyManager {
                         "exit_code": status.and_then(|s| s.code()),
                     }
                 }));
+                if sessions
+                    .get(&pid_id)
+                    .is_some_and(|pty| Arc::ptr_eq(&pty.group, &pty_group))
+                {
+                    sessions.remove(&pid_id);
+                }
+                drop(stream);
             });
+        if let Err(error) = reaper {
+            group.terminate(Duration::ZERO);
+            group.reap_until(Instant::now() + Duration::from_millis(100));
+            self.processes.release(&group);
+            self.sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&pty_id);
+            return Err((-32050, format!("failed to start PTY monitor: {error}")));
+        }
 
         serde_json::to_value(&info)
             .map_err(|e| (-32050, format!("failed to serialize PTY session info: {e}")))
@@ -286,23 +331,21 @@ impl PtyManager {
                 .map(|s| Arc::clone(&s.master_writer))
                 .ok_or_else(|| (-32052, format!("unknown PTY session '{pty_id}'")))?
         };
-        let mut f = writer.lock().unwrap_or_else(|e| e.into_inner());
-        f.write_all(bytes)
-            .and_then(|()| f.flush())
+        write_pty(&writer, bytes)
             .map_err(|e| (-32053, format!("failed to write to PTY '{pty_id}': {e}")))?;
         Ok(bytes.len())
     }
 
     /// Routes inbound zero-copy binary frames (`fd 3`) directly into the matching PTY master.
     pub fn write_by_stream_id(&self, stream_id: u32, bytes: &[u8]) -> bool {
-        let pty_id = {
-            let smap = self.stream_to_pty.lock().unwrap_or_else(|e| e.into_inner());
-            smap.get(&stream_id).cloned()
-        };
-        match pty_id {
-            Some(id) => self.write(&id, bytes).is_ok(),
-            None => false,
-        }
+        let writer = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .find(|pty| pty.info.stream_id == stream_id)
+            .map(|pty| Arc::clone(&pty.master_writer));
+        writer.is_some_and(|writer| write_pty(&writer, bytes).is_ok())
     }
 
     pub fn resize(&self, pty_id: &str, cols: u16, rows: u16) -> Result<(), (i32, String)> {
@@ -322,14 +365,11 @@ impl PtyManager {
 
     pub fn kill(&self, pty_id: &str) -> bool {
         let target = {
-            let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            guard.remove(pty_id)
+            let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            guard.get(pty_id).map(|pty| Arc::clone(&pty.group))
         };
-        if let Some(session) = target {
-            if let Ok(mut smap) = self.stream_to_pty.lock() {
-                smap.remove(&session.info.stream_id);
-            }
-            terminate_process_group(session.info.pid, Duration::from_millis(300));
+        if let Some(group) = target {
+            group.terminate(Duration::from_millis(250));
             true
         } else {
             false
@@ -343,19 +383,13 @@ impl PtyManager {
     }
 
     pub fn shutdown_all(&self) {
-        let pids: Vec<u32> = {
-            let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            let pids = guard.values().map(|s| s.info.pid).collect();
-            guard.clear();
-            pids
-        };
-        if let Ok(mut smap) = self.stream_to_pty.lock() {
-            smap.clear();
-        }
-        for pid in pids {
-            terminate_process_group(pid, Duration::from_millis(300));
-        }
+        self.processes.shutdown();
     }
+}
+
+fn write_pty(writer: &Mutex<File>, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = writer.lock().unwrap_or_else(|e| e.into_inner());
+    file.write_all(bytes).and_then(|()| file.flush())
 }
 
 impl Drop for PtyManager {

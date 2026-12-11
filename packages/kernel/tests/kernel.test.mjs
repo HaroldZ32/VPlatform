@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createSourceSpan1Based } from '@vplatform/contracts';
+import { createSourceSpan1Based, FLAG_END_OF_STREAM } from '@vplatform/contracts';
 import {
   InMemoryHostTransport,
   createWorkbenchKernel,
@@ -382,6 +382,183 @@ test('SchematicKernelService emits graphChanged, merges fan-in/out, guards stale
   ctx.schematic.clear();
   assert.equal(ctx.schematic.getActiveGraph(), undefined);
   await ctx.fiber.dispose();
+});
+
+test('lazy command and workspace activation deduplicate concurrent requests', async () => {
+  const transport = new InMemoryHostTransport();
+  transport.handle('host/workspace.listFiles', ({ max_depth }) => {
+    assert.equal(max_depth, 3);
+    return {
+      rootDir: '/project', externalFiles: [], filelistCount: 0,
+      tree: [{ name: 'scripts', isDir: true, children: [{ name: 'nested', isDir: true, children: [
+        { name: 'test_alu.py', isDir: false },
+      ] }] }],
+    };
+  });
+  const mounts = [];
+  const kernel = await createWorkbenchKernel({
+    transport,
+    pluginResolver: async ({ id }) => ({
+      name: id,
+      inject: ['command'],
+      apply(ctx) {
+        mounts.push(id);
+        if (id === 'probe-command') {
+          ctx.command.registerCommand({ id: 'probe.run', title: 'Probe', handler: () => 'ran' });
+        }
+      },
+    }),
+  });
+  const discovered = (id, event) => ({
+    id, root_dir: `/plugins/${id}`, tier: 'shared-path',
+    manifest: {
+      schema_version: 1,
+      plugin: { id, name: id, version: '0.1.0', license: 'MIT' },
+      engines: { vplatform: '0.1.0' },
+      activation: { events: [event] },
+    },
+  });
+  kernel.pluginLoader.registerDiscovered([
+    discovered('probe-command', 'onCommand:probe.run'),
+    discovered('probe-existing', 'onCommand:probe.existing'),
+    discovered('probe-workspace', 'onWorkspaceContains:scripts/**/test_*.py'),
+    discovered('probe-missing', 'onWorkspaceContains:other/**/test_*.py'),
+  ]);
+  kernel.command.registerCommand({ id: 'probe.existing', title: 'Existing', handler: () => 'existing' });
+  assert.deepEqual(kernel.pluginLoader.listActivationCommands(), ['probe.existing', 'probe.run']);
+  assert.deepEqual(mounts, []);
+  kernel.workspace.setActiveSnapshot({ rootDir: '/project', targetName: 'lint', kind: 'lint' });
+  assert.deepEqual(await Promise.all([
+    kernel.command.executeCommand('probe.run'), kernel.command.executeCommand('probe.run'),
+  ]), ['ran', 'ran']);
+  assert.equal(await kernel.command.executeCommand('probe.existing'), 'existing');
+  await Promise.all([
+    kernel.pluginLoader.activateForWorkspace('/project'), kernel.pluginLoader.activateForWorkspace('/project'),
+  ]);
+  assert.deepEqual(mounts, ['probe-command', 'probe-existing', 'probe-workspace']);
+  await kernel.pluginLoader.unmountPlugin('probe-command');
+  assert.deepEqual(kernel.pluginLoader.listActivationCommands(), ['probe.existing']);
+  await assert.rejects(() => kernel.command.executeCommand('probe.run'), /Command not found/);
+  await kernel.fiber.dispose();
+});
+
+test('task startup captures early signals and completion waits for binary EOS', async () => {
+  const transport = new InMemoryHostTransport();
+  const kernel = await createWorkbenchKernel({ transport });
+  let streamId;
+  const output = [];
+  transport.handle('host/task.spawn', (p) => {
+    streamId = p.stream_id;
+    transport.emitBinaryChunk(streamId, Uint8Array.of(65));
+    transport.emitNotification('host/task.output', { stream_id: streamId, task_id: 'fast', text: 'duplicate' });
+    transport.emitNotification('host/task.finished', {
+      stream_id: streamId, task_id: 'fast', state: 'exited', exit_code: 0,
+      duration_ms: 1, output_truncated: false,
+    });
+    return { task_id: 'fast', pid: 123, stream_id: streamId, output_channel: 'binary' };
+  });
+  const task = await kernel.task.spawnTask({ label: 'fast', ownerPluginId: 'test', command: '/bin/true' },
+    (chunk) => output.push(...chunk));
+  let completed = false;
+  void task.done.then(() => { completed = true; });
+  await Promise.resolve();
+  assert.equal(completed, false);
+  assert.deepEqual(output, [65]);
+  transport.emitBinaryChunk(streamId, Uint8Array.of(66), FLAG_END_OF_STREAM);
+  assert.equal((await task.done).exitCode, 0);
+  assert.deepEqual(output, [65, 66]);
+  await kernel.fiber.dispose();
+});
+
+test('task startup replays JSON output before an early exit on a control-only connection', async () => {
+  const transport = new InMemoryHostTransport();
+  const kernel = await createWorkbenchKernel({ transport });
+  transport.handle('host/task.spawn', (p) => {
+    const base = { stream_id: p.stream_id, task_id: 'fallback' };
+    transport.emitNotification('host/task.output', { ...base, text: 'hello' });
+    transport.emitNotification('host/task.finished', {
+      ...base, state: 'exited', exit_code: 0, duration_ms: 1, output_truncated: false,
+    });
+    return { ...base, pid: 42, output_channel: 'jsonrpc' };
+  });
+  const output = [];
+  const task = await kernel.task.spawnTask({ label: 'fallback', ownerPluginId: 'test', command: '/bin/true' },
+    (chunk) => output.push(new TextDecoder().decode(chunk)));
+  assert.equal((await task.done).taskId, 'fallback');
+  assert.deepEqual(output, ['hello']);
+  await kernel.fiber.dispose();
+});
+
+test('disposing the task owner rejects completion, cancels only its stream, and suppresses late data', { timeout: 1000 }, async () => {
+  const transport = new InMemoryHostTransport();
+  const kernel = await createWorkbenchKernel({ transport });
+  const cancelled = [];
+  const chunks = [];
+  transport.handle('host/task.spawn', ({ stream_id }) => ({ task_id: 'owned', pid: 42, stream_id, output_channel: 'binary' }));
+  transport.handle('host/task.cancel', (params) => { cancelled.push(params); return { cancelled: true }; });
+  let started;
+  const plugin = kernel.use({
+    inject: ['task'],
+    apply(ctx) {
+      started = ctx.task.spawnTask({ label: 'owned', ownerPluginId: 'test', command: '/bin/true' },
+        (chunk) => chunks.push(...chunk));
+    },
+  });
+  await plugin;
+  const run = await started;
+  const completion = assert.rejects(run.done, /task owner was disposed/i);
+  await plugin.dispose();
+  transport.emitBinaryChunk(run.streamId, Uint8Array.of(65), FLAG_END_OF_STREAM);
+  transport.emitNotification('host/task.finished', {
+    stream_id: run.streamId, task_id: run.taskId, state: 'cancelled', exit_code: null,
+    duration_ms: 1, output_truncated: false,
+  });
+  await completion;
+  assert.deepEqual(cancelled, [{ task_id: 'owned', stream_id: run.streamId }]);
+  assert.deepEqual(chunks, []);
+  await kernel.fiber.dispose();
+});
+
+test('disposing during task startup rejects immediately and cancels a late spawn acknowledgement', { timeout: 1000 }, async () => {
+  const transport = new InMemoryHostTransport();
+  const kernel = await createWorkbenchKernel({ transport });
+  const cancelled = [];
+  let acknowledge;
+  let streamId;
+  transport.handle('host/task.spawn', ({ stream_id }) => new Promise((resolve) => {
+    streamId = stream_id;
+    acknowledge = () => resolve({ task_id: 'late', pid: 42, stream_id, output_channel: 'binary' });
+  }));
+  transport.handle('host/task.cancel', (params) => { cancelled.push(params); return { cancelled: true }; });
+  let spawned;
+  const plugin = kernel.use({
+    inject: ['task'],
+    apply(ctx) { spawned = ctx.task.spawnTask({ label: 'late', ownerPluginId: 'test', command: '/bin/true' }); },
+  });
+  await plugin;
+  const startup = assert.rejects(spawned, /task owner was disposed/i);
+  await plugin.dispose();
+  await startup;
+  acknowledge();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(cancelled, [{ task_id: 'late', stream_id: streamId }]);
+  await kernel.fiber.dispose();
+});
+
+test('task completion remains observable after the disconnect turn', async () => {
+  const transport = new InMemoryHostTransport();
+  const kernel = await createWorkbenchKernel({ transport });
+  transport.handle('host/task.spawn', ({ stream_id }) => ({
+    task_id: 'late-observer', pid: 42, stream_id, output_channel: 'binary',
+  }));
+  try {
+    const run = await kernel.task.spawnTask({ label: 'late observer', ownerPluginId: 'test', command: '/bin/true' });
+    transport.emitNotification('host/transport.closed', { reason: 'test shutdown' });
+    await new Promise((resolve) => setImmediate(resolve));
+    await assert.rejects(run.done, /host disconnected.*test shutdown/i);
+  } finally {
+    await kernel.fiber.dispose();
+  }
 });
 
 test('extractCordisPluginExport accepts both function exports and Cordis { name, inject, apply } plugin objects', () => {

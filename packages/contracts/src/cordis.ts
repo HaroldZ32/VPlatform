@@ -6,6 +6,7 @@ import type {
   ConeSubgraph,
   DaemonSupervisorService,
   DiagnosticService,
+  EditorDocumentState,
   EditorService,
   HierarchyService,
   HostTransport,
@@ -60,6 +61,9 @@ declare module 'cordis' {
       affectedUris: string[];
     }): void;
     'hierarchy/activeInstanceChanged'(ctx: ActiveInstanceContext): void;
+    'editor/documentOpened'(document: EditorDocumentState): void;
+    'editor/documentClosed'(document: EditorDocumentState): void;
+    'editor/inlineCompletionCancelled'(): void;
     'editor/bufferDirty'(ev: {
       uri: string;
       languageId: string;

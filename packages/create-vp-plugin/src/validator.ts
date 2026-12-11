@@ -1,10 +1,23 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { parseSemVer, parseVersionReq, satisfiesVersionReq } from './semver.js';
+import { parseSemVer, parseVersionReq, satisfiesHostVersionReq } from './semver.js';
 import { parseToml, type TomlObject, type TomlValue } from './toml.js';
 
 export const PLUGIN_MANIFEST_SCHEMA_VERSION = 1;
 export const PLUGIN_ID_REGEX = /^[a-z0-9][a-z0-9-]{1,48}$/;
+
+function readSdkVersion(): string {
+  const metadata: unknown = JSON.parse(
+    fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
+  );
+  if (!metadata || typeof metadata !== 'object' || !('version' in metadata) ||
+      typeof metadata.version !== 'string' || !parseSemVer(metadata.version)) {
+    throw new TypeError('The plugin SDK package.json must declare a SemVer version');
+  }
+  return metadata.version;
+}
+
+export const SDK_HOST_VERSION = readSdkVersion();
 
 const VALID_KINDS = new Set(['builtin', 'bundled', 'external']);
 const VALID_ENV_MODES = new Set(['platform-bundled', 'host-clean']);
@@ -134,7 +147,7 @@ export function validatePluginManifest(
 ): ValidationResult {
   const errors: string[] = [];
   const warnings: string[] = [];
-  const hostVerStr = options.hostVersion ?? '0.1.0';
+  const hostVerStr = options.hostVersion ?? SDK_HOST_VERSION;
   const hostVer = parseSemVer(hostVerStr);
   if (!hostVer) {
     return {
@@ -200,7 +213,7 @@ export function validatePluginManifest(
     const reqParsed = parseVersionReq(vplatformReq);
     if (!reqParsed.ok) {
       errors.push(`invalid engines.vplatform: ${reqParsed.error}`);
-    } else if (!satisfiesVersionReq(hostVer, reqParsed.comparators)) {
+    } else if (!satisfiesHostVersionReq(hostVer, reqParsed.comparators)) {
       errors.push(
         `plugin '${id}' requires vplatform '${vplatformReq}', incompatible with host '${hostVerStr}'`,
       );

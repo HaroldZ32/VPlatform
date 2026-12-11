@@ -109,11 +109,17 @@ interface ToolResolveResponse {
 export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
   const daemonId = config.daemonId ?? `${PROVIDER_ID}:daemon`;
   let handle: DaemonHandle | undefined;
+  let ownedHandle: DaemonHandle | undefined;
+  let transportRevision = 0;
   let startPromise: Promise<DaemonHandle | undefined> | undefined;
   let extensions = new Set<string>();
   let lastRevision = 0;
   let lastSnapshotId = '';
   let lastResolvedTool: ToolResolveResponse | undefined;
+  let configuredSnapshotId: string | undefined;
+  let snapshotSync = Promise.resolve();
+  let deadGeneration = 0;
+  let launchRequested = false;
   let disposed = false;
 
   const getSpanPathCtx = (): SpanFileResolutionContext | undefined => {
@@ -140,20 +146,26 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
     diagIdToHierPath.clear();
   };
 
-  ctx.effect(() => () => {
-    disposed = true;
+  const resetDaemonSession = (): void => {
     daemonDiagUnsub?.();
     daemonDiagUnsub = undefined;
-    lspNotifSubscribers.clear();
+    handle = undefined;
+    configuredSnapshotId = undefined;
+    extensions.clear();
     clearAnalysisCaches();
-    if (handle) {
-      const toStop = handle;
-      handle = undefined;
-      void toStop.stop().catch(() => {});
-    }
+  };
+
+  ctx.effect(() => () => {
+    disposed = true;
+    const owned = ownedHandle;
+    ownedHandle = undefined;
+    resetDaemonSession();
+    lspNotifSubscribers.clear();
+    if (owned) void owned.stop().catch(() => undefined);
   });
 
   const resolveBinary = async (): Promise<ToolResolveResponse> => {
+    const revision = transportRevision;
     try {
       const res = await ctx.transport.request<Record<string, unknown>, ToolResolveResponse>(
         'host/tool.resolve',
@@ -165,7 +177,7 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
           path_name: 'vericore-cli',
         },
       );
-      lastResolvedTool = res;
+      if (!disposed && revision === transportRevision) lastResolvedTool = res;
       return res;
     } catch (err) {
       const fallback: ToolResolveResponse = {
@@ -174,7 +186,7 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
         resolved_path: null,
         note: err instanceof Error ? err.message : String(err),
       };
-      lastResolvedTool = fallback;
+      if (!disposed && revision === transportRevision) lastResolvedTool = fallback;
       return fallback;
     }
   };
@@ -184,12 +196,15 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
     if (handle) return handle;
     if (startPromise) return startPromise;
 
-    startPromise = (async () => {
+    const revision = transportRevision;
+    const isCurrent = () => !disposed && transportRevision === revision;
+    const start = (async () => {
       const tool = await resolveBinary();
-      if (!tool.available || !tool.resolved_path || disposed) {
+      if (!tool.available || !tool.resolved_path || !isCurrent()) {
         return undefined;
       }
 
+      launchRequested = true;
       const started = await ctx.daemon.ensureStarted({
         daemonId,
         pluginId: PROVIDER_ID,
@@ -199,11 +214,15 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
         transport: 'unix-socket',
         framing: 'jsonrpc-content-length',
         multiplexed: true,
+        restartPolicy: 'on-crash',
       });
-      if (disposed) {
-        await started.stop().catch(() => {});
+      if (!isCurrent()) {
+        if (disposed && revision === transportRevision) await started.stop().catch(() => undefined);
         return undefined;
       }
+      ownedHandle = started;
+      const isDead = (): boolean => started.generation !== undefined && started.generation <= deadGeneration;
+      if (isDead()) return undefined;
 
       const activeSnap = ctx.workspace.getActiveSnapshot();
       const initRes = await started.request<
@@ -214,7 +233,11 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
         rootUri: activeSnap ? `file://${activeSnap.rootDir}` : null,
         capabilities: {},
       });
+      if (!isCurrent() || isDead()) return undefined;
       started.notify('initialized', {});
+      const snapshot = ctx.workspace.getActiveSnapshot();
+      const configured = snapshot ? await configureWorkspace(started, snapshot) : false;
+      if (!isCurrent() || isDead()) return undefined;
 
       const exts = initRes?.capabilities?.experimental?.vericoreExtensions ?? [];
       extensions = new Set(exts);
@@ -231,14 +254,20 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
       );
 
       handle = started;
+      if (configured && snapshot) {
+        configuredSnapshotId = snapshot.snapshotId;
+        if (ctx.workspace.getActiveSnapshot()?.snapshotId === snapshot.snapshotId) {
+          lastSnapshotId = snapshot.snapshotId;
+          void emitRevisionChanged(snapshot.sourceFiles.map((file) => `file://${file}`));
+        }
+      }
       return started;
-    })()
-      .catch(() => undefined)
-      .finally(() => {
-        startPromise = undefined;
-      });
-
-    return startPromise;
+    })().catch(() => undefined);
+    startPromise = start;
+    void start.finally(() => {
+      if (startPromise === start) startPromise = undefined;
+    });
+    return start;
   };
 
   const DIAGNOSTIC_INDEX_PAGE_SIZE = 2_000;
@@ -358,18 +387,21 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
   };
 
   const emitRevisionChanged = async (affectedUris: string[] = []): Promise<void> => {
-    if (disposed || !handle) return;
+    const current = handle;
+    if (disposed || !current) return;
+    const snapshotId = lastSnapshotId;
     clearAnalysisCaches();
     try {
-      const audit = await handle.request<
+      const audit = await current.request<
         Record<string, never>,
         { active_findings?: number; waived_findings?: number }
       >('vericore/waiver/audit', {});
+      if (disposed || handle !== current || lastSnapshotId !== snapshotId) return;
       lastRevision += 1;
       ctx[Context.root].emit('analysis/revisionChanged', {
         providerId: PROVIDER_ID,
         revision: lastRevision,
-        snapshotId: lastSnapshotId,
+        snapshotId,
         activeFindings: audit.active_findings ?? 0,
         waivedFindings: audit.waived_findings ?? 0,
         affectedUris,
@@ -379,12 +411,7 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
     }
   };
 
-  const syncWorkspaceSnapshot = async (snapshot: TargetSnapshot): Promise<void> => {
-    if (disposed) return;
-    lastSnapshotId = snapshot.snapshotId;
-    clearAnalysisCaches();
-    const d = await ensureDaemon();
-    if (!d || disposed) return;
+  const configureWorkspace = async (d: DaemonHandle, snapshot: TargetSnapshot): Promise<boolean> => {
     try {
       const configureParams = buildConfigureParams(snapshot);
       await d.request('vericore/workspace/configure', configureParams);
@@ -403,11 +430,64 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
         });
         await d.request('vericore/workspace/buildIndex', {});
       }
-      await emitRevisionChanged(snapshot.sourceFiles.map((f) => `file://${f}`));
+      return true;
     } catch {
-      // Graceful degradation if project has uncompilable files or daemon restarts.
+      return false;
     }
   };
+
+  const syncWorkspaceSnapshot = (snapshot: TargetSnapshot): Promise<void> => {
+    lastSnapshotId = snapshot.snapshotId;
+    clearAnalysisCaches();
+    const revision = transportRevision;
+    snapshotSync = snapshotSync.then(async () => {
+      if (disposed || revision !== transportRevision || lastSnapshotId !== snapshot.snapshotId) return;
+      const d = await ensureDaemon();
+      if (!d || disposed || handle !== d || lastSnapshotId !== snapshot.snapshotId || configuredSnapshotId === snapshot.snapshotId) return;
+      const configured = await configureWorkspace(d, snapshot);
+      if (!configured || disposed || handle !== d || lastSnapshotId !== snapshot.snapshotId) return;
+      configuredSnapshotId = snapshot.snapshotId;
+      await emitRevisionChanged(snapshot.sourceFiles.map((file) => `file://${file}`));
+    });
+    return snapshotSync;
+  };
+
+  ctx.effect(() => ctx.transport.onNotification('host/transport.closed', () => {
+    transportRevision += 1;
+    resetDaemonSession();
+    startPromise = undefined;
+    ownedHandle = undefined;
+    deadGeneration = 0;
+    lastResolvedTool = undefined;
+    snapshotSync = Promise.resolve();
+  }));
+  ctx.effect(() => ctx.transport.onNotification('host/transport.connected', () => {
+    if (launchRequested) void ensureDaemon();
+  }));
+  ctx.effect(() => ctx.transport.onNotification<{
+    daemon_id: string;
+    generation: number;
+    host_session?: string;
+    status: 'stopped' | 'running' | 'degraded';
+  }>('host/daemon.statusChanged', (event) => {
+    if (disposed || event.daemon_id !== daemonId || !Number.isSafeInteger(event.generation)) return;
+    const knownHost = ownedHandle?.hostSession;
+    if (knownHost !== undefined && event.host_session !== knownHost) return;
+    if (event.status === 'running') {
+      if (event.generation <= deadGeneration) return;
+      if (handle && handle.generation !== event.generation) resetDaemonSession();
+      if (launchRequested) {
+        const revision = transportRevision;
+        void Promise.resolve(startPromise).then(() => {
+          if (revision === transportRevision) return ensureDaemon();
+          return undefined;
+        });
+      }
+    } else {
+      deadGeneration = Math.max(deadGeneration, event.generation);
+      if (handle?.generation === undefined || handle.generation <= deadGeneration) resetDaemonSession();
+    }
+  }));
 
   // 1. Toolchain status reporting (including graceful missing-binary report).
   ctx.workspace.registerToolchainStatusProvider(PROVIDER_ID, async () => {

@@ -3,6 +3,8 @@
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufReader, BufWriter};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use tempfile::TempDir;
 use vp_protocol::{read_jsonrpc_frame, write_jsonrpc_frame};
@@ -40,8 +42,8 @@ fn host_fs_atomic_roundtrip_and_tool_resolve_precedence() {
 
     let env_tool = dir.path().join("fake_tool_env");
     let explicit_tool = dir.path().join("fake_tool_explicit");
-    fs::write(&env_tool, "#!/bin/sh\nexit 0\n").expect("write env tool");
-    fs::write(&explicit_tool, "#!/bin/sh\nexit 0\n").expect("write explicit tool");
+    write_tool(&env_tool, 0o755);
+    write_tool(&explicit_tool, 0o755);
 
     let host_bin = env!("CARGO_BIN_EXE_vplatform-host");
     let mut child = Command::new(host_bin)
@@ -139,6 +141,110 @@ fn host_fs_atomic_roundtrip_and_tool_resolve_precedence() {
     assert_eq!(res_missing["result"]["source"], "missing");
 
     let _ = send_req(&mut writer, &mut reader, 7, "host/shutdown", json!({}));
+    drop(writer);
+    assert!(child.wait().expect("wait").success());
+}
+
+fn write_tool(path: &Path, mode: u32) {
+    fs::create_dir_all(path.parent().expect("tool parent")).expect("create tool directory");
+    fs::write(path, "#!/bin/sh\nexit 0\n").expect("write tool");
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod tool");
+}
+
+#[test]
+fn tool_resolve_ranks_executable_candidates_and_reports_their_sources() {
+    let dir = TempDir::new().expect("tempdir");
+    let platform = dir.path().join("platform");
+    let shared = dir.path().join("shared");
+    let local = dir.path().join("checkout");
+    let original_path = [dir.path().join("first"), dir.path().join("second")];
+    let wrapped_path = dir.path().join("wrapper");
+    let name = "vp-test-resolve";
+    let relative = format!("bin/{name}");
+    let explicit = dir.path().join("explicit");
+    let bundled = platform.join(&relative);
+    let pack = platform.join("tools/packs/vp-ext-test").join(&relative);
+    let shared_plugin = shared.join("vp-ext-test");
+    let external = shared_plugin.join(&relative);
+    let checkout = local.join(&relative);
+    let host_path = original_path[1].join(name);
+    let env = dir.path().join("env");
+    let candidates = [
+        ("explicit", &explicit),
+        ("platform-bundled", &bundled),
+        ("plugin-pack", &pack),
+        ("plugin-pack", &external),
+        ("local-checkout", &checkout),
+        ("host-path", &host_path),
+        ("env", &env),
+    ];
+    for (_, path) in candidates {
+        write_tool(path, 0o755);
+    }
+    fs::write(
+        shared_plugin.join("plugin.toml"),
+        r#"schema_version = 1
+[plugin]
+id = "vp-ext-test"
+name = "Test Tool"
+version = "0.1.0"
+license = "MIT"
+[engines]
+vplatform = ">=0.1.0, <1.0.0"
+"#,
+    )
+    .expect("write shared plugin manifest");
+    write_tool(&original_path[0].join(name), 0o644);
+    write_tool(&wrapped_path.join(name), 0o755);
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_vplatform-host"))
+        .args(["serve", "--vp-root"])
+        .arg(&platform)
+        .current_dir(&local)
+        .env("VP_ENV_SNAPSHOT_TAKEN", "1")
+        .env(
+            "VP_ORIG_PATH",
+            std::env::join_paths(original_path).expect("join PATH"),
+        )
+        .env("PATH", wrapped_path)
+        .env("VPLATFORM_PLUGIN_PATH", shared)
+        .env("XDG_DATA_HOME", dir.path().join("data"))
+        .env("VP_TEST_TOOL_BIN", &env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn vplatform-host");
+    let mut writer = BufWriter::new(child.stdin.take().expect("stdin"));
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+    let params = json!({
+        "explicit_path": explicit,
+        "plugin_id": "vp-ext-test",
+        "bundled_relpath": relative,
+        "path_name": name,
+        "env_var": "VP_TEST_TOOL_BIN",
+    });
+    for (index, (source, path)) in candidates.into_iter().enumerate() {
+        let reply = send_req(
+            &mut writer,
+            &mut reader,
+            index as u64 + 1,
+            "host/tool.resolve",
+            params.clone(),
+        );
+        assert_eq!(reply["result"]["source"], source);
+        assert_eq!(reply["result"]["available"], true);
+        assert_eq!(
+            reply["result"]["resolved_path"].as_str(),
+            path.canonicalize().expect("canonical tool").to_str()
+        );
+        fs::set_permissions(path, fs::Permissions::from_mode(0o644)).expect("disable candidate");
+    }
+
+    let missing = send_req(&mut writer, &mut reader, 8, "host/tool.resolve", params);
+    assert_eq!(missing["result"]["source"], "missing");
+    assert_eq!(missing["result"]["available"], false);
+    let _ = send_req(&mut writer, &mut reader, 9, "host/shutdown", json!({}));
     drop(writer);
     assert!(child.wait().expect("wait").success());
 }
