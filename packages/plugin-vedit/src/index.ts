@@ -767,6 +767,8 @@ export class VEditEditorService extends Service implements EditorService {
         const doc = this.activeUri ? this.docs.get(this.activeUri) : undefined;
         if (!doc) return [];
         this.flushPendingDidChange(doc);
+        const targetUri = doc.uri;
+        const expectedVersion = doc.version;
         const edits =
           (await ctx.get('lsp')?.request<
             unknown,
@@ -778,11 +780,15 @@ export class VEditEditorService extends Service implements EditorService {
               newText: string;
             }>
           >(doc.languageId, 'textDocument/formatting', {
-            textDocument: { uri: doc.uri },
+            textDocument: { uri: targetUri },
             options: { tabSize: 4, insertSpaces: true },
           })) ?? [];
+        const latestDoc = this.docs.get(targetUri);
+        if (this.disposed || !latestDoc || latestDoc.version !== expectedVersion) {
+          return [];
+        }
         if (Array.isArray(edits) && edits.length > 0) {
-          let nextText = doc.text;
+          let nextText = latestDoc.text;
           const sorted = [...edits].sort((a, b) => {
             if (b.range.start.line !== a.range.start.line) {
               return b.range.start.line - a.range.start.line;
@@ -806,8 +812,8 @@ export class VEditEditorService extends Service implements EditorService {
             const eOff = toOff(starts, nextText.length, edit.range.end.line, edit.range.end.character);
             nextText = `${nextText.slice(0, sOff)}${edit.newText}${nextText.slice(eOff)}`;
           }
-          if (nextText !== doc.text) {
-            this.updateBuffer(doc.uri, nextText);
+          if (nextText !== latestDoc.text) {
+            this.updateBuffer(latestDoc.uri, nextText);
           }
         }
         return edits;

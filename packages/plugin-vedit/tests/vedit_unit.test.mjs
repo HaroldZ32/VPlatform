@@ -653,3 +653,169 @@ test('editor.saveAll, editor.format, and editor.gotoDefinition execute end-to-en
   await editorFiber.dispose();
   await env.root.fiber.dispose();
 });
+
+test('editor.format discards stale LSP edits if the document version changes mid-request', async () => {
+  const files = new Map([['/proj/race_fmt.sv', 'module m;\n  wire a;\nendmodule\n']]);
+  const env = createMockKernelForEditor(files);
+  await env.init();
+
+  let resolveFormat;
+  env.root.lsp.registerLanguageServer({
+    id: 'mock-slow-fmt',
+    languageIds: ['systemverilog'],
+    request: async (method) => {
+      if (method === 'textDocument/formatting') {
+        return new Promise((resolve) => {
+          resolveFormat = resolve;
+        });
+      }
+      return undefined;
+    },
+    notify() {},
+  });
+
+  const editorFiber = env.root.use(VEditEditorService, { openPanelOnStart: false });
+  await editorFiber;
+  await env.root.editor.openFile('/proj/race_fmt.sv');
+
+  // Start async format against v1, then user inserts a line (v2) before LSP responds.
+  const fmtPromise = env.root.command.executeCommand('editor.format');
+  const userEdited = 'module m;\n  wire newly_typed;\n  wire a;\nendmodule\n';
+  env.root.editor.updateBuffer('/proj/race_fmt.sv', userEdited);
+
+  // LSP returns stale whole-file edits computed for v1.
+  resolveFormat([
+    {
+      range: { start: { line: 0, character: 0 }, end: { line: 3, character: 0 } },
+      newText: 'module m;\n    wire a;\nendmodule\n',
+    },
+  ]);
+  const applied = await fmtPromise;
+  assert.deepEqual(applied, [], 'stale formatting edits must be rejected when doc.version moved');
+  assert.equal(
+    env.root.editor.getDocumentText('/proj/race_fmt.sv'),
+    userEdited,
+    'newer user edits must never be overwritten by stale formatting response',
+  );
+
+  await editorFiber.dispose();
+  await env.root.fiber.dispose();
+});
+
+test('renderFallbackEditorPanel scrolls to requested activeRange even on two-render openSpan sequence', () => {
+  class ScrollMockEl {
+    constructor(tagName) {
+      this.tagName = tagName.toUpperCase();
+      this.className = '';
+      this.textContent = '';
+      this.style = { display: '' };
+      this.children = [];
+      this.parentNode = null;
+      this.scrollTop = 0;
+      this.scrollLeft = 0;
+      this._value = '';
+    }
+    get value() {
+      return this._value;
+    }
+    set value(v) {
+      this._value = String(v);
+    }
+    get innerHTML() {
+      return '';
+    }
+    set innerHTML(val) {
+      if (val === '') {
+        for (const ch of this.children) ch.parentNode = null;
+        this.children.length = 0;
+      }
+    }
+    append(...nodes) {
+      for (const n of nodes) {
+        n.parentNode = this;
+        this.children.push(n);
+      }
+    }
+    addEventListener() {}
+  }
+
+  function findByClass(node, cls) {
+    if (node.className === cls) return node;
+    for (const ch of node.children) {
+      const found = findByClass(ch, cls);
+      if (found) return found;
+    }
+    return undefined;
+  }
+
+  const prevDocument = globalThis.document;
+  globalThis.document = { createElement: (tag) => new ScrollMockEl(tag) };
+  try {
+    const container = new ScrollMockEl('div');
+    const longText = Array.from({ length: 150 }, (_, i) => `wire w_${i};`).join('\n');
+    const baseDoc = {
+      uri: 'file:///proj/big.sv',
+      path: '/proj/big.sv',
+      languageId: 'systemverilog',
+      version: 1,
+      isDirty: false,
+      lineCount: 150,
+    };
+    const noopCallbacks = {
+      onSelectDoc() {},
+      onEditDoc() {},
+      onSaveDoc() {},
+      onCloseDoc() {},
+      onJumpUpstream() {},
+    };
+
+    // Pass 1: openFile() renders destination document before activeRange is assigned.
+    renderFallbackEditorPanel(
+      container,
+      { activeDoc: baseDoc, activeText: longText, openDocs: [baseDoc], diagnostics: [], decorations: [] },
+      noopCallbacks,
+    );
+    const textarea = findByClass(container, 'vp-vedit-textarea');
+    const highlight = findByClass(container, 'vp-vedit-highlight');
+    const gutter = findByClass(container, 'vp-vedit-gutter');
+    assert.equal(textarea.scrollTop, 0);
+
+    // Pass 2: openSpan() assigns activeRange at line 100 with empty decorations (switchedDoc=false).
+    const jumpedDoc = {
+      ...baseDoc,
+      activeRange: createLspRange0Based({
+        uri: baseDoc.uri,
+        start: { line: 100, character: 0 },
+        end: { line: 100, character: 8 },
+      }),
+    };
+    renderFallbackEditorPanel(
+      container,
+      { activeDoc: jumpedDoc, activeText: longText, openDocs: [jumpedDoc], diagnostics: [], decorations: [] },
+      noopCallbacks,
+    );
+    const expectedTop = 100 * 21 - 120;
+    assert.equal(textarea.scrollTop, expectedTop, 'must scroll to requested activeRange on second render');
+    assert.equal(highlight.scrollTop, expectedTop);
+    assert.equal(gutter.scrollTop, expectedTop);
+
+    // Pass 3: jumping to another line in the same file scrolls again.
+    const jumpedDoc2 = {
+      ...baseDoc,
+      activeRange: createLspRange0Based({
+        uri: baseDoc.uri,
+        start: { line: 40, character: 2 },
+        end: { line: 40, character: 6 },
+      }),
+    };
+    renderFallbackEditorPanel(
+      container,
+      { activeDoc: jumpedDoc2, activeText: longText, openDocs: [jumpedDoc2], diagnostics: [], decorations: [] },
+      noopCallbacks,
+    );
+    const expectedTop2 = 40 * 21 - 120;
+    assert.equal(textarea.scrollTop, expectedTop2);
+  } finally {
+    globalThis.document = prevDocument;
+  }
+});

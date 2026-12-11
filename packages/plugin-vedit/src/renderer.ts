@@ -70,6 +70,7 @@ interface FallbackDomScaffold {
   activeLang: string;
   lastHighlightedText?: string;
   lastHighlightedLang?: string;
+  lastScrolledRangeKey?: string;
   lastRenderedLineCount: number;
   findOpen: boolean;
   findMatches: number[];
@@ -549,6 +550,7 @@ export function renderFallbackEditorPanel(
     s.highlightPre.innerHTML = '';
     s.gutter.innerHTML = '';
     s.lastHighlightedText = undefined;
+    s.lastScrolledRangeKey = undefined;
     s.empty.style.display = 'flex';
     s.workspaceArea.style.display = 'none';
     return;
@@ -616,12 +618,18 @@ export function renderFallbackEditorPanel(
 
   syncHighlightAndGutter(s, model.activeText, active.languageId, model.diagnostics, ln);
 
-  if (active.activeRange && (switchedDoc || model.decorations.length > 0)) {
+  const rangeKey = active.activeRange
+    ? `${active.uri}:${active.activeRange.start.line}:${active.activeRange.start.character}:${active.activeRange.end.line}:${active.activeRange.end.character}`
+    : undefined;
+  if (active.activeRange && (switchedDoc || rangeKey !== s.lastScrolledRangeKey)) {
     const lineHeightPx = 21;
     const top = Math.max(0, active.activeRange.start.line * lineHeightPx - 120);
     s.textarea.scrollTop = top;
     s.highlightPre.scrollTop = top;
     s.gutter.scrollTop = top;
+    s.lastScrolledRangeKey = rangeKey;
+  } else if (!active.activeRange && switchedDoc) {
+    s.lastScrolledRangeKey = undefined;
   }
 
   // Update inline diagnostics footer tray cleanly (hidden when 0 diagnostics).
