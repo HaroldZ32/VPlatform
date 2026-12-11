@@ -322,6 +322,72 @@ if [[ "${HEADLESS}" -eq 0 ]]; then
         mkdir -p "${BUNDLE_DIR}/shell/electron/schemas"
         cp -L /usr/share/glib-2.0/schemas/gschemas.compiled "${BUNDLE_DIR}/shell/electron/schemas/gschemas.compiled"
     fi
+
+    # When the build host's gdk-pixbuf delegates image decoding to libglycin-2 (e.g. Ubuntu 26.04+),
+    # bundle the core image/SVG glycin loaders and relocatable configs so GTK3 file dialogs work
+    # on target hosts (CentOS 7.9, Rocky 8/9, Ubuntu 22.04/24.04) that lack glycin-loaders.
+    if [[ -f "${BUNDLE_DIR}/shell/electron/syslib/libglycin-2.so.0" ]]; then
+        echo "==> Bundling relocatable glycin image loaders for libgdk_pixbuf..."
+        mkdir -p \
+            "${BUNDLE_DIR}/shell/electron/glycin-loaders" \
+            "${BUNDLE_DIR}/shell/electron/glycin-data/glycin-loaders/2+/conf.d"
+
+        for glycin_loader in image-rs svg; do
+            glycin_conf_src="/usr/share/glycin-loaders/2+/conf.d/glycin-${glycin_loader}.conf"
+            if [[ ! -r "${glycin_conf_src}" ]]; then
+                echo "error: libglycin-2.so.0 is bundled, but ${glycin_conf_src} is missing (install glycin-loaders)" >&2
+                exit 1
+            fi
+            glycin_exec_src="$(awk -F= '/^Exec=/{print $2; exit}' "${glycin_conf_src}")"
+            if [[ -z "${glycin_exec_src}" || ! -x "${glycin_exec_src}" ]]; then
+                echo "error: glycin loader binary referenced by ${glycin_conf_src} is missing or not executable: ${glycin_exec_src}" >&2
+                exit 1
+            fi
+            stage_system_library "${glycin_exec_src}" "shell/electron/glycin-loaders/glycin-${glycin_loader}"
+            collect_electron_syslibs "${glycin_exec_src}"
+
+            glycin_conf_dst="${BUNDLE_DIR}/shell/electron/glycin-data/glycin-loaders/2+/conf.d/glycin-${glycin_loader}.conf"
+            awk -v old="Exec=${glycin_exec_src}" -v repl="Exec=vp-glycin-${glycin_loader}" \
+                '{ if ($0 == old) print repl; else print $0 }' \
+                "${glycin_conf_src}" > "${glycin_conf_dst}"
+            if ! grep -qx "Exec=vp-glycin-${glycin_loader}" "${glycin_conf_dst}" ||
+               grep -Eq '^Exec=/' "${glycin_conf_dst}"; then
+                echo "error: failed to rewrite relocatable Exec alias in ${glycin_conf_dst}" >&2
+                exit 1
+            fi
+        done
+    fi
+
+    # Provide a minimal MIT-authored fallback MIME database (globs2 + magic) appended at the end of
+    # XDG_DATA_DIRS so GTK3/gdk-pixbuf can still identify built-in PNG/SVG icons on minimal hosts
+    # lacking /usr/share/mime, without shadowing any host MIME database or icon themes.
+    mkdir -p "${BUNDLE_DIR}/shell/electron/mime-fallback/mime"
+    cat > "${BUNDLE_DIR}/shell/electron/mime-fallback/mime/globs2" <<'EOF'
+50:image/png:*.png
+50:image/svg+xml:*.svg
+50:image/svg+xml-compressed:*.svgz
+50:image/jpeg:*.jpg
+50:image/jpeg:*.jpeg
+50:image/gif:*.gif
+50:image/bmp:*.bmp
+50:image/webp:*.webp
+50:image/tiff:*.tif
+50:image/tiff:*.tiff
+50:image/x-xpixmap:*.xpm
+50:image/vnd.microsoft.icon:*.ico
+EOF
+    {
+        printf 'MIME-Magic\000\012'
+        printf '[50:image/png]\012>0=\000\010\211PNG\015\012\032\012\012'
+        printf '[50:image/svg+xml]\012>0=\000\004<svg+256\012>0=\000\015<!DOCTYPE svg+256\012'
+        printf '[50:image/jpeg]\012>0=\000\003\377\330\377\012'
+        printf '[50:image/gif]\012>0=\000\006GIF89a\012>0=\000\006GIF87a\012'
+        printf '[50:image/bmp]\012>0=\000\002BM\012'
+        printf '[50:image/vnd.microsoft.icon]\012>0=\000\004\000\000\001\000\012'
+        printf '[50:image/x-xpixmap]\012>0=\000\011/* XPM */\012'
+        printf '[50:image/tiff]\012>0=\000\004II*\000\012>0=\000\004MM\000*\012'
+        printf '[50:image/webp]\012>0=\000\004RIFF\0121>8=\000\004WEBP\012'
+    } > "${BUNDLE_DIR}/shell/electron/mime-fallback/mime/magic"
 fi
 
 if [[ -d "${REPO_ROOT}/plugins" ]]; then
@@ -375,6 +441,8 @@ if [[ "${VP_ENV_SNAPSHOT_TAKEN:-0}" != "1" ]]; then
     export VP_ORIG_GSETTINGS_SCHEMA_DIR="${GSETTINGS_SCHEMA_DIR-}"
     export VP_ORIG_GSETTINGS_BACKEND="${GSETTINGS_BACKEND-}"
     export VP_ORIG_GDK_BACKEND="${GDK_BACKEND-}"
+    export VP_ORIG_GDK_PIXBUF_MODULE_FILE="${GDK_PIXBUF_MODULE_FILE-}"
+    export VP_ORIG_GLYCIN_DATA_DIR="${GLYCIN_DATA_DIR-}"
     export VP_ORIG_GLIBC_TUNABLES="${GLIBC_TUNABLES-}"
     export VP_ENV_SNAPSHOT_TAKEN="1"
 fi
@@ -457,6 +525,13 @@ if [[ -n "${ELECTRON_BIN}" && -x "${ELECTRON_BIN}" ]]; then
     export VPLATFORM_ROOT="${VP_ROOT}"
     if [[ -d "${ELECTRON_DIR}/schemas" ]]; then
         export GSETTINGS_SCHEMA_DIR="${ELECTRON_DIR}/schemas"
+    fi
+    if [[ -d "${ELECTRON_DIR}/mime-fallback" ]]; then
+        export XDG_DATA_DIRS="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}:${ELECTRON_DIR}/mime-fallback"
+    fi
+    if [[ -d "${ELECTRON_DIR}/glycin-loaders" && -d "${ELECTRON_DIR}/glycin-data" ]]; then
+        export GLYCIN_DATA_DIR="${ELECTRON_DIR}/glycin-data"
+        export VP_EXEC_GLYCIN_DIR="${ELECTRON_DIR}/glycin-loaders"
     fi
     export GSETTINGS_BACKEND="${GSETTINGS_BACKEND:-memory}"
     export GDK_BACKEND="${GDK_BACKEND:-x11}"

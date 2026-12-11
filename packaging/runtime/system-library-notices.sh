@@ -120,6 +120,9 @@ verify_system_library_notices() {
     local -A expected_paths=() packages_checked=()
     if [[ -d "${bundle}/shell/electron" ]]; then
         roots+=(shell/electron/syslib shell/electron/ld-linux-x86-64.so.2)
+        if [[ -d "${bundle}/shell/electron/glycin-loaders" ]]; then
+            roots+=(shell/electron/glycin-loaders)
+        fi
     fi
     expected="$(cd -- "${bundle}" && find "${roots[@]}" ! -type d -print)" || return 1
     if [[ -z "${expected}" ]]; then

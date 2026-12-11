@@ -27,6 +27,8 @@ const SNAPSHOT_VARS: &[(&str, &str)] = &[
     ("GSETTINGS_SCHEMA_DIR", "VP_ORIG_GSETTINGS_SCHEMA_DIR"),
     ("GSETTINGS_BACKEND", "VP_ORIG_GSETTINGS_BACKEND"),
     ("GDK_BACKEND", "VP_ORIG_GDK_BACKEND"),
+    ("GDK_PIXBUF_MODULE_FILE", "VP_ORIG_GDK_PIXBUF_MODULE_FILE"),
+    ("GLYCIN_DATA_DIR", "VP_ORIG_GLYCIN_DATA_DIR"),
     ("GLIBC_TUNABLES", "VP_ORIG_GLIBC_TUNABLES"),
 ];
 
@@ -36,6 +38,7 @@ const INTERNAL_WRAPPER_VARS: &[&str] = &[
     "VP_EXEC_LOADER",
     "VP_EXEC_LIBPATH",
     "VP_EXEC_ELECTRON",
+    "VP_EXEC_GLYCIN_DIR",
 ];
 
 /// Snapshot of host-clean environment variables and optional private runtime root.
@@ -202,6 +205,8 @@ mod tests {
             Some("/opt/eda/lib".to_string()),
         );
         orig_vars.insert("XDG_DATA_DIRS".to_string(), None);
+        orig_vars.insert("GDK_PIXBUF_MODULE_FILE".to_string(), None);
+        orig_vars.insert("GLYCIN_DATA_DIR".to_string(), None);
 
         let snap = HostEnvSnapshot {
             runtime_root: Some(PathBuf::from("/opt/vplatform/runtime")),
@@ -224,6 +229,9 @@ mod tests {
         assert!(!stdout.contains("VP_EXEC_LOADER="));
         assert!(!stdout.contains("VP_EXEC_LIBPATH="));
         assert!(!stdout.contains("VP_EXEC_ELECTRON="));
+        assert!(!stdout.contains("VP_EXEC_GLYCIN_DIR="));
+        assert!(!stdout.contains("GLYCIN_DATA_DIR="));
+        assert!(!stdout.contains("GDK_PIXBUF_MODULE_FILE="));
     }
 
     #[test]
@@ -289,6 +297,8 @@ mod tests {
         let mut orig_vars = BTreeMap::new();
         orig_vars.insert("PATH".to_string(), Some("/usr/bin:/bin".to_string()));
         orig_vars.insert("LD_LIBRARY_PATH".to_string(), None);
+        orig_vars.insert("GDK_PIXBUF_MODULE_FILE".to_string(), None);
+        orig_vars.insert("GLYCIN_DATA_DIR".to_string(), None);
         orig_vars.insert("GLIBC_TUNABLES".to_string(), None);
 
         let snap = HostEnvSnapshot {
@@ -307,6 +317,13 @@ mod tests {
         assert!(out.status.success());
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(!stdout.lines().any(|l| l.starts_with("LD_LIBRARY_PATH=")));
+        assert!(
+            !stdout
+                .lines()
+                .any(|l| l.starts_with("GDK_PIXBUF_MODULE_FILE="))
+        );
+        assert!(!stdout.lines().any(|l| l.starts_with("GLYCIN_DATA_DIR=")));
         assert!(!stdout.lines().any(|l| l.starts_with("GLIBC_TUNABLES=")));
+        assert!(!stdout.lines().any(|l| l.starts_with("VP_EXEC_GLYCIN_DIR=")));
     }
 }
