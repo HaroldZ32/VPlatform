@@ -54,6 +54,10 @@ export interface SchematicCanvasCallbacks {
   readonly onExpandFanOut?: (node: LayoutNode) => void;
   readonly onToggleClkRstWires?: () => void;
   readonly onClear?: () => void;
+  readonly onContextMenu?: (
+    pos: { readonly x: number; readonly y: number },
+    hit: HitTestResult | undefined,
+  ) => void;
 }
 
 interface Palette {
@@ -727,6 +731,7 @@ export function mountSchematicDom(
   };
 
   const onMouseDown = (ev: MouseEvent) => {
+    if (ev.button !== 0) return;
     const pos = getLocalCoords(ev);
     const hit = controller.hitTestScreen(pos.x, pos.y);
     if (hit?.kind === 'node') {
@@ -740,6 +745,22 @@ export function mountSchematicDom(
       lastX = ev.clientX;
       lastY = ev.clientY;
     }
+  };
+
+  const onContextMenu = (ev: MouseEvent) => {
+    if (!callbacks.onContextMenu) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    const pos = getLocalCoords(ev);
+    const hit = controller.hitTestScreen(pos.x, pos.y);
+    if (hit?.kind === 'node') {
+      controller.selectNode(hit.id);
+      callbacks.onSelectNode?.(hit.node);
+    } else if (hit?.kind === 'edge') {
+      controller.selectEdge(hit.id);
+      callbacks.onSelectEdge?.(hit.edge);
+    }
+    callbacks.onContextMenu({ x: ev.clientX, y: ev.clientY }, hit);
   };
 
   const onMouseMove = (ev: MouseEvent) => {
@@ -780,6 +801,7 @@ export function mountSchematicDom(
   canvas.addEventListener('mouseup', onMouseUp);
   canvas.addEventListener('mouseleave', onMouseUp);
   canvas.addEventListener('dblclick', onDblClick);
+  canvas.addEventListener('contextmenu', onContextMenu);
   canvas.addEventListener('wheel', onWheel, { passive: false });
 
   let resizeObserver: ResizeObserver | undefined;
@@ -799,6 +821,7 @@ export function mountSchematicDom(
       canvas.removeEventListener('mouseup', onMouseUp);
       canvas.removeEventListener('mouseleave', onMouseUp);
       canvas.removeEventListener('dblclick', onDblClick);
+      canvas.removeEventListener('contextmenu', onContextMenu);
       canvas.removeEventListener('wheel', onWheel);
       controller.attachContext(undefined);
     },

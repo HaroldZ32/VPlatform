@@ -6,6 +6,7 @@ import WorkspacePlugin, {
   buildFilesTreeViewModel,
   buildProjectPanelViewModel,
 } from '../dist/index.js';
+import { flattenVisibleFilesTree } from '../dist/panels.js';
 
 test('buildFilesTreeViewModel groups external IP under From filelist (N) and rolls up active diagnostics', () => {
   const snapshot = {
@@ -503,6 +504,224 @@ test('WorkspacePlugin synchronizes pre-existing workspace & diagnostics immediat
 
   assert.equal(listFilesCalls, 1, 'must synchronize existing workspace file tree on activation');
   assert.equal(queryDiagCalls, 1, 'must synchronize existing diagnostics on activation');
+
+  await fiber.dispose();
+  await root.fiber.dispose();
+});
+
+test('flattenVisibleFilesTree defaults to collapsed depth-1 and expands only opted-in dirs', () => {
+  const vm = buildFilesTreeViewModel(
+    undefined,
+    {
+      rootDir: '/proj/soc',
+      filelistCount: 1,
+      externalFiles: [],
+      tree: [
+        {
+          name: 'rtl',
+          path: '/proj/soc/rtl',
+          isDir: true,
+          inFilelist: true,
+          hasChildren: true,
+          children: [
+            { name: 'alu.sv', path: '/proj/soc/rtl/alu.sv', isDir: false, inFilelist: true },
+          ],
+        },
+        {
+          name: 'tb',
+          path: '/proj/soc/tb',
+          isDir: true,
+          inFilelist: false,
+          hasChildren: true,
+          children: [],
+        },
+      ],
+    },
+    [],
+    {
+      loadedDirs: new Map([
+        [
+          '/proj/soc/tb',
+          [{ name: 'tb_top.sv', path: '/proj/soc/tb/tb_top.sv', isDir: false, inFilelist: false }],
+        ],
+      ]),
+      vcsByAbsPath: new Map([['/proj/soc/rtl/alu.sv', 'M']]),
+    },
+  );
+
+  const rowNames = (rows) => rows.map((r) => ('node' in r ? r.node.name : r.kind));
+
+  // Empty expandedDirs -> ONLY top-level directories are visible (collapsed by default!).
+  const collapsed = flattenVisibleFilesTree(vm, {
+    expandedDirs: new Set(),
+    loadingDirs: new Set(),
+    externalExpanded: false,
+    filterText: '',
+  });
+  assert.deepEqual(rowNames(collapsed), ['rtl', 'tb']);
+
+  // Expanding 'rtl' reveals alu.sv with its VCS badge, while 'tb' stays collapsed.
+  const expandedRtl = flattenVisibleFilesTree(vm, {
+    expandedDirs: new Set(['/proj/soc/rtl']),
+    loadingDirs: new Set(),
+    externalExpanded: false,
+    filterText: '',
+  });
+  assert.deepEqual(rowNames(expandedRtl), ['rtl', 'alu.sv', 'tb']);
+  assert.equal(expandedRtl[1].kind === 'file' ? expandedRtl[1].node.vcsBadge : undefined, 'M');
+
+  // Expanding lazy-loaded 'tb' reveals child merged from loadedDirs.
+  const expandedTb = flattenVisibleFilesTree(vm, {
+    expandedDirs: new Set(['/proj/soc/tb']),
+    loadingDirs: new Set(),
+    externalExpanded: false,
+    filterText: '',
+  });
+  assert.deepEqual(rowNames(expandedTb), ['rtl', 'tb', 'tb_top.sv']);
+});
+
+test('WorkspacePlugin multi-filelist commands forward import, reorder, and remove to WorkspaceService', async () => {
+  const root = new Context();
+  const commands = new Map();
+  let filelists = ['rtl/a.f'];
+
+  class CmdSvc extends Service {
+    constructor(ctx) {
+      super(ctx, 'command');
+    }
+    registerCommand(cmd) {
+      commands.set(cmd.id, cmd);
+      const off = () => commands.delete(cmd.id);
+      this.ctx.effect(() => off);
+      return off;
+    }
+    async executeCommand(id, ...args) {
+      return commands.get(id).handler(...args);
+    }
+    listCommands() {
+      return Array.from(commands.values());
+    }
+  }
+
+  class LayoutSvc extends Service {
+    constructor(ctx) {
+      super(ctx, 'layout');
+    }
+    registerPanelComponent() {
+      return () => {};
+    }
+    openPanel() {
+      return () => {};
+    }
+    closePanel() {}
+    listPanels() {
+      return [];
+    }
+    setVncCrispMode() {}
+    isVncCrispMode() {
+      return false;
+    }
+    exportLayoutJson() {
+      return {};
+    }
+    restoreLayoutJson() {}
+  }
+
+  class DiagSvc extends Service {
+    constructor(ctx) {
+      super(ctx, 'diagnostics');
+    }
+    registerProvider() {
+      return () => {};
+    }
+    listProviders() {
+      return [];
+    }
+    async queryDiagnostics() {
+      return { total: 0, revision: 1, items: [] };
+    }
+    async getRootCauseClusters() {
+      return [];
+    }
+  }
+
+  const makeSnap = () => ({
+    snapshotId: `snap-${filelists.join(',')}`,
+    targetName: 'default',
+    kind: 'lint',
+    rootDir: '/proj/fl',
+    paramOverrides: {},
+    filelists: [...filelists],
+    sourceFiles: [],
+    externalFiles: [],
+    includeDirs: [],
+    defines: [],
+    libdbPaths: [],
+    constraintPaths: [],
+    policyPaths: [],
+    waiverPaths: [],
+    variables: {},
+    missingVariables: [],
+    diagnostics: [],
+  });
+
+  class WsSvc extends Service {
+    constructor(ctx) {
+      super(ctx, 'workspace');
+    }
+    getActiveSnapshot() {
+      return makeSnap();
+    }
+    async listFiles() {
+      return { rootDir: '/proj/fl', filelistCount: 0, externalFiles: [], tree: [] };
+    }
+    async importFilelists(paths, scope = 'project', persist = true) {
+      for (const p of paths) {
+        if (!filelists.includes(p)) filelists.push(p);
+      }
+      return {
+        persisted: persist,
+        added: paths,
+        targets: [],
+        snapshot: makeSnap(),
+      };
+    }
+    async setFilelists(paths, scope = 'project', persist = true) {
+      filelists = [...paths];
+      return {
+        persisted: persist,
+        added: [],
+        targets: [],
+        snapshot: makeSnap(),
+      };
+    }
+    async removeFilelist(p, scope = 'project', persist = true) {
+      filelists = filelists.filter((x) => x !== p);
+      return {
+        persisted: persist,
+        added: [],
+        targets: [],
+        snapshot: makeSnap(),
+      };
+    }
+  }
+
+  await root.use(CmdSvc);
+  await root.use(LayoutSvc);
+  await root.use(DiagSvc);
+  await root.use(WsSvc);
+
+  const fiber = root.use(WorkspacePlugin);
+  await fiber;
+
+  const r1 = await root.command.executeCommand('workspace.importFilelists', ['rtl/b.f', 'tb/sim.f']);
+  assert.deepEqual(r1.snapshot.filelists, ['rtl/a.f', 'rtl/b.f', 'tb/sim.f']);
+
+  const r2 = await root.command.executeCommand('workspace.setFilelists', ['tb/sim.f', 'rtl/a.f']);
+  assert.deepEqual(r2.snapshot.filelists, ['tb/sim.f', 'rtl/a.f']);
+
+  const r3 = await root.command.executeCommand('workspace.removeFilelist', 'tb/sim.f');
+  assert.deepEqual(r3.snapshot.filelists, ['rtl/a.f']);
 
   await fiber.dispose();
   await root.fiber.dispose();

@@ -13,7 +13,8 @@ pub mod snapshot;
 pub use config::{
     ConfigWarning, EditorConfig, FimConfig, GeneratorSpec, LoadedWorkspaceConfig,
     PROJECT_CONFIG_FILE, ProjectConfig, RootSource, SimVerificationSpec, TargetConfig, TargetKind,
-    UiConfig, WorkspaceConfig, discover_project_root, load_workspace_config,
+    UiConfig, WorkspaceConfig, discover_project_root, display_or_relative_path,
+    load_workspace_config, persist_filelists_to_toml,
 };
 pub use env::{Env, VariableLayer, Variables, XdgDirs};
 pub use filelist::{
@@ -23,7 +24,8 @@ pub use filelist::{
 pub use provenance::{ConfigSource, Provenance, ProvenanceEntry, ResolutionStage, ValueView};
 pub use secret::{ApiKey, MASKED_VALUE, is_secret_name};
 pub use snapshot::{
-    AssetChangeKind, TargetSnapshot, TargetSummary, WatchedAssetChange, WatchedAssetKind,
-    WatchedAssetStatus, WorkspaceFileNode, WorkspaceFilesListing, WorkspaceHotReloadReport,
-    WorkspaceOpenResult, WorkspaceSession, build_target_snapshot, list_workspace_files, sha256_hex,
+    AssetChangeKind, FilelistMutationResult, FilelistScope, TargetSnapshot, TargetSummary,
+    WatchedAssetChange, WatchedAssetKind, WatchedAssetStatus, WorkspaceDirListing,
+    WorkspaceFileNode, WorkspaceFilesListing, WorkspaceHotReloadReport, WorkspaceOpenResult,
+    WorkspaceSession, build_target_snapshot, list_dir_children, list_workspace_files, sha256_hex,
 };

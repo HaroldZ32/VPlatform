@@ -36,7 +36,7 @@ use vp_vcs::write::{
 use vp_wave::{
     ExternalBackendSpec, ScopePrefixMap, ValueFormat, ViewportLodRequest, WaveSessionManager,
 };
-use vp_workspace::{Env as WorkspaceEnv, ResolutionStage, WorkspaceSession};
+use vp_workspace::{Env as WorkspaceEnv, FilelistScope, ResolutionStage, WorkspaceSession};
 
 const MAX_FIM_IN_FLIGHT: usize = 4;
 
@@ -281,6 +281,22 @@ impl HostServer {
                 let res = self.on_workspace_list_files(&params);
                 (reply_opt(id, res), false)
             }
+            "host/workspace.listDir" => {
+                let res = self.on_workspace_list_dir(&params);
+                (reply_opt(id, res), false)
+            }
+            "host/workspace.importFilelists" => {
+                let res = self.on_workspace_import_filelists(&params);
+                (reply_opt(id, res), false)
+            }
+            "host/workspace.removeFilelist" => {
+                let res = self.on_workspace_remove_filelist(&params);
+                (reply_opt(id, res), false)
+            }
+            "host/workspace.setFilelists" => {
+                let res = self.on_workspace_set_filelists(&params);
+                (reply_opt(id, res), false)
+            }
             "host/workspace.pollHotReload" => {
                 let res = self.on_workspace_poll_hot_reload();
                 (reply_opt(id, res), false)
@@ -295,6 +311,22 @@ impl HostServer {
             }
             "host/fs.writeText" => {
                 let res = self.on_fs_write_text(&params);
+                (reply_opt(id, res), false)
+            }
+            "host/fs.createFile" => {
+                let res = self.on_fs_create_file(&params);
+                (reply_opt(id, res), false)
+            }
+            "host/fs.mkdir" => {
+                let res = self.on_fs_mkdir(&params);
+                (reply_opt(id, res), false)
+            }
+            "host/fs.rename" => {
+                let res = self.on_fs_rename(&params);
+                (reply_opt(id, res), false)
+            }
+            "host/fs.delete" => {
+                let res = self.on_fs_delete(&params);
                 (reply_opt(id, res), false)
             }
             "host/tool.resolve" => {
@@ -313,12 +345,24 @@ impl HostServer {
                 let res = self.on_vcs_status(&params);
                 (reply_opt(id, res), false)
             }
+            "host/vcs.info" => {
+                let res = self.on_vcs_info(&params);
+                (reply_opt(id, res), false)
+            }
             "host/vcs.diff" => {
                 let res = self.on_vcs_diff(&params);
                 (reply_opt(id, res), false)
             }
             "host/vcs.log" => {
                 let res = self.on_vcs_log(&params);
+                (reply_opt(id, res), false)
+            }
+            "host/vcs.show" => {
+                let res = self.on_vcs_show(&params);
+                (reply_opt(id, res), false)
+            }
+            "host/vcs.compare" => {
+                let res = self.on_vcs_compare(&params);
                 (reply_opt(id, res), false)
             }
             "host/vcs.blame" => {
@@ -677,6 +721,119 @@ impl HostServer {
             .map_err(|e| (-32000, format!("failed to serialize workspace files: {e}")))
     }
 
+    fn on_workspace_list_dir(&self, params: &Value) -> Result<Value, (i32, String)> {
+        let session = self
+            .workspace
+            .as_ref()
+            .ok_or_else(|| (-32041, "no active workspace open".to_string()))?;
+        let dir = params
+            .get("dir")
+            .or_else(|| params.get("path"))
+            .and_then(Value::as_str)
+            .map(resolve_file_uri_or_path)
+            .transpose()?;
+        let listing = session.list_dir(dir.as_deref()).map_err(|e| (-32043, e))?;
+        serde_json::to_value(&listing).map_err(|e| {
+            (
+                -32000,
+                format!("failed to serialize directory listing: {e}"),
+            )
+        })
+    }
+
+    fn parse_filelist_scope(params: &Value) -> FilelistScope {
+        match params.get("scope").and_then(Value::as_str) {
+            Some("target") => FilelistScope::Target,
+            _ => FilelistScope::Project,
+        }
+    }
+
+    fn on_workspace_import_filelists(&mut self, params: &Value) -> Result<Value, (i32, String)> {
+        let paths: Vec<String> = params
+            .get("paths")
+            .and_then(Value::as_array)
+            .ok_or_else(|| (-32602, "missing 'paths' string array".to_string()))?
+            .iter()
+            .filter_map(Value::as_str)
+            .map(ToOwned::to_owned)
+            .collect();
+        let scope = Self::parse_filelist_scope(params);
+        let persist = params
+            .get("persist")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let session = self
+            .workspace
+            .as_mut()
+            .ok_or_else(|| (-32041, "no active workspace open".to_string()))?;
+        let result = session
+            .import_filelists(&paths, scope, persist)
+            .map_err(|e| (-32042, e))?;
+        self.emit_workspace_snapshot(&result.snapshot);
+        serde_json::to_value(&result).map_err(|e| {
+            (
+                -32000,
+                format!("failed to serialize filelist import result: {e}"),
+            )
+        })
+    }
+
+    fn on_workspace_remove_filelist(&mut self, params: &Value) -> Result<Value, (i32, String)> {
+        let path = params
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (-32602, "missing 'path' parameter".to_string()))?;
+        let scope = Self::parse_filelist_scope(params);
+        let persist = params
+            .get("persist")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let session = self
+            .workspace
+            .as_mut()
+            .ok_or_else(|| (-32041, "no active workspace open".to_string()))?;
+        let result = session
+            .remove_filelist(path, scope, persist)
+            .map_err(|e| (-32042, e))?;
+        self.emit_workspace_snapshot(&result.snapshot);
+        serde_json::to_value(&result).map_err(|e| {
+            (
+                -32000,
+                format!("failed to serialize filelist remove result: {e}"),
+            )
+        })
+    }
+
+    fn on_workspace_set_filelists(&mut self, params: &Value) -> Result<Value, (i32, String)> {
+        let paths: Vec<String> = params
+            .get("paths")
+            .and_then(Value::as_array)
+            .ok_or_else(|| (-32602, "missing 'paths' string array".to_string()))?
+            .iter()
+            .filter_map(Value::as_str)
+            .map(ToOwned::to_owned)
+            .collect();
+        let scope = Self::parse_filelist_scope(params);
+        let persist = params
+            .get("persist")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let session = self
+            .workspace
+            .as_mut()
+            .ok_or_else(|| (-32041, "no active workspace open".to_string()))?;
+        let result = session
+            .set_filelists(&paths, scope, persist)
+            .map_err(|e| (-32042, e))?;
+        self.emit_workspace_snapshot(&result.snapshot);
+        serde_json::to_value(&result).map_err(|e| {
+            (
+                -32000,
+                format!("failed to serialize filelist update result: {e}"),
+            )
+        })
+    }
+
     fn on_workspace_poll_hot_reload(&mut self) -> Result<Value, (i32, String)> {
         let session = self
             .workspace
@@ -825,6 +982,182 @@ impl HostServer {
             "path": path_str,
             "uri": format!("file://{path_str}"),
             "bytes": text.len(),
+        }))
+    }
+
+    fn require_workspace_contained_path(
+        &self,
+        raw_path: &str,
+        allow_root: bool,
+    ) -> Result<(PathBuf, PathBuf), (i32, String)> {
+        let session = self
+            .workspace
+            .as_ref()
+            .ok_or_else(|| (-32041, "no active workspace open".to_string()))?;
+        let root_raw = PathBuf::from(&session.active_snapshot().root_dir);
+        let canon_root = std::fs::canonicalize(&root_raw).unwrap_or(root_raw);
+        let parsed = resolve_file_uri_or_path(raw_path)?;
+        let candidate = if parsed.is_absolute() {
+            parsed
+        } else {
+            canon_root.join(parsed)
+        };
+        let parent = candidate
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| (-32046, format!("invalid path: '{}'", candidate.display())))?;
+        let canon_parent = std::fs::canonicalize(parent).map_err(|e| {
+            (
+                -32046,
+                format!(
+                    "parent directory does not exist '{}': {e}",
+                    parent.display()
+                ),
+            )
+        })?;
+        if !canon_parent.starts_with(&canon_root) {
+            return Err((
+                -32048,
+                format!(
+                    "refused filesystem mutation outside active workspace: '{}'",
+                    candidate.display()
+                ),
+            ));
+        }
+        let file_name = candidate.file_name().ok_or_else(|| {
+            (
+                -32046,
+                format!("missing filename in '{}'", candidate.display()),
+            )
+        })?;
+        let resolved = canon_parent.join(file_name);
+        if !allow_root && resolved == canon_root {
+            return Err((
+                -32048,
+                "refused to rename or delete the open workspace root".to_string(),
+            ));
+        }
+        Ok((canon_root, resolved))
+    }
+
+    fn on_fs_create_file(&self, params: &Value) -> Result<Value, (i32, String)> {
+        let raw_path = params
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (-32602, "missing 'path' parameter".to_string()))?;
+        let content = params.get("content").and_then(Value::as_str).unwrap_or("");
+        let (_root, path) = self.require_workspace_contained_path(raw_path, false)?;
+        if path.exists() {
+            return Err((-32047, format!("path already exists: '{}'", path.display())));
+        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .and_then(|mut f| f.write_all(content.as_bytes()))
+            .map_err(|e| {
+                (
+                    -32047,
+                    format!("failed to create '{}': {e}", path.display()),
+                )
+            })?;
+        let path_str = path.to_string_lossy().into_owned();
+        Ok(json!({
+            "ok": true,
+            "path": path_str,
+            "uri": format!("file://{path_str}"),
+        }))
+    }
+
+    fn on_fs_mkdir(&self, params: &Value) -> Result<Value, (i32, String)> {
+        let raw_path = params
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (-32602, "missing 'path' parameter".to_string()))?;
+        let (_root, path) = self.require_workspace_contained_path(raw_path, false)?;
+        if path.exists() {
+            return Err((-32047, format!("path already exists: '{}'", path.display())));
+        }
+        std::fs::create_dir(&path).map_err(|e| {
+            (
+                -32047,
+                format!("failed to create folder '{}': {e}", path.display()),
+            )
+        })?;
+        Ok(json!({
+            "ok": true,
+            "path": path.to_string_lossy(),
+        }))
+    }
+
+    fn on_fs_rename(&self, params: &Value) -> Result<Value, (i32, String)> {
+        let old_raw = params
+            .get("oldPath")
+            .or_else(|| params.get("old_path"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| (-32602, "missing 'oldPath' parameter".to_string()))?;
+        let new_raw = params
+            .get("newPath")
+            .or_else(|| params.get("new_path"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| (-32602, "missing 'newPath' parameter".to_string()))?;
+        let (_root, old_path) = self.require_workspace_contained_path(old_raw, false)?;
+        let (_root2, new_path) = self.require_workspace_contained_path(new_raw, false)?;
+        if !old_path.exists() {
+            return Err((
+                -32043,
+                format!("source does not exist: '{}'", old_path.display()),
+            ));
+        }
+        if new_path.exists() {
+            return Err((
+                -32047,
+                format!("target already exists: '{}'", new_path.display()),
+            ));
+        }
+        std::fs::rename(&old_path, &new_path).map_err(|e| {
+            (
+                -32047,
+                format!(
+                    "failed to rename '{}' to '{}': {e}",
+                    old_path.display(),
+                    new_path.display()
+                ),
+            )
+        })?;
+        Ok(json!({
+            "ok": true,
+            "oldPath": old_path.to_string_lossy(),
+            "newPath": new_path.to_string_lossy(),
+        }))
+    }
+
+    fn on_fs_delete(&self, params: &Value) -> Result<Value, (i32, String)> {
+        let raw_path = params
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (-32602, "missing 'path' parameter".to_string()))?;
+        let (_root, path) = self.require_workspace_contained_path(raw_path, false)?;
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|e| (-32043, format!("cannot stat '{}': {e}", path.display())))?;
+        if meta.is_dir() {
+            std::fs::remove_dir_all(&path).map_err(|e| {
+                (
+                    -32047,
+                    format!("failed to delete folder '{}': {e}", path.display()),
+                )
+            })?;
+        } else {
+            std::fs::remove_file(&path).map_err(|e| {
+                (
+                    -32047,
+                    format!("failed to delete file '{}': {e}", path.display()),
+                )
+            })?;
+        }
+        Ok(json!({
+            "ok": true,
+            "path": path.to_string_lossy(),
         }))
     }
 
@@ -1017,9 +1350,21 @@ impl HostServer {
 
     fn on_vcs_status(&self, params: &Value) -> Result<Value, (i32, String)> {
         let root = self.resolve_root_param(params)?;
-        let st = vp_vcs::status_with(&root, &self.vcs_runner());
+        let check_remote = params
+            .get("check_remote")
+            .or_else(|| params.get("checkRemote"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let st = vp_vcs::status_with_remote(&root, check_remote, &self.vcs_runner());
         serde_json::to_value(st)
             .map_err(|e| (-32062, format!("failed to serialize vcs status: {e}")))
+    }
+
+    fn on_vcs_info(&self, params: &Value) -> Result<Value, (i32, String)> {
+        let root = self.resolve_root_param(params)?;
+        let info = vp_vcs::info_with(&root, &self.vcs_runner());
+        serde_json::to_value(info)
+            .map_err(|e| (-32062, format!("failed to serialize vcs info: {e}")))
     }
 
     fn on_vcs_diff(&self, params: &Value) -> Result<Value, (i32, String)> {
@@ -1028,7 +1373,11 @@ impl HostServer {
             .get("path")
             .and_then(Value::as_str)
             .ok_or_else(|| (-32602, "missing 'path' parameter".to_string()))?;
-        let diff = vp_vcs::file_diff_with(&root, path, &self.vcs_runner());
+        let staged = params
+            .get("staged")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let diff = vp_vcs::file_diff_with_opts(&root, path, staged, &self.vcs_runner());
         serde_json::to_value(diff)
             .map_err(|e| (-32062, format!("failed to serialize vcs diff: {e}")))
     }
@@ -1037,9 +1386,43 @@ impl HostServer {
         let root = self.resolve_root_param(params)?;
         let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
         let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
-        let page = vp_vcs::log_page_with(&root, offset, limit, &self.vcs_runner());
+        let path = params.get("path").and_then(Value::as_str);
+        let query = params.get("query").and_then(Value::as_str);
+        let page =
+            vp_vcs::log_page_with_opts(&root, offset, limit, path, query, &self.vcs_runner());
         serde_json::to_value(page)
             .map_err(|e| (-32062, format!("failed to serialize vcs log: {e}")))
+    }
+
+    fn on_vcs_show(&self, params: &Value) -> Result<Value, (i32, String)> {
+        let root = self.resolve_root_param(params)?;
+        let revision = params
+            .get("revision")
+            .or_else(|| params.get("hash"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| (-32602, "missing 'revision' parameter".to_string()))?;
+        let detail = vp_vcs::commit_detail_with(&root, revision, &self.vcs_runner());
+        serde_json::to_value(detail).map_err(|e| {
+            (
+                -32062,
+                format!("failed to serialize vcs commit detail: {e}"),
+            )
+        })
+    }
+
+    fn on_vcs_compare(&self, params: &Value) -> Result<Value, (i32, String)> {
+        let root = self.resolve_root_param(params)?;
+        let from_rev = params
+            .get("from")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (-32602, "missing 'from' revision parameter".to_string()))?;
+        let to_rev = params
+            .get("to")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (-32602, "missing 'to' revision parameter".to_string()))?;
+        let diff = vp_vcs::compare_with(&root, from_rev, to_rev, &self.vcs_runner());
+        serde_json::to_value(diff)
+            .map_err(|e| (-32062, format!("failed to serialize vcs compare: {e}")))
     }
 
     fn on_vcs_blame(&self, params: &Value) -> Result<Value, (i32, String)> {

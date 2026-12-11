@@ -39,6 +39,14 @@ export interface EditorPanelRenderModel {
   };
 }
 
+export interface EditorContextMenuInfo {
+  readonly line: number;
+  readonly character: number;
+  readonly selectedText: string;
+  readonly wordAtCursor: string;
+  readonly hasSelection: boolean;
+}
+
 export interface EditorPanelCallbacks {
   onSelectDoc(uri: string): void;
   onEditDoc(uri: string, text: string): void;
@@ -49,6 +57,18 @@ export interface EditorPanelCallbacks {
   onCompletionError?(error: unknown): void;
   onFormatDoc?(): void;
   onGotoDefinition?(pos?: { line: number; character: number }): void;
+  onFindReferences?(pos?: { line: number; character: number }): void;
+  onNavigateDiagnostic?(forward: boolean): void;
+  onEditorContextMenu?(
+    pos: { readonly x: number; readonly y: number },
+    info: EditorContextMenuInfo,
+  ): void;
+  onTabContextMenu?(
+    pos: { readonly x: number; readonly y: number },
+    doc: EditorDocumentState,
+    index: number,
+    total: number,
+  ): void;
 }
 
 interface FallbackDomScaffold {
@@ -96,6 +116,119 @@ export async function triggerFallbackInlineCompletion(container: HTMLElement): P
 
 export function cancelFallbackInlineCompletion(container: HTMLElement): void {
   scaffoldByContainer.get(container)?.inlineCompletion.cancel();
+}
+
+export function performFallbackEditorEditAction(
+  container: HTMLElement | undefined,
+  action: 'undo' | 'redo' | 'cut' | 'copy' | 'paste' | 'selectAll' | 'find',
+): void {
+  if (!container) return;
+  const s = scaffoldByContainer.get(container);
+  if (!s) return;
+  if (action === 'find') {
+    s.findOpen = true;
+    s.findBar.style.display = 'flex';
+    s.findInput.focus?.();
+    s.findInput.select?.();
+    updateFindMatches(s, false);
+    return;
+  }
+  s.textarea.focus?.();
+  if (action === 'selectAll') {
+    s.textarea.select?.();
+    return;
+  }
+  if (action === 'copy') {
+    const sel = s.textarea.value.slice(s.textarea.selectionStart ?? 0, s.textarea.selectionEnd ?? 0);
+    if (sel && typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(sel).catch(() => {});
+    } else if (typeof document !== 'undefined') {
+      document.execCommand?.('copy');
+    }
+    return;
+  }
+  if (action === 'cut') {
+    const start = s.textarea.selectionStart ?? 0;
+    const end = s.textarea.selectionEnd ?? start;
+    const sel = s.textarea.value.slice(start, end);
+    if (sel) {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        void navigator.clipboard.writeText(sel).catch(() => {});
+      }
+      s.textarea.value = `${s.textarea.value.slice(0, start)}${s.textarea.value.slice(end)}`;
+      s.textarea.setSelectionRange?.(start, start);
+      s.textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    return;
+  }
+  if (action === 'paste') {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.readText) {
+      void navigator.clipboard
+        .readText()
+        .then((clip) => {
+          if (!clip) return;
+          insertSnippetInFallbackEditor(container, clip);
+        })
+        .catch(() => {
+          if (typeof document !== 'undefined') document.execCommand?.('paste');
+        });
+    } else if (typeof document !== 'undefined') {
+      document.execCommand?.('paste');
+    }
+    return;
+  }
+  if (typeof document !== 'undefined') {
+    document.execCommand?.(action);
+  }
+}
+
+export function insertSnippetInFallbackEditor(
+  container: HTMLElement | undefined,
+  snippet: string,
+): void {
+  if (!container) return;
+  const s = scaffoldByContainer.get(container);
+  if (!s || !s.activeUri) return;
+  const start = s.textarea.selectionStart ?? s.textarea.value.length;
+  const end = s.textarea.selectionEnd ?? start;
+  const before = s.textarea.value.slice(0, start);
+  const after = s.textarea.value.slice(end);
+  s.textarea.value = `${before}${snippet}${after}`;
+  const caret = start + snippet.length;
+  s.textarea.focus?.();
+  s.textarea.setSelectionRange?.(caret, caret);
+  s.textarea.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+export function scrollFallbackEditorToPosition(
+  container: HTMLElement | undefined,
+  line0: number,
+  col0 = 0,
+): void {
+  if (!container) return;
+  const s = scaffoldByContainer.get(container);
+  if (!s) return;
+  scrollTextareaToLine(s, line0, col0);
+}
+
+export function getFallbackEditorCursor(
+  container: HTMLElement | undefined,
+): { line: number; character: number } | undefined {
+  if (!container) return undefined;
+  const s = scaffoldByContainer.get(container);
+  if (!s) return undefined;
+  const pos = computeCursorLineCol(s.textarea.value, s.textarea.selectionStart ?? 0);
+  return { line: pos.line - 1, character: pos.col - 1 };
+}
+
+function extractWordAtOffset(text: string, offset: number): string {
+  const safe = Math.max(0, Math.min(offset, text.length));
+  const isWord = (ch: string) => /[A-Za-z0-9_$]/.test(ch);
+  let start = safe;
+  while (start > 0 && isWord(text[start - 1] ?? '')) start -= 1;
+  let end = safe;
+  while (end < text.length && isWord(text[end] ?? '')) end += 1;
+  return text.slice(start, end);
 }
 
 function computeCursorLineCol(text: string, offset: number): { line: number; col: number } {
@@ -499,6 +632,27 @@ function ensureScaffold(
     }
   });
 
+  textarea.addEventListener('contextmenu', (ev) => {
+    if (!scaffold.callbacks.onEditorContextMenu) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    const start = textarea.selectionStart ?? 0;
+    const end = textarea.selectionEnd ?? start;
+    const pos = computeCursorLineCol(textarea.value, start);
+    const selectedText = textarea.value.slice(start, end);
+    const wordAtCursor = selectedText.trim() || extractWordAtOffset(textarea.value, start);
+    scaffold.callbacks.onEditorContextMenu(
+      { x: ev.clientX, y: ev.clientY },
+      {
+        line: pos.line - 1,
+        character: pos.col - 1,
+        selectedText,
+        wordAtCursor,
+        hasSelection: end > start,
+      },
+    );
+  });
+
   textarea.addEventListener('keydown', (ev) => {
     if (ev.isComposing) return;
     if (ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey && ev.key === '\\') {
@@ -523,10 +677,21 @@ function ensureScaffold(
       openFindBar();
       return;
     }
+    if (ev.key === 'F12' && ev.shiftKey) {
+      ev.preventDefault();
+      const pos = computeCursorLineCol(textarea.value, textarea.selectionStart ?? 0);
+      scaffold.callbacks.onFindReferences?.({ line: pos.line - 1, character: pos.col - 1 });
+      return;
+    }
     if (ev.key === 'F12') {
       ev.preventDefault();
       const pos = computeCursorLineCol(textarea.value, textarea.selectionStart ?? 0);
       scaffold.callbacks.onGotoDefinition?.({ line: pos.line - 1, character: pos.col - 1 });
+      return;
+    }
+    if (ev.key === 'F8') {
+      ev.preventDefault();
+      scaffold.callbacks.onNavigateDiagnostic?.(!ev.shiftKey);
       return;
     }
     if (ev.shiftKey && ev.altKey && ev.key.toLowerCase() === 'f') {
@@ -571,9 +736,9 @@ export function renderFallbackEditorPanel(
   s.saveStatus.textContent = model.saveError ?? '';
   s.saveStatus.hidden = !model.saveError;
 
-  // Update pill tab bar in place with per-tab close button.
+  // Update pill tab bar in place with per-tab close button and VEdit tab context menu.
   s.tabs.innerHTML = '';
-  for (const doc of model.openDocs) {
+  for (const [idx, doc] of model.openDocs.entries()) {
     const isActive = doc.uri === model.activeDoc?.uri;
     const tab = document.createElement('div');
     tab.className = isActive ? 'vp-vedit-tab vp-vedit-tab-active' : 'vp-vedit-tab';
@@ -594,6 +759,18 @@ export function renderFallbackEditorPanel(
     closeBtn.addEventListener('click', (ev) => {
       ev.stopPropagation?.();
       s.callbacks.onCloseDoc(doc.uri);
+    });
+
+    tab.addEventListener('contextmenu', (ev) => {
+      if (!s.callbacks.onTabContextMenu) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      s.callbacks.onTabContextMenu(
+        { x: ev.clientX, y: ev.clientY },
+        doc,
+        idx,
+        model.openDocs.length,
+      );
     });
 
     tab.append(label, closeBtn);

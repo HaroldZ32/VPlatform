@@ -928,6 +928,28 @@ export function apply(ctx: Context, config: WaveformPluginConfig = {}): void {
         void setCursor(clickedPs);
       }
     });
+    canvas.addEventListener('contextmenu', (ev) => {
+      const menu = ctx.get('contextMenu');
+      if (!menu) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      menu.show({ x: ev.clientX, y: ev.clientY }, [
+        {
+          label: 'Zoom Fit',
+          disabled: !sessionId,
+          action: () => void zoomToFit(),
+        },
+        {
+          label: 'Copy Cursor Time',
+          disabled: !sessionId,
+          action: () => {
+            if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+              void navigator.clipboard.writeText(formatTimePs(cursorTimePs)).catch(() => {});
+            }
+          },
+        },
+      ]);
+    });
     canvasEl = canvas;
     stage.append(canvas);
 

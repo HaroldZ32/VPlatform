@@ -10,6 +10,7 @@ import {
 import {
   AiHarnessKernelService,
   CommandKernelService,
+  ContextMenuKernelService,
   DaemonClientService,
   DiagnosticKernelService,
   HierarchyKernelService,
@@ -25,6 +26,7 @@ import {
 
 export { InMemoryHostTransport } from './mockTransport.js';
 export { LayoutKernelService } from './layout.js';
+export { ContextMenuKernelService } from './services.js';
 export {
   PluginLoaderKernelService,
   extractCordisPluginExport,
@@ -58,6 +60,7 @@ export async function createWorkbenchKernel(options: WorkbenchKernelOptions): Pr
   await root.use(TaskClientService);
   await root.use(AiHarnessKernelService);
   await root.use(CommandKernelService);
+  await root.use(ContextMenuKernelService);
   await root.use(LayoutKernelService, {
     container: options.container,
     vncCrisp: options.vncCrisp,

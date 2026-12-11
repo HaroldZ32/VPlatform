@@ -219,3 +219,203 @@ defines = ["SIM=1"]
     let status = child.wait().expect("wait child");
     assert!(status.success());
 }
+
+#[test]
+fn host_workspace_lazy_dir_multi_filelist_and_fs_crud_e2e() {
+    let dir = TempDir::new().expect("tempdir");
+    let proj = dir.path().join("multi_fl_ws");
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(proj.join("rtl")).expect("mkdir rtl");
+    fs::create_dir_all(proj.join("tb")).expect("mkdir tb");
+    fs::create_dir_all(&outside).expect("mkdir outside");
+    fs::write(proj.join("rtl/a.sv"), "module a; endmodule\n").expect("write a");
+    fs::write(proj.join("tb/b.sv"), "module b; endmodule\n").expect("write b");
+    fs::write(proj.join("fl_a.f"), "rtl/a.sv\n").expect("write fl_a");
+    fs::write(proj.join("fl_b.f"), "tb/b.sv\n").expect("write fl_b");
+
+    let host_bin = env!("CARGO_BIN_EXE_vplatform-host");
+    let mut child = Command::new(host_bin)
+        .arg("serve")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn vplatform-host");
+
+    let mut writer = BufWriter::new(child.stdin.take().expect("stdin"));
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+    let mut notifs = Vec::new();
+
+    let _ = send_req(
+        &mut writer,
+        &mut reader,
+        1,
+        "host/workspace.open",
+        json!({ "root_dir": proj.to_string_lossy() }),
+        &mut notifs,
+    );
+
+    // 1. Lazy depth-0 listFiles returns collapsed root directories with `hasChildren: true`.
+    let depth0 = send_req(
+        &mut writer,
+        &mut reader,
+        2,
+        "host/workspace.listFiles",
+        json!({ "max_depth": 0 }),
+        &mut notifs,
+    );
+    let tree = depth0["result"]["tree"].as_array().expect("tree array");
+    let rtl_node = tree.iter().find(|n| n["name"] == "rtl").expect("rtl node");
+    assert_eq!(rtl_node["hasChildren"], true);
+    assert_eq!(
+        rtl_node
+            .get("children")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len),
+        0
+    );
+
+    // 2. `host/workspace.listDir` loads immediate children of `rtl`.
+    let rtl_dir = send_req(
+        &mut writer,
+        &mut reader,
+        3,
+        "host/workspace.listDir",
+        json!({ "dir": proj.join("rtl").to_string_lossy() }),
+        &mut notifs,
+    );
+    let entries = rtl_dir["result"]["entries"].as_array().expect("entries");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["name"], "a.sv");
+
+    // 3. Multi-filelist import persists and resolves both filelists.
+    let imported = send_req(
+        &mut writer,
+        &mut reader,
+        4,
+        "host/workspace.importFilelists",
+        json!({
+            "paths": [
+                proj.join("fl_a.f").to_string_lossy(),
+                proj.join("fl_b.f").to_string_lossy(),
+            ],
+            "scope": "project",
+            "persist": true,
+        }),
+        &mut notifs,
+    );
+    assert_eq!(imported["result"]["persisted"], true);
+    let imp_fls = imported["result"]["snapshot"]["filelists"]
+        .as_array()
+        .expect("filelists");
+    assert_eq!(imp_fls.len(), 2);
+    assert_eq!(
+        imported["result"]["snapshot"]["sourceFiles"]
+            .as_array()
+            .expect("sourceFiles")
+            .len(),
+        2
+    );
+
+    // 4. `setFilelists` reorders & `removeFilelist` removes one.
+    let reordered = send_req(
+        &mut writer,
+        &mut reader,
+        5,
+        "host/workspace.setFilelists",
+        json!({ "paths": ["fl_b.f", "fl_a.f"], "scope": "project", "persist": true }),
+        &mut notifs,
+    );
+    let reord_fls = reordered["result"]["snapshot"]["filelists"]
+        .as_array()
+        .expect("reordered filelists");
+    assert!(reord_fls[0].as_str().unwrap_or("").ends_with("fl_b.f"));
+    assert!(reord_fls[1].as_str().unwrap_or("").ends_with("fl_a.f"));
+
+    let removed = send_req(
+        &mut writer,
+        &mut reader,
+        6,
+        "host/workspace.removeFilelist",
+        json!({ "path": "fl_b.f", "scope": "project", "persist": true }),
+        &mut notifs,
+    );
+    let rem_fls = removed["result"]["snapshot"]["filelists"]
+        .as_array()
+        .expect("removed filelists");
+    assert_eq!(rem_fls.len(), 1);
+    assert!(rem_fls[0].as_str().unwrap_or("").ends_with("fl_a.f"));
+
+    // 5. Workspace-contained FS CRUD (`createFile`, `mkdir`, `rename`, `delete`) + outside-root negative control.
+    let mk = send_req(
+        &mut writer,
+        &mut reader,
+        7,
+        "host/fs.mkdir",
+        json!({ "path": proj.join("rtl/new_dir").to_string_lossy() }),
+        &mut notifs,
+    );
+    assert_eq!(mk["result"]["ok"], true);
+
+    let cf = send_req(
+        &mut writer,
+        &mut reader,
+        8,
+        "host/fs.createFile",
+        json!({ "path": proj.join("rtl/new_dir/c.sv").to_string_lossy(), "text": "module c; endmodule\n" }),
+        &mut notifs,
+    );
+    assert_eq!(cf["result"]["ok"], true);
+
+    let rn = send_req(
+        &mut writer,
+        &mut reader,
+        9,
+        "host/fs.rename",
+        json!({
+            "oldPath": proj.join("rtl/new_dir/c.sv").to_string_lossy(),
+            "newPath": proj.join("rtl/new_dir/d.sv").to_string_lossy(),
+        }),
+        &mut notifs,
+    );
+    assert_eq!(rn["result"]["ok"], true);
+    assert!(proj.join("rtl/new_dir/d.sv").exists());
+
+    let del = send_req(
+        &mut writer,
+        &mut reader,
+        10,
+        "host/fs.delete",
+        json!({ "path": proj.join("rtl/new_dir").to_string_lossy(), "recursive": true }),
+        &mut notifs,
+    );
+    assert_eq!(del["result"]["ok"], true);
+    assert!(!proj.join("rtl/new_dir").exists());
+
+    // Negative control: creating a file outside the active workspace MUST fail.
+    let esc = send_req(
+        &mut writer,
+        &mut reader,
+        11,
+        "host/fs.createFile",
+        json!({ "path": outside.join("escape.sv").to_string_lossy() }),
+        &mut notifs,
+    );
+    assert!(
+        esc.get("error").is_some(),
+        "outside-workspace write must return JSON-RPC error"
+    );
+    assert!(!outside.join("escape.sv").exists());
+
+    let _ = send_req(
+        &mut writer,
+        &mut reader,
+        12,
+        "host/shutdown",
+        json!({}),
+        &mut notifs,
+    );
+    drop(writer);
+    let status = child.wait().expect("wait child");
+    assert!(status.success());
+}

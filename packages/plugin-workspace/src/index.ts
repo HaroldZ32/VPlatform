@@ -1,12 +1,26 @@
 import type { Context } from 'cordis';
 import type {
+  ContextMenuItem,
   EvaluatedDiagnostic,
   TargetSnapshot,
   WatchedAssetChange,
   WatchedAssetStatus,
+  WorkspaceFileNode,
+  WorkspaceFilelistScope,
   WorkspaceFilesListing,
 } from '@vplatform/contracts';
-import { renderFilesPanel, renderProjectPanel } from './panels.js';
+import {
+  collapseAllFilesInContainer,
+  disposeFilesScaffold,
+  flattenVisibleFilesTree,
+  isFilelistFileName,
+  markDirLoadingInContainer,
+  renderFilesPanel,
+  renderProjectPanel,
+  requestFilesInlinePrompt,
+  revealPathInFilesContainer,
+  type FilesTreeFlatRow,
+} from './panels.js';
 import {
   buildFilesTreeViewModel,
   buildProjectPanelViewModel,
@@ -25,7 +39,13 @@ export {
   type FilesTreeViewModel,
   type ProjectPanelViewModel,
 } from './treeModel.js';
-export { renderFilesPanel, renderProjectPanel } from './panels.js';
+export {
+  flattenVisibleFilesTree,
+  isFilelistFileName,
+  renderFilesPanel,
+  renderProjectPanel,
+  type FilesTreeFlatRow,
+} from './panels.js';
 
 export const name = 'vp-plugin-workspace';
 export const inject = ['workspace', 'layout', 'command', 'diagnostics'] as const;
@@ -37,19 +57,39 @@ export interface WorkspacePluginConfig {
   readonly autoHotReloadIntervalMs?: number;
 }
 
+function copyTextToClipboard(text: string): void {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    void navigator.clipboard.writeText(text).catch(() => {});
+  }
+}
+
+function toRelPath(rootDir: string, fullPath: string): string {
+  if (!rootDir) return fullPath;
+  const prefix = rootDir.endsWith('/') ? rootDir : `${rootDir}/`;
+  return fullPath.startsWith(prefix) ? fullPath.slice(prefix.length) : fullPath;
+}
+
+function parentDirOf(filePath: string): string {
+  const idx = filePath.lastIndexOf('/');
+  return idx > 0 ? filePath.slice(0, idx) : '/';
+}
+
 /**
  * Built-in zero-privilege Workspace & Filelist Explorer plugin.
  *
  * Depends strictly on `cordis` and `@vplatform/contracts`:
- * - Owns `Files` (`workspace-files`) and `Project` (`workspace-project`) Dockview panels.
+ * - Owns lazy-loaded, virtualized `Files` (`workspace-files`) and multi-filelist `Project` (`workspace-project`) panels.
  * - Exposes neutral commands (`workspace.open`, `workspace.reload`, `workspace.switchTarget`,
- *   `workspace.resolveMissingVariables`, view-model query helpers).
- * - Subscribes to `'workspace/snapshotChanged'` and `'analysis/revisionChanged'` to keep
- *   file diagnostic dots, `From filelist (N)`, and missing-variable prompts in sync.
+ *   `workspace.importFilelists`, `workspace.removeFilelist`, `workspace.setFilelists`,
+ *   `workspace.revealFile`, `workspace.collapseAll`, FS CRUD commands, and view-model helpers).
+ * - Subscribes to `'workspace/snapshotChanged'`, `'analysis/revisionChanged'`, and `'vcs/statusChanged'`.
  */
 export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
   let latestListing: WorkspaceFilesListing | undefined;
+  let loadedDirs = new Map<string, WorkspaceFileNode[]>();
+  const inFlightDirs = new Set<string>();
   let latestDiagnostics: ReadonlyArray<EvaluatedDiagnostic> = [];
+  let vcsByAbsPath = new Map<string, string>();
   let watchedAssets: ReadonlyArray<WatchedAssetStatus> = [];
   let lastHotReloadChanges: ReadonlyArray<WatchedAssetChange> = [];
   let autoHotReloadEnabled = false;
@@ -57,6 +97,8 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
   let hotReloadInFlight = false;
   let filesContainer: HTMLElement | undefined;
   let projectContainer: HTMLElement | undefined;
+  let lastSyncedSnapshotId: string | undefined;
+  let lastListingRootDir: string | undefined;
   let disposed = false;
 
   const stopHotReloadTimer = (): void => {
@@ -70,8 +112,11 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
   ctx.effect(() => () => {
     disposed = true;
     stopHotReloadTimer();
+    disposeFilesScaffold(filesContainer);
     filesContainer = undefined;
     projectContainer = undefined;
+    loadedDirs.clear();
+    inFlightDirs.clear();
   });
 
   const refreshDiagnostics = async (): Promise<void> => {
@@ -87,13 +132,22 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
     }
   };
 
-  const refreshListing = async (): Promise<void> => {
-    if (!ctx.workspace.getActiveSnapshot()) {
+  const refreshListing = async (clearLazyCache = false): Promise<void> => {
+    const snap = ctx.workspace.getActiveSnapshot();
+    if (!snap) {
       latestListing = undefined;
+      loadedDirs.clear();
+      lastListingRootDir = undefined;
       return;
     }
+    if (clearLazyCache || lastListingRootDir !== snap.rootDir) {
+      loadedDirs = new Map<string, WorkspaceFileNode[]>();
+      lastListingRootDir = snap.rootDir;
+    }
     try {
-      const listing = await ctx.workspace.listFiles(8);
+      // Depth 0 reads ONLY the workspace root's direct children (1 readdir, 0 recursion).
+      // Deeper directories are loaded lazily on demand when expanded via `listDir`.
+      const listing = await ctx.workspace.listFiles(0);
       if (!disposed) {
         latestListing = listing;
       }
@@ -101,6 +155,39 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
       if (!disposed) {
         latestListing = undefined;
       }
+    }
+  };
+
+  const refreshSingleDir = async (dirPath: string): Promise<void> => {
+    const snap = ctx.workspace.getActiveSnapshot();
+    if (!snap || disposed) return;
+    if (dirPath === snap.rootDir) {
+      await refreshListing(false);
+      rerenderFilesPanel();
+      return;
+    }
+    if (!ctx.workspace.listDir) {
+      await refreshListing(false);
+      rerenderFilesPanel();
+      return;
+    }
+    if (inFlightDirs.has(dirPath)) return;
+    inFlightDirs.add(dirPath);
+    markDirLoadingInContainer(filesContainer, dirPath, true);
+    rerenderFilesPanel();
+    try {
+      const res = await ctx.workspace.listDir(dirPath);
+      if (!disposed) {
+        loadedDirs.set(dirPath, res.entries);
+      }
+    } catch {
+      if (!disposed) {
+        loadedDirs.set(dirPath, []);
+      }
+    } finally {
+      inFlightDirs.delete(dirPath);
+      markDirLoadingInContainer(filesContainer, dirPath, false);
+      if (!disposed) rerenderFilesPanel();
     }
   };
 
@@ -122,7 +209,10 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
   };
 
   const computeFilesViewModel = (): FilesTreeViewModel =>
-    buildFilesTreeViewModel(ctx.workspace.getActiveSnapshot(), latestListing, latestDiagnostics);
+    buildFilesTreeViewModel(ctx.workspace.getActiveSnapshot(), latestListing, latestDiagnostics, {
+      loadedDirs,
+      vcsByAbsPath,
+    });
 
   const computeProjectViewModel = async (): Promise<ProjectPanelViewModel> => {
     const statuses = await ctx.workspace.getAllToolchainStatuses();
@@ -149,9 +239,9 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
         watchedAssets = res.watchedAssets;
         if (res.reloaded) {
           lastHotReloadChanges = res.changedAssets;
-          await syncAll();
+          await syncAll(true);
         } else {
-          await rerenderPanels();
+          await rerenderProjectPanel();
         }
       }
       return res;
@@ -163,7 +253,7 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
   const setAutoHotReload = (enabled: boolean, intervalMs = 1500): void => {
     stopHotReloadTimer();
     if (!enabled || disposed) {
-      void rerenderPanels();
+      void rerenderProjectPanel();
       return;
     }
     autoHotReloadEnabled = true;
@@ -171,46 +261,527 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
     hotReloadTimer = setInterval(() => {
       void checkHotReloadNow().catch(() => {});
     }, clampedMs);
-    void rerenderPanels();
+    void rerenderProjectPanel();
   };
 
-  const rerenderPanels = async (): Promise<void> => {
-    if (disposed) return;
-    if (filesContainer) {
-      renderFilesPanel(filesContainer, computeFilesViewModel(), {
-        onOpenFile: (filePath) => {
-          void ctx.command.executeCommand('editor.openFile', filePath).catch(() => {});
-        },
-        onReload: () => {
-          void ctx.command.executeCommand('workspace.reload');
-        },
-      });
-    }
-    if (projectContainer) {
-      const vm = await computeProjectViewModel();
-      if (disposed || !projectContainer) return;
-      renderProjectPanel(projectContainer, vm, {
-        onSwitchTarget: (targetName) => ctx.command.executeCommand('workspace.switchTarget', targetName),
-        onReload: () => {
-          void ctx.command.executeCommand('workspace.reload');
-        },
-        onResolveMissingVariables: (vars) => {
-          void ctx.command.executeCommand('workspace.resolveMissingVariables', vars);
-        },
-        onCheckHotReload: () => {
-          void checkHotReloadNow();
-        },
-        onToggleAutoHotReload: (enabled) => {
-          setAutoHotReload(enabled);
-        },
-      });
-    }
+  const createFileInDir = async (parentDir: string, fileName: string): Promise<void> => {
+    const transport = ctx.get('transport');
+    if (!transport) throw new Error('Host transport unavailable');
+    const clean = fileName.replace(/^\/+/, '');
+    const fullPath = `${parentDir.replace(/\/+$/, '')}/${clean}`;
+    await transport.request('host/fs.createFile', { path: fullPath, content: '' });
+    await refreshSingleDir(parentDir);
+    void ctx.command.executeCommand('editor.openFile', fullPath).catch(() => {});
   };
 
-  const syncAll = async (): Promise<void> => {
-    await Promise.all([refreshListing(), refreshDiagnostics(), refreshWatchedAssets()]);
+  const createFolderInDir = async (parentDir: string, folderName: string): Promise<void> => {
+    const transport = ctx.get('transport');
+    if (!transport) throw new Error('Host transport unavailable');
+    const clean = folderName.replace(/^\/+/, '');
+    const fullPath = `${parentDir.replace(/\/+$/, '')}/${clean}`;
+    await transport.request('host/fs.mkdir', { path: fullPath });
+    await refreshSingleDir(parentDir);
+  };
+
+  const renameEntry = async (oldPath: string, newName: string): Promise<void> => {
+    const transport = ctx.get('transport');
+    if (!transport) throw new Error('Host transport unavailable');
+    const parent = parentDirOf(oldPath);
+    const clean = newName.replace(/^\/+/, '');
+    const newPath = `${parent.replace(/\/+$/, '')}/${clean}`;
+    await transport.request('host/fs.rename', { oldPath, newPath });
+    loadedDirs.delete(oldPath);
+    await refreshSingleDir(parent);
+  };
+
+  const deleteEntry = async (targetPath: string): Promise<void> => {
+    const transport = ctx.get('transport');
+    if (!transport) throw new Error('Host transport unavailable');
+    const parent = parentDirOf(targetPath);
+    await transport.request('host/fs.delete', { path: targetPath });
+    loadedDirs.delete(targetPath);
+    await refreshSingleDir(parent);
+  };
+
+  const importFilelists = async (
+    paths: ReadonlyArray<string>,
+    scope: WorkspaceFilelistScope = 'project',
+    persist = true,
+  ) => {
+    if (!ctx.workspace.importFilelists) {
+      throw new Error('Workspace service does not support importing filelists');
+    }
+    const res = await ctx.workspace.importFilelists(paths, { scope, persist });
+    await syncAll(false);
+    return res;
+  };
+
+  const removeFilelist = async (
+    filePath: string,
+    scope: WorkspaceFilelistScope = 'project',
+    persist = true,
+  ) => {
+    if (!ctx.workspace.removeFilelist) {
+      throw new Error('Workspace service does not support removing filelists');
+    }
+    const res = await ctx.workspace.removeFilelist(filePath, { scope, persist });
+    await syncAll(false);
+    return res;
+  };
+
+  const setFilelists = async (
+    paths: ReadonlyArray<string>,
+    scope: WorkspaceFilelistScope = 'project',
+    persist = true,
+  ) => {
+    if (!ctx.workspace.setFilelists) {
+      throw new Error('Workspace service does not support updating filelists');
+    }
+    const res = await ctx.workspace.setFilelists(paths, { scope, persist });
+    await syncAll(false);
+    return res;
+  };
+
+  const promptImportFilelists = async (scope: WorkspaceFilelistScope = 'project'): Promise<void> => {
+    const hasPicker = ctx.command.listCommands().some((c) => c.id === 'workbench.pickFilelists');
+    if (hasPicker) {
+      const picked = await ctx.command.executeCommand<string[] | undefined>('workbench.pickFilelists', {
+        defaultPath: ctx.workspace.getActiveSnapshot()?.rootDir,
+        scope,
+      });
+      if (Array.isArray(picked) && picked.length > 0) {
+        await importFilelists(picked, scope, true);
+      }
+      return;
+    }
+    ctx.layout.openPanel({
+      id: 'vp-workspace-project',
+      title: 'Project',
+      component: 'workspace-project',
+      location: 'left',
+    });
+  };
+
+  const revealFileInTree = async (filePath: string): Promise<void> => {
+    const snap = ctx.workspace.getActiveSnapshot();
+    if (!snap || !filePath) return;
+    ctx.layout.openPanel({
+      id: 'vp-workspace-files',
+      title: 'Files',
+      component: 'workspace-files',
+      location: 'left',
+    });
+    const root = snap.rootDir.replace(/\/+$/, '');
+    const ancestors: string[] = [];
+    if (filePath.startsWith(`${root}/`)) {
+      const relParts = filePath.slice(root.length + 1).split('/');
+      let cur = root;
+      for (let i = 0; i < relParts.length - 1; i += 1) {
+        cur = `${cur}/${relParts[i]}`;
+        ancestors.push(cur);
+        if (!loadedDirs.has(cur) && ctx.workspace.listDir) {
+          try {
+            const listing = await ctx.workspace.listDir(cur);
+            loadedDirs.set(cur, listing.entries);
+          } catch {
+            // Stop descending if directory cannot be read.
+          }
+        }
+      }
+    }
+    rerenderFilesPanel();
+    revealPathInFilesContainer(filesContainer, filePath, ancestors);
+  };
+
+  const showFilesContextMenu = (
+    pos: { readonly x: number; readonly y: number },
+    row: FilesTreeFlatRow | undefined,
+  ): void => {
+    const menu = ctx.get('contextMenu');
+    if (!menu) return;
+    const snap = ctx.workspace.getActiveSnapshot();
+    const rootDir = snap?.rootDir ?? '';
+    const items: ContextMenuItem[] = [];
+
+    if (!rootDir) {
+      items.push({
+        label: 'Open Workspace Folder…',
+        shortcut: 'Ctrl+Shift+O',
+        action: () => void ctx.command.executeCommand('workbench.openFolder').catch(() => {}),
+      });
+      menu.show(pos, items);
+      return;
+    }
+
+    if (row?.kind === 'dir') {
+      const dirPath = row.node.path;
+      const dirName = row.node.name;
+      items.push(
+        {
+          label: 'New File…',
+          shortcut: 'Ctrl+N',
+          action: () =>
+            requestFilesInlinePrompt(filesContainer, {
+              mode: 'new-file',
+              targetPath: dirPath,
+              label: `New file in ${dirName}:`,
+              initialValue: 'untitled.sv',
+            }),
+        },
+        {
+          label: 'New Folder…',
+          shortcut: 'Ctrl+Shift+N',
+          action: () =>
+            requestFilesInlinePrompt(filesContainer, {
+              mode: 'new-folder',
+              targetPath: dirPath,
+              label: `New folder in ${dirName}:`,
+              initialValue: 'new_folder',
+            }),
+        },
+        { separator: true },
+        {
+          label: 'Rename…',
+          shortcut: 'F2',
+          action: () =>
+            requestFilesInlinePrompt(filesContainer, {
+              mode: 'rename',
+              targetPath: dirPath,
+              label: `Rename '${dirName}':`,
+              initialValue: dirName,
+            }),
+        },
+        {
+          label: 'Delete…',
+          shortcut: 'Del',
+          danger: true,
+          action: () =>
+            requestFilesInlinePrompt(filesContainer, {
+              mode: 'delete',
+              targetPath: dirPath,
+              label: `Delete folder '${dirName}' and all contents?`,
+            }),
+        },
+        { separator: true },
+        {
+          label: 'Copy Path',
+          action: () => copyTextToClipboard(dirPath),
+        },
+        {
+          label: 'Copy Relative Path',
+          action: () => copyTextToClipboard(toRelPath(rootDir, dirPath)),
+        },
+        { separator: true },
+        {
+          label: 'Refresh Folder',
+          shortcut: 'F5',
+          action: () => void refreshSingleDir(dirPath),
+        },
+        {
+          label: 'Collapse All',
+          action: () => collapseAllFilesInContainer(filesContainer),
+        },
+      );
+    } else if (row?.kind === 'file') {
+      const filePath = row.node.path;
+      const fileName = row.node.name;
+      const relPath = toRelPath(rootDir, filePath);
+      const isFl = isFilelistFileName(fileName);
+      const alreadyImported = Boolean(snap?.filelists.includes(filePath));
+
+      items.push({
+        label: 'Open in Editor',
+        action: () => void ctx.command.executeCommand('editor.openFile', filePath).catch(() => {}),
+      });
+
+      if (isFl) {
+        items.push({ separator: true }, { sectionHeader: 'Project Filelist' });
+        if (alreadyImported) {
+          items.push({
+            label: 'Remove from Project Filelists',
+            danger: true,
+            action: () => void removeFilelist(filePath, 'project', true).catch(() => {}),
+          });
+        } else {
+          items.push(
+            {
+              label: 'Import as Project Filelist',
+              action: () => void importFilelists([filePath], 'project', true).catch(() => {}),
+            },
+            {
+              label: `Import into Active Target (${snap?.targetName ?? 'default'})`,
+              action: () => void importFilelists([filePath], 'target', true).catch(() => {}),
+            },
+          );
+        }
+      }
+
+      items.push(
+        { separator: true },
+        {
+          label: 'Rename…',
+          shortcut: 'F2',
+          action: () =>
+            requestFilesInlinePrompt(filesContainer, {
+              mode: 'rename',
+              targetPath: filePath,
+              label: `Rename '${fileName}':`,
+              initialValue: fileName,
+            }),
+        },
+        {
+          label: 'Delete…',
+          shortcut: 'Del',
+          danger: true,
+          action: () =>
+            requestFilesInlinePrompt(filesContainer, {
+              mode: 'delete',
+              targetPath: filePath,
+              label: `Delete file '${fileName}' permanently?`,
+            }),
+        },
+        { separator: true },
+        {
+          label: 'Copy Path',
+          action: () => copyTextToClipboard(filePath),
+        },
+        {
+          label: 'Copy Relative Path',
+          action: () => copyTextToClipboard(relPath),
+        },
+        { separator: true },
+        { sectionHeader: 'Source Control' },
+        {
+          label: 'VCS Diff',
+          action: () => {
+            ctx.layout.openPanel({
+              id: 'vp-vcs-panel',
+              title: 'Source Control',
+              component: 'vcs-panel',
+              location: 'left',
+            });
+            void ctx.command.executeCommand('vcs.diff', relPath).catch(() => {});
+          },
+        },
+        {
+          label: 'VCS File History',
+          action: () => {
+            ctx.layout.openPanel({
+              id: 'vp-vcs-panel',
+              title: 'Source Control',
+              component: 'vcs-panel',
+              location: 'left',
+            });
+            void ctx.command.executeCommand('vcs.fileHistory', relPath).catch(() => {});
+          },
+        },
+        {
+          label: 'VCS Blame / Annotate',
+          action: () => {
+            ctx.layout.openPanel({
+              id: 'vp-vcs-panel',
+              title: 'Source Control',
+              component: 'vcs-panel',
+              location: 'left',
+            });
+            void ctx.command.executeCommand('vcs.blame', relPath).catch(() => {});
+          },
+        },
+        { separator: true },
+        {
+          label: 'Refresh',
+          shortcut: 'F5',
+          action: () => void ctx.command.executeCommand('workspace.reload'),
+        },
+        {
+          label: 'Collapse All',
+          action: () => collapseAllFilesInContainer(filesContainer),
+        },
+      );
+    } else if (row?.kind === 'external-file') {
+      const fullPath = row.item.fullPath;
+      items.push(
+        {
+          label: 'Open in Editor',
+          action: () => void ctx.command.executeCommand('editor.openFile', fullPath).catch(() => {}),
+        },
+        { separator: true },
+        {
+          label: 'Copy Path',
+          action: () => copyTextToClipboard(fullPath),
+        },
+      );
+    } else {
+      items.push(
+        {
+          label: 'New File in Workspace Root…',
+          shortcut: 'Ctrl+N',
+          action: () =>
+            requestFilesInlinePrompt(filesContainer, {
+              mode: 'new-file',
+              targetPath: rootDir,
+              label: 'New file in workspace root:',
+              initialValue: 'untitled.sv',
+            }),
+        },
+        {
+          label: 'New Folder in Workspace Root…',
+          shortcut: 'Ctrl+Shift+N',
+          action: () =>
+            requestFilesInlinePrompt(filesContainer, {
+              mode: 'new-folder',
+              targetPath: rootDir,
+              label: 'New folder in workspace root:',
+              initialValue: 'new_folder',
+            }),
+        },
+        { separator: true },
+        {
+          label: 'Import Filelist(s)…',
+          action: () => void promptImportFilelists('project'),
+        },
+        { separator: true },
+        {
+          label: 'Refresh',
+          shortcut: 'F5',
+          action: () => void ctx.command.executeCommand('workspace.reload'),
+        },
+        {
+          label: 'Collapse All',
+          action: () => collapseAllFilesInContainer(filesContainer),
+        },
+      );
+    }
+
+    menu.show(pos, items);
+  };
+
+  const showFilelistContextMenu = (
+    pos: { readonly x: number; readonly y: number },
+    filePath: string,
+    index: number,
+    total: number,
+    scope: WorkspaceFilelistScope,
+  ): void => {
+    const menu = ctx.get('contextMenu');
+    if (!menu) return;
+    const snap = ctx.workspace.getActiveSnapshot();
+    const list = snap?.filelists ?? [];
+    menu.show(pos, [
+      {
+        label: 'Open in Editor',
+        action: () => void ctx.command.executeCommand('editor.openFile', filePath).catch(() => {}),
+      },
+      {
+        label: 'Reveal in Files',
+        action: () => void revealFileInTree(filePath),
+      },
+      { separator: true },
+      {
+        label: 'Move Up',
+        disabled: index <= 0,
+        action: () => {
+          if (index <= 0) return;
+          const next = [...list];
+          [next[index - 1], next[index]] = [next[index]!, next[index - 1]!];
+          void setFilelists(next, scope, true).catch(() => {});
+        },
+      },
+      {
+        label: 'Move Down',
+        disabled: index >= total - 1,
+        action: () => {
+          if (index >= total - 1) return;
+          const next = [...list];
+          [next[index], next[index + 1]] = [next[index + 1]!, next[index]!];
+          void setFilelists(next, scope, true).catch(() => {});
+        },
+      },
+      {
+        label: 'Remove Filelist',
+        danger: true,
+        action: () => void removeFilelist(filePath, scope, true).catch(() => {}),
+      },
+      { separator: true },
+      {
+        label: 'Copy Path',
+        action: () => copyTextToClipboard(filePath),
+      },
+      {
+        label: 'Reload & Re-parse',
+        action: () => void ctx.command.executeCommand('workspace.reload'),
+      },
+    ]);
+  };
+
+  const rerenderFilesPanel = (): void => {
+    if (disposed || !filesContainer) return;
+    renderFilesPanel(filesContainer, computeFilesViewModel(), {
+      onOpenFile: (filePath) => {
+        void ctx.command.executeCommand('editor.openFile', filePath).catch(() => {});
+      },
+      onReload: () => {
+        void ctx.command.executeCommand('workspace.reload');
+      },
+      onExpandDir: (dirPath) => {
+        if (!loadedDirs.has(dirPath)) {
+          void refreshSingleDir(dirPath);
+        }
+      },
+      onCreateFile: createFileInDir,
+      onCreateFolder: createFolderInDir,
+      onRenamePath: renameEntry,
+      onDeletePath: deleteEntry,
+      onContextMenu: showFilesContextMenu,
+    });
+  };
+
+  const rerenderProjectPanel = async (): Promise<void> => {
+    if (disposed || !projectContainer) return;
+    const vm = await computeProjectViewModel();
+    if (disposed || !projectContainer) return;
+    renderProjectPanel(projectContainer, vm, {
+      onSwitchTarget: (targetName) => ctx.command.executeCommand('workspace.switchTarget', targetName),
+      onReload: () => {
+        void ctx.command.executeCommand('workspace.reload');
+      },
+      onResolveMissingVariables: (vars) => {
+        void ctx.command.executeCommand('workspace.resolveMissingVariables', vars);
+      },
+      onCheckHotReload: () => {
+        void checkHotReloadNow();
+      },
+      onToggleAutoHotReload: (enabled) => {
+        setAutoHotReload(enabled);
+      },
+      onOpenFolder: () => {
+        void ctx.command.executeCommand('workbench.openFolder').catch(() => {});
+      },
+      onPromptImportFilelists: (scope) => {
+        void promptImportFilelists(scope);
+      },
+      onImportFilelistPaths: async (paths, scope) => {
+        await importFilelists(paths, scope, true);
+      },
+      onRemoveFilelist: async (filePath, scope) => {
+        await removeFilelist(filePath, scope, true);
+      },
+      onSetFilelists: async (paths, scope) => {
+        await setFilelists(paths, scope, true);
+      },
+      onOpenFile: (filePath) => {
+        void ctx.command.executeCommand('editor.openFile', filePath).catch(() => {});
+      },
+      onFilelistContextMenu: showFilelistContextMenu,
+    });
+  };
+
+  const syncAll = async (clearLazyCache = false): Promise<void> => {
+    lastSyncedSnapshotId = ctx.workspace.getActiveSnapshot()?.snapshotId;
+    await Promise.all([refreshListing(clearLazyCache), refreshDiagnostics(), refreshWatchedAssets()]);
     if (!disposed) {
-      await rerenderPanels();
+      rerenderFilesPanel();
+      await rerenderProjectPanel();
     }
   };
 
@@ -219,10 +790,7 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
     id: 'workspace.open',
     title: 'Workspace: Open Folder',
     category: 'Workspace',
-    handler: async (
-      rootDir: unknown,
-      options?: unknown,
-    ) => {
+    handler: async (rootDir: unknown, options?: unknown) => {
       if (typeof rootDir !== 'string' || rootDir.trim().length === 0) {
         throw new Error('workspace.open requires a non-empty rootDir string');
       }
@@ -230,7 +798,9 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
         rootDir,
         options as { targetName?: string; variables?: Record<string, string> } | undefined,
       );
-      await syncAll();
+      if (lastSyncedSnapshotId !== res.snapshot.snapshotId) {
+        await syncAll(true);
+      }
       return res;
     },
   });
@@ -241,7 +811,7 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
     category: 'Workspace',
     handler: async () => {
       const snap = await ctx.workspace.reload();
-      await syncAll();
+      await syncAll(true);
       return snap;
     },
   });
@@ -255,7 +825,7 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
         throw new Error('workspace.switchTarget requires a targetName string');
       }
       const snap = await ctx.workspace.switchTarget(targetName);
-      await syncAll();
+      await syncAll(false);
       return snap;
     },
   });
@@ -269,8 +839,83 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
         throw new Error('workspace.resolveMissingVariables requires a Record<string, string>');
       }
       const snap = await ctx.workspace.updateVariables(vars as Record<string, string>);
-      await syncAll();
+      await syncAll(false);
       return snap;
+    },
+  });
+
+  ctx.command.registerCommand({
+    id: 'workspace.importFilelists',
+    title: 'Workspace: Import Filelist(s)',
+    category: 'Workspace',
+    handler: async (paths: unknown, options?: unknown) => {
+      if (!Array.isArray(paths) || paths.length === 0) {
+        const scope =
+          options && typeof options === 'object' && 'scope' in options && (options as { scope?: string }).scope === 'target'
+            ? 'target'
+            : 'project';
+        await promptImportFilelists(scope);
+        return ctx.workspace.getActiveSnapshot();
+      }
+      const strPaths = paths.filter((p): p is string => typeof p === 'string' && p.trim().length > 0);
+      const opts = (options && typeof options === 'object' ? options : {}) as {
+        scope?: WorkspaceFilelistScope;
+        persist?: boolean;
+      };
+      return importFilelists(strPaths, opts.scope ?? 'project', opts.persist ?? true);
+    },
+  });
+
+  ctx.command.registerCommand({
+    id: 'workspace.removeFilelist',
+    title: 'Workspace: Remove Filelist',
+    category: 'Workspace',
+    handler: async (filePath: unknown, options?: unknown) => {
+      if (typeof filePath !== 'string' || !filePath.trim()) {
+        throw new Error('workspace.removeFilelist requires a file path string');
+      }
+      const opts = (options && typeof options === 'object' ? options : {}) as {
+        scope?: WorkspaceFilelistScope;
+        persist?: boolean;
+      };
+      return removeFilelist(filePath, opts.scope ?? 'project', opts.persist ?? true);
+    },
+  });
+
+  ctx.command.registerCommand({
+    id: 'workspace.setFilelists',
+    title: 'Workspace: Set Ordered Filelists',
+    category: 'Workspace',
+    handler: async (paths: unknown, options?: unknown) => {
+      if (!Array.isArray(paths)) {
+        throw new Error('workspace.setFilelists requires a string[]');
+      }
+      const strPaths = paths.filter((p): p is string => typeof p === 'string' && p.trim().length > 0);
+      const opts = (options && typeof options === 'object' ? options : {}) as {
+        scope?: WorkspaceFilelistScope;
+        persist?: boolean;
+      };
+      return setFilelists(strPaths, opts.scope ?? 'project', opts.persist ?? true);
+    },
+  });
+
+  ctx.command.registerCommand({
+    id: 'workspace.revealFile',
+    title: 'Workspace: Reveal File in Files Explorer',
+    category: 'Workspace',
+    handler: async (filePath: unknown) => {
+      if (typeof filePath === 'string' && filePath.trim()) {
+        await revealFileInTree(filePath);
+      }
+    },
+  });
+
+  ctx.command.registerCommand({
+    id: 'workspace.collapseAll',
+    title: 'Workspace: Collapse All Folders in Files Explorer',
+    category: 'Workspace',
+    handler: () => {
+      collapseAllFilesInContainer(filesContainer);
     },
   });
 
@@ -279,7 +924,7 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
     title: 'Workspace: Get Files Tree ViewModel',
     category: 'Workspace',
     handler: async () => {
-      await Promise.all([refreshListing(), refreshDiagnostics()]);
+      await Promise.all([refreshListing(false), refreshDiagnostics()]);
       return computeFilesViewModel();
     },
   });
@@ -325,15 +970,16 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
   // Panel components (auto-disposed on unmount).
   ctx.layout.registerPanelComponent('workspace-files', (el) => {
     filesContainer = el;
-    void rerenderPanels();
+    rerenderFilesPanel();
     return () => {
+      disposeFilesScaffold(el);
       if (filesContainer === el) filesContainer = undefined;
     };
   });
 
   ctx.layout.registerPanelComponent('workspace-project', (el) => {
     projectContainer = el;
-    void rerenderPanels();
+    void rerenderProjectPanel();
     return () => {
       if (projectContainer === el) projectContainer = undefined;
     };
@@ -355,26 +1001,43 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
   }
 
   // Reactive subscriptions to neutral bus events (auto-unsubscribed on unmount).
-  ctx.on('workspace/snapshotChanged', (_snapshot: TargetSnapshot) => {
-    void syncAll();
+  ctx.on('workspace/snapshotChanged', (snapshot: TargetSnapshot) => {
+    const rootChanged = lastListingRootDir !== snapshot.rootDir;
+    void syncAll(rootChanged);
   });
 
   ctx.on('workspace/assetsReloaded', (ev) => {
     lastHotReloadChanges = ev.changedAssets;
-    void refreshWatchedAssets().then(() => rerenderPanels());
+    void refreshWatchedAssets().then(() => rerenderProjectPanel());
   });
 
   ctx.on('analysis/revisionChanged', () => {
-    void refreshDiagnostics().then(() => rerenderPanels());
+    void refreshDiagnostics().then(() => rerenderFilesPanel());
+  });
+
+  ctx.on('vcs/statusChanged', (ev) => {
+    const next = new Map<string, string>();
+    const root = ev.workingTree?.replace(/\/+$/, '');
+    if (root && ev.changedPaths) {
+      if (ev.changedPaths instanceof Map) {
+        for (const [rel, code] of ev.changedPaths) {
+          next.set(`${root}/${rel}`, code);
+        }
+      } else {
+        for (const [rel, code] of Object.entries(ev.changedPaths)) {
+          next.set(`${root}/${rel}`, code);
+        }
+      }
+    }
+    vcsByAbsPath = next;
+    rerenderFilesPanel();
   });
 
   if (config.autoHotReloadIntervalMs && config.autoHotReloadIntervalMs > 0) {
     setAutoHotReload(true, config.autoHotReloadIntervalMs);
   }
 
-  // Synchronize any already-open workspace and active diagnostics immediately upon activation
-  // (e.g. when the plugin mounts or reactivates after the host already loaded a workspace).
-  void syncAll();
+  void syncAll(false);
 }
 
 const WorkspacePlugin = { name, inject, apply };

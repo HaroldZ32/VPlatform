@@ -29,6 +29,24 @@ pub enum WriteOp {
     GitBranchCreate,
     GitBranchSwitch,
     GitBranchDelete,
+    GitBranchRename,
+    GitTagCreate,
+    GitTagDelete,
+    GitCheckout,
+    GitRemoteAdd,
+    GitRemoteRemove,
+    GitRemoteSetUrl,
+    GitSetUpstream,
+    GitMerge,
+    GitRebase,
+    GitCherryPick,
+    GitRevert,
+    GitContinue,
+    GitAbort,
+    GitStashSave,
+    GitStashPop,
+    GitStashApply,
+    GitStashDrop,
     GitReset,
     GitClean,
     SvnAdd,
@@ -36,6 +54,10 @@ pub enum WriteOp {
     SvnUpdate,
     SvnRevert,
     SvnRemove,
+    SvnCleanup,
+    SvnResolve,
+    SvnLock,
+    SvnUnlock,
 }
 
 impl WriteOp {
@@ -52,13 +74,35 @@ impl WriteOp {
             | Self::GitBranchCreate
             | Self::GitBranchSwitch
             | Self::GitBranchDelete
+            | Self::GitBranchRename
+            | Self::GitTagCreate
+            | Self::GitTagDelete
+            | Self::GitCheckout
+            | Self::GitRemoteAdd
+            | Self::GitRemoteRemove
+            | Self::GitRemoteSetUrl
+            | Self::GitSetUpstream
+            | Self::GitMerge
+            | Self::GitRebase
+            | Self::GitCherryPick
+            | Self::GitRevert
+            | Self::GitContinue
+            | Self::GitAbort
+            | Self::GitStashSave
+            | Self::GitStashPop
+            | Self::GitStashApply
+            | Self::GitStashDrop
             | Self::GitReset
             | Self::GitClean => Backend::Git,
             Self::SvnAdd
             | Self::SvnCommit
             | Self::SvnUpdate
             | Self::SvnRevert
-            | Self::SvnRemove => Backend::Svn,
+            | Self::SvnRemove
+            | Self::SvnCleanup
+            | Self::SvnResolve
+            | Self::SvnLock
+            | Self::SvnUnlock => Backend::Svn,
         }
     }
 
@@ -67,18 +111,36 @@ impl WriteOp {
         match self {
             Self::GitStage => "add",
             Self::GitUnstage | Self::GitReset => "reset",
-            Self::GitDiscard | Self::GitBranchSwitch => "checkout",
+            Self::GitDiscard | Self::GitBranchSwitch | Self::GitCheckout => "checkout",
             Self::GitCommit => "commit",
             Self::GitFetch => "fetch",
             Self::GitPull => "pull",
             Self::GitPush => "push",
-            Self::GitBranchCreate | Self::GitBranchDelete => "branch",
+            Self::GitBranchCreate
+            | Self::GitBranchDelete
+            | Self::GitBranchRename
+            | Self::GitSetUpstream => "branch",
+            Self::GitTagCreate | Self::GitTagDelete => "tag",
+            Self::GitRemoteAdd | Self::GitRemoteRemove | Self::GitRemoteSetUrl => "remote",
+            Self::GitMerge => "merge",
+            Self::GitRebase => "rebase",
+            Self::GitCherryPick => "cherry-pick",
+            Self::GitRevert => "revert",
+            Self::GitContinue => "continue",
+            Self::GitAbort => "abort",
+            Self::GitStashSave | Self::GitStashPop | Self::GitStashApply | Self::GitStashDrop => {
+                "stash"
+            }
             Self::GitClean => "clean",
             Self::SvnAdd => "add",
             Self::SvnCommit => "commit",
             Self::SvnUpdate => "update",
             Self::SvnRevert => "revert",
             Self::SvnRemove => "remove",
+            Self::SvnCleanup => "cleanup",
+            Self::SvnResolve => "resolve",
+            Self::SvnLock => "lock",
+            Self::SvnUnlock => "unlock",
         }
     }
 
@@ -93,6 +155,9 @@ impl WriteOp {
                 | Self::SvnAdd
                 | Self::SvnRevert
                 | Self::SvnRemove
+                | Self::SvnResolve
+                | Self::SvnLock
+                | Self::SvnUnlock
         )
     }
 
@@ -113,6 +178,10 @@ impl WriteOp {
             self,
             Self::GitDiscard
                 | Self::GitBranchDelete
+                | Self::GitTagDelete
+                | Self::GitRemoteRemove
+                | Self::GitStashDrop
+                | Self::GitAbort
                 | Self::GitReset
                 | Self::GitClean
                 | Self::SvnRevert
@@ -125,6 +194,10 @@ impl WriteOp {
         match self {
             Self::GitDiscard => "Discard uncommitted local modifications permanently?",
             Self::GitBranchDelete => "Delete Git branch permanently?",
+            Self::GitTagDelete => "Delete Git tag permanently?",
+            Self::GitRemoteRemove => "Remove Git remote configuration?",
+            Self::GitStashDrop => "Drop Git stash entry permanently?",
+            Self::GitAbort => "Abort in-progress Git operation and discard conflict edits?",
             Self::GitReset => "Reset Git HEAD / index?",
             Self::GitClean => "Delete untracked files permanently?",
             Self::SvnRevert => "Revert local Subversion modifications permanently?",
@@ -135,22 +208,55 @@ impl WriteOp {
 }
 
 pub const GIT_WRITE_ALLOWED: &[&str] = &[
-    "add", "reset", "checkout", "commit", "fetch", "pull", "push", "branch", "clean",
+    "add",
+    "reset",
+    "checkout",
+    "commit",
+    "fetch",
+    "pull",
+    "push",
+    "branch",
+    "clean",
+    "tag",
+    "merge",
+    "rebase",
+    "cherry-pick",
+    "revert",
 ];
-pub const SVN_WRITE_ALLOWED: &[&str] = &["add", "commit", "update", "revert", "remove"];
+pub const SVN_WRITE_ALLOWED: &[&str] = &[
+    "add", "commit", "update", "revert", "remove", "cleanup", "resolve", "lock", "unlock",
+];
 
 #[must_use]
 pub fn is_write_allowed(program: &str, args: &[String]) -> bool {
-    let table = match program {
-        "git" => GIT_WRITE_ALLOWED,
-        "svn" => SVN_WRITE_ALLOWED,
-        _ => return false,
-    };
     let Some(idx) = subcommand_index(args) else {
         return false;
     };
-    args.get(idx)
-        .is_some_and(|sub| table.contains(&sub.as_str()))
+    let Some(sub) = args.get(idx).map(String::as_str) else {
+        return false;
+    };
+    match program {
+        "git" => {
+            if GIT_WRITE_ALLOWED.contains(&sub) {
+                return true;
+            }
+            if sub == "remote" {
+                return matches!(
+                    args.get(idx + 1).map(String::as_str),
+                    Some("add" | "remove" | "set-url")
+                );
+            }
+            if sub == "stash" {
+                return matches!(
+                    args.get(idx + 1).map(String::as_str),
+                    Some("push" | "save" | "pop" | "apply" | "drop")
+                );
+            }
+            false
+        }
+        "svn" => SVN_WRITE_ALLOWED.contains(&sub),
+        _ => false,
+    }
 }
 
 pub fn ensure_write_allowed(program: &str, args: &[String]) -> Result<(), String> {
@@ -332,7 +438,7 @@ impl WriteRequest {
         let takes_paths = self.op.requires_paths()
             || matches!(
                 self.op,
-                WriteOp::GitCommit | WriteOp::SvnCommit | WriteOp::SvnUpdate
+                WriteOp::GitCommit | WriteOp::SvnCommit | WriteOp::SvnUpdate | WriteOp::SvnCleanup
             );
         if self.op.requires_paths() && self.paths.is_empty() {
             return Err(WriteError::Invalid(format!(
@@ -415,7 +521,9 @@ impl WriteRequest {
             }
         }
 
-        args.push(self.op.subcommand().to_string());
+        if !matches!(self.op, WriteOp::GitContinue | WriteOp::GitAbort) {
+            args.push(self.op.subcommand().to_string());
+        }
         match self.op {
             WriteOp::GitStage | WriteOp::GitDiscard => {
                 args.push("--".to_string());
@@ -493,12 +601,13 @@ impl WriteRequest {
                     args.push(start.to_string());
                 }
             }
-            WriteOp::GitBranchSwitch => {
+            WriteOp::GitBranchSwitch | WriteOp::GitCheckout => {
                 let name = self
                     .name
                     .as_deref()
-                    .ok_or_else(|| WriteError::Invalid("branch name required".to_string()))?;
-                validate_ref(name, "branch").map_err(WriteError::Invalid)?;
+                    .or(self.target.as_deref())
+                    .ok_or_else(|| WriteError::Invalid("ref name required".to_string()))?;
+                validate_ref(name, "ref").map_err(WriteError::Invalid)?;
                 args.push(name.to_string());
                 // Trailing `--` disambiguates `<branch>` as a tree-ish ref (Git 1.5+ / CentOS 7
                 // compatible) so Git never falls back to `git checkout <file>` and silently
@@ -513,6 +622,157 @@ impl WriteRequest {
                 validate_ref(name, "branch").map_err(WriteError::Invalid)?;
                 args.push("-d".to_string());
                 args.push(name.to_string());
+            }
+            WriteOp::GitBranchRename => {
+                let old_name = self.name.as_deref().ok_or_else(|| {
+                    WriteError::Invalid("existing branch name required".to_string())
+                })?;
+                let new_name = self
+                    .target
+                    .as_deref()
+                    .ok_or_else(|| WriteError::Invalid("new branch name required".to_string()))?;
+                validate_ref(old_name, "branch").map_err(WriteError::Invalid)?;
+                validate_ref(new_name, "new branch").map_err(WriteError::Invalid)?;
+                args.push("-m".to_string());
+                args.push(old_name.to_string());
+                args.push(new_name.to_string());
+            }
+            WriteOp::GitTagCreate => {
+                let name = self
+                    .name
+                    .as_deref()
+                    .ok_or_else(|| WriteError::Invalid("tag name required".to_string()))?;
+                validate_ref(name, "tag").map_err(WriteError::Invalid)?;
+                args.push(name.to_string());
+                if let Some(target) = self.target.as_deref().filter(|s| !s.trim().is_empty()) {
+                    validate_ref(target, "target").map_err(WriteError::Invalid)?;
+                    args.push(target.to_string());
+                }
+            }
+            WriteOp::GitTagDelete => {
+                let name = self
+                    .name
+                    .as_deref()
+                    .ok_or_else(|| WriteError::Invalid("tag name required".to_string()))?;
+                validate_ref(name, "tag").map_err(WriteError::Invalid)?;
+                args.push("-d".to_string());
+                args.push(name.to_string());
+            }
+            WriteOp::GitRemoteAdd | WriteOp::GitRemoteSetUrl => {
+                let name = self
+                    .name
+                    .as_deref()
+                    .ok_or_else(|| WriteError::Invalid("remote name required".to_string()))?;
+                let url = self
+                    .target
+                    .as_deref()
+                    .ok_or_else(|| WriteError::Invalid("remote URL required".to_string()))?;
+                validate_ref(name, "remote").map_err(WriteError::Invalid)?;
+                validate_ref(url, "remote URL").map_err(WriteError::Invalid)?;
+                args.push(if self.op == WriteOp::GitRemoteAdd {
+                    "add".to_string()
+                } else {
+                    "set-url".to_string()
+                });
+                args.push(name.to_string());
+                args.push(url.to_string());
+            }
+            WriteOp::GitRemoteRemove => {
+                let name = self
+                    .name
+                    .as_deref()
+                    .ok_or_else(|| WriteError::Invalid("remote name required".to_string()))?;
+                validate_ref(name, "remote").map_err(WriteError::Invalid)?;
+                args.push("remove".to_string());
+                args.push(name.to_string());
+            }
+            WriteOp::GitSetUpstream => {
+                let upstream = self
+                    .target
+                    .as_deref()
+                    .ok_or_else(|| WriteError::Invalid("upstream ref required".to_string()))?;
+                validate_ref(upstream, "upstream").map_err(WriteError::Invalid)?;
+                args.push(format!("--set-upstream-to={upstream}"));
+                if let Some(branch) = self.name.as_deref().filter(|s| !s.trim().is_empty()) {
+                    validate_ref(branch, "branch").map_err(WriteError::Invalid)?;
+                    args.push(branch.to_string());
+                }
+            }
+            WriteOp::GitMerge | WriteOp::GitRebase | WriteOp::GitCherryPick => {
+                let target = self
+                    .target
+                    .as_deref()
+                    .or(self.name.as_deref())
+                    .ok_or_else(|| WriteError::Invalid("target ref required".to_string()))?;
+                validate_ref(target, "target").map_err(WriteError::Invalid)?;
+                args.push(target.to_string());
+            }
+            WriteOp::GitRevert => {
+                let target = self
+                    .target
+                    .as_deref()
+                    .or(self.name.as_deref())
+                    .ok_or_else(|| WriteError::Invalid("commit ref required".to_string()))?;
+                validate_ref(target, "commit").map_err(WriteError::Invalid)?;
+                args.push("--no-edit".to_string());
+                args.push(target.to_string());
+            }
+            WriteOp::GitContinue => {
+                let op_kind = self.target.as_deref().unwrap_or("merge");
+                match op_kind {
+                    "merge" => {
+                        args.push("commit".to_string());
+                        args.push("--no-edit".to_string());
+                    }
+                    "rebase" | "cherry-pick" | "revert" => {
+                        args.push(op_kind.to_string());
+                        args.push("--continue".to_string());
+                    }
+                    other => {
+                        return Err(WriteError::Invalid(format!(
+                            "unsupported continue operation '{other}'"
+                        )));
+                    }
+                }
+            }
+            WriteOp::GitAbort => {
+                let op_kind = self.target.as_deref().unwrap_or("merge");
+                match op_kind {
+                    "merge" | "rebase" | "cherry-pick" | "revert" => {
+                        args.push(op_kind.to_string());
+                        args.push("--abort".to_string());
+                    }
+                    other => {
+                        return Err(WriteError::Invalid(format!(
+                            "unsupported abort operation '{other}'"
+                        )));
+                    }
+                }
+            }
+            WriteOp::GitStashSave => {
+                args.push("push".to_string());
+                if let Some(msg) = self
+                    .message
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    args.push("-m".to_string());
+                    args.push(msg.to_string());
+                }
+            }
+            WriteOp::GitStashPop | WriteOp::GitStashApply | WriteOp::GitStashDrop => {
+                let sub = match self.op {
+                    WriteOp::GitStashPop => "pop",
+                    WriteOp::GitStashApply => "apply",
+                    WriteOp::GitStashDrop => "drop",
+                    _ => unreachable!(),
+                };
+                args.push(sub.to_string());
+                if let Some(stash_ref) = self.target.as_deref().filter(|s| !s.trim().is_empty()) {
+                    validate_ref(stash_ref, "stash ref").map_err(WriteError::Invalid)?;
+                    args.push(stash_ref.to_string());
+                }
             }
             WriteOp::GitReset => {
                 let mode = self.mode.as_deref().unwrap_or("mixed").trim();
@@ -553,7 +813,36 @@ impl WriteRequest {
                 args.push("--no-auth-cache".to_string());
                 args.extend(self.paths.iter().cloned());
             }
-            WriteOp::SvnRevert | WriteOp::SvnRemove => {
+            WriteOp::SvnRevert | WriteOp::SvnRemove | WriteOp::SvnCleanup => {
+                args.push("--non-interactive".to_string());
+                args.extend(self.paths.iter().cloned());
+            }
+            WriteOp::SvnResolve => {
+                let accept = self.mode.as_deref().unwrap_or("working").trim();
+                if !matches!(accept, "working" | "mine-full" | "theirs-full" | "base") {
+                    return Err(WriteError::Invalid(
+                        "svn resolve mode must be working, mine-full, theirs-full, or base"
+                            .to_string(),
+                    ));
+                }
+                args.push("--non-interactive".to_string());
+                args.push(format!("--accept={accept}"));
+                args.extend(self.paths.iter().cloned());
+            }
+            WriteOp::SvnLock => {
+                args.push("--non-interactive".to_string());
+                if let Some(msg) = self
+                    .message
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    args.push("-m".to_string());
+                    args.push(msg.to_string());
+                }
+                args.extend(self.paths.iter().cloned());
+            }
+            WriteOp::SvnUnlock => {
                 args.push("--non-interactive".to_string());
                 args.extend(self.paths.iter().cloned());
             }

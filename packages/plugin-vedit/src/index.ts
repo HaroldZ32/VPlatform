@@ -3,6 +3,7 @@ import {
   createSourceSpan1Based,
   toLspRange,
   toOneBasedSpan,
+  type ContextMenuItem,
   type Dispose,
   type EditorDecorationSpec,
   type EditorDocumentState,
@@ -22,8 +23,13 @@ import {
 } from './languageDetect.js';
 import {
   cancelFallbackInlineCompletion,
+  getFallbackEditorCursor,
+  insertSnippetInFallbackEditor,
+  performFallbackEditorEditAction,
   renderFallbackEditorPanel,
+  scrollFallbackEditorToPosition,
   triggerFallbackInlineCompletion,
+  type EditorContextMenuInfo,
   type MonacoRuntimeAdapter,
 } from './renderer.js';
 
@@ -695,8 +701,328 @@ export class VEditEditorService extends Service implements EditorService {
         onGotoDefinition: (pos) => {
           void this.ctx.get('command')?.executeCommand('editor.gotoDefinition', pos);
         },
+        onFindReferences: (pos) => {
+          void this.ctx.get('command')?.executeCommand('editor.findReferences', pos);
+        },
+        onNavigateDiagnostic: (forward) => {
+          this.navigateDiagnostic(forward);
+        },
+        onEditorContextMenu: (pos, info) => {
+          this.showEditorContextMenu(pos, info);
+        },
+        onTabContextMenu: (pos, doc, idx, total) => {
+          this.showTabContextMenu(pos, doc, idx, total);
+        },
       },
     );
+  }
+
+  private copyToClipboard(text: string): void {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(text).catch(() => {});
+    }
+  }
+
+  private relativeToWorkspace(fullPath: string): string {
+    const root = this.ctx.get('workspace')?.getActiveSnapshot()?.rootDir;
+    if (!root) return fullPath;
+    const prefix = root.endsWith('/') ? root : `${root}/`;
+    return fullPath.startsWith(prefix) ? fullPath.slice(prefix.length) : fullPath;
+  }
+
+  private navigateDiagnostic(forward: boolean): boolean {
+    const doc = this.activeUri ? this.docs.get(this.activeUri) : undefined;
+    if (!doc) return false;
+    const diags = [...this.getDiagnosticsForUri(doc.uri)].sort((a, b) =>
+      a.range.start.line !== b.range.start.line
+        ? a.range.start.line - b.range.start.line
+        : a.range.start.character - b.range.start.character,
+    );
+    if (diags.length === 0) return false;
+    const cursor = getFallbackEditorCursor(this.container) ??
+      doc.activeRange?.start ?? { line: 0, character: 0 };
+    let target = diags[0]!;
+    if (forward) {
+      target =
+        diags.find(
+          (d) =>
+            d.range.start.line > cursor.line ||
+            (d.range.start.line === cursor.line && d.range.start.character > cursor.character),
+        ) ?? diags[0]!;
+    } else {
+      const reversed = [...diags].reverse();
+      target =
+        reversed.find(
+          (d) =>
+            d.range.start.line < cursor.line ||
+            (d.range.start.line === cursor.line && d.range.start.character < cursor.character),
+        ) ?? diags[diags.length - 1]!;
+    }
+    doc.activeRange = {
+      __coordBrand: 'lsp-0based-utf16',
+      uri: doc.uri,
+      start: target.range.start,
+      end: target.range.end,
+    };
+    scrollFallbackEditorToPosition(this.container, target.range.start.line, target.range.start.character);
+    this.rerender();
+    return true;
+  }
+
+  private showEditorContextMenu(
+    pos: { readonly x: number; readonly y: number },
+    info: EditorContextMenuInfo,
+  ): void {
+    const menu = this.ctx.get('contextMenu');
+    if (!menu) return;
+    const doc = this.activeUri ? this.docs.get(this.activeUri) : undefined;
+    if (!doc) return;
+
+    const lspServer = this.ctx.get('lsp')?.getActiveServer(doc.languageId);
+    const hasLsp = Boolean(lspServer);
+    const lspDisabledTip = hasLsp
+      ? undefined
+      : `No language server active for '${doc.languageId}'`;
+    const diags = this.getDiagnosticsForUri(doc.uri);
+    const hasDiags = diags.length > 0;
+    const cursorPos = { line: info.line, character: info.character };
+    const searchToken = info.wordAtCursor;
+    const relPath = this.relativeToWorkspace(doc.path);
+
+    const items: ContextMenuItem[] = [
+      {
+        label: 'Undo',
+        shortcut: 'Ctrl+Z',
+        action: () => performFallbackEditorEditAction(this.container, 'undo'),
+      },
+      {
+        label: 'Redo',
+        shortcut: 'Ctrl+Y',
+        action: () => performFallbackEditorEditAction(this.container, 'redo'),
+      },
+      { separator: true },
+      {
+        label: 'Cut',
+        shortcut: 'Ctrl+X',
+        disabled: !info.hasSelection,
+        action: () => performFallbackEditorEditAction(this.container, 'cut'),
+      },
+      {
+        label: 'Copy',
+        shortcut: 'Ctrl+C',
+        disabled: !info.hasSelection,
+        action: () => performFallbackEditorEditAction(this.container, 'copy'),
+      },
+      {
+        label: 'Paste',
+        shortcut: 'Ctrl+V',
+        action: () => performFallbackEditorEditAction(this.container, 'paste'),
+      },
+      {
+        label: 'Select All',
+        shortcut: 'Ctrl+A',
+        action: () => performFallbackEditorEditAction(this.container, 'selectAll'),
+      },
+      {
+        label: 'Find in File…',
+        shortcut: 'Ctrl+F',
+        action: () => performFallbackEditorEditAction(this.container, 'find'),
+      },
+      { separator: true },
+      { sectionHeader: 'Language Server' },
+      {
+        label: 'Go to Definition',
+        shortcut: 'F12',
+        disabled: !hasLsp,
+        tooltip: lspDisabledTip,
+        action: () => void this.ctx.get('command')?.executeCommand('editor.gotoDefinition', cursorPos),
+      },
+      {
+        label: 'Find References',
+        shortcut: 'Shift+F12',
+        disabled: !hasLsp,
+        tooltip: lspDisabledTip,
+        action: () => void this.ctx.get('command')?.executeCommand('editor.findReferences', cursorPos),
+      },
+      {
+        label: 'Format Document',
+        shortcut: 'Shift+Alt+F',
+        disabled: !hasLsp,
+        tooltip: lspDisabledTip,
+        action: () => void this.ctx.get('command')?.executeCommand('editor.format'),
+      },
+      {
+        label: 'Show Hover',
+        disabled: !hasLsp,
+        tooltip: lspDisabledTip,
+        action: () => void this.ctx.get('command')?.executeCommand('editor.hover', cursorPos),
+      },
+      {
+        label: 'Trigger Inline Completion',
+        shortcut: 'Alt+\\',
+        action: () => void this.triggerInlineCompletion(),
+      },
+      { separator: true },
+      { sectionHeader: 'Project' },
+      {
+        label: searchToken ? `Search '${searchToken}' in Workspace` : 'Search in Workspace…',
+        shortcut: 'Ctrl+Shift+F',
+        action: () => {
+          this.ctx.get('layout')?.openPanel({
+            id: 'vp-search-panel',
+            title: 'Search',
+            component: 'search-panel',
+            location: 'left',
+          });
+          if (searchToken) {
+            void this.ctx.get('command')?.executeCommand('search.query', searchToken).catch(() => {});
+          }
+        },
+      },
+      {
+        label: 'Jump to Upstream Generated Source',
+        action: () => void this.ctx.get('command')?.executeCommand('editor.jumpToUpstreamSource'),
+      },
+      {
+        label: 'Reveal in Files Explorer',
+        action: () => void this.ctx.get('command')?.executeCommand('workspace.revealFile', doc.path).catch(() => {}),
+      },
+      {
+        label: 'Show Line Blame (VCS)',
+        action: () => {
+          this.ctx.get('layout')?.openPanel({
+            id: 'vp-vcs-panel',
+            title: 'Source Control',
+            component: 'vcs-panel',
+            location: 'left',
+          });
+          void this.ctx.get('command')?.executeCommand('vcs.blame', relPath).catch(() => {});
+        },
+      },
+      { separator: true },
+      { sectionHeader: 'Diagnostics' },
+      {
+        label: 'Next Diagnostic',
+        shortcut: 'F8',
+        disabled: !hasDiags,
+        tooltip: hasDiags ? undefined : 'No diagnostics in this file',
+        action: () => void this.navigateDiagnostic(true),
+      },
+      {
+        label: 'Previous Diagnostic',
+        shortcut: 'Shift+F8',
+        disabled: !hasDiags,
+        tooltip: hasDiags ? undefined : 'No diagnostics in this file',
+        action: () => void this.navigateDiagnostic(false),
+      },
+      { separator: true },
+      {
+        label: 'Insert HDL Snippet',
+        submenu: [
+          {
+            label: 'Module skeleton',
+            action: () =>
+              insertSnippetInFallbackEditor(
+                this.container,
+                'module new_module (\n  input  logic clk,\n  input  logic rst_n\n);\n\nendmodule\n',
+              ),
+          },
+          {
+            label: 'always_ff block',
+            action: () =>
+              insertSnippetInFallbackEditor(
+                this.container,
+                'always_ff @(posedge clk or negedge rst_n) begin\n  if (!rst_n) begin\n    \n  end else begin\n    \n  end\nend\n',
+              ),
+          },
+          {
+            label: 'case statement',
+            action: () =>
+              insertSnippetInFallbackEditor(
+                this.container,
+                'always_comb begin\n  case (sel)\n    default: ;\n  endcase\nend\n',
+              ),
+          },
+        ],
+      },
+    ];
+
+    menu.show(pos, items);
+  }
+
+  private showTabContextMenu(
+    pos: { readonly x: number; readonly y: number },
+    doc: EditorDocumentState,
+    index: number,
+    total: number,
+  ): void {
+    const menu = this.ctx.get('contextMenu');
+    if (!menu) return;
+    const openUris = Array.from(this.docs.keys());
+
+    menu.show(pos, [
+      {
+        label: 'Close',
+        action: () => this.closeDocument(doc.uri),
+      },
+      {
+        label: 'Close Others',
+        disabled: total <= 1,
+        action: () => {
+          for (const u of openUris) {
+            if (u !== doc.uri) this.closeDocument(u);
+          }
+        },
+      },
+      {
+        label: 'Close to the Left',
+        disabled: index <= 0,
+        action: () => {
+          for (const u of openUris.slice(0, index)) {
+            this.closeDocument(u);
+          }
+        },
+      },
+      {
+        label: 'Close to the Right',
+        disabled: index + 1 >= total,
+        action: () => {
+          for (const u of openUris.slice(index + 1)) {
+            this.closeDocument(u);
+          }
+        },
+      },
+      {
+        label: 'Close All',
+        action: () => {
+          for (const u of openUris) {
+            this.closeDocument(u);
+          }
+        },
+      },
+      { separator: true },
+      {
+        label: 'Save',
+        shortcut: 'Ctrl+S',
+        disabled: !doc.isDirty,
+        action: () => void this.saveDocument(doc.uri).catch((e: unknown) => this.showSaveError(e)),
+      },
+      {
+        label: 'Copy Path',
+        disabled: !doc.path,
+        action: () => this.copyToClipboard(doc.path),
+      },
+      {
+        label: 'Copy Relative Path',
+        disabled: !doc.path,
+        action: () => this.copyToClipboard(this.relativeToWorkspace(doc.path)),
+      },
+      {
+        label: 'Reveal in Files Explorer',
+        disabled: !doc.path,
+        action: () => void this.ctx.get('command')?.executeCommand('workspace.revealFile', doc.path).catch(() => {}),
+      },
+    ]);
   }
 
   private focusEditorPanel(): void {
@@ -772,6 +1098,87 @@ export class VEditEditorService extends Service implements EditorService {
         const target = typeof uri === 'string' ? uri : this.activeUri;
         if (target) this.closeDocument(target);
       },
+    });
+
+    command.registerCommand({
+      id: 'editor.closeOthers',
+      title: 'Editor: Close Other Documents',
+      category: 'Editor',
+      handler: (keepUri?: unknown) => {
+        const target = typeof keepUri === 'string' ? normalizeUri(keepUri) : this.activeUri;
+        for (const u of Array.from(this.docs.keys())) {
+          if (u !== target) this.closeDocument(u);
+        }
+      },
+    });
+
+    command.registerCommand({
+      id: 'editor.closeAll',
+      title: 'Editor: Close All Documents',
+      category: 'Editor',
+      handler: () => {
+        for (const u of Array.from(this.docs.keys())) {
+          this.closeDocument(u);
+        }
+      },
+    });
+
+    command.registerCommand({
+      id: 'editor.findReferences',
+      title: 'Editor: Find References',
+      category: 'Editor',
+      keybinding: 'Shift+F12',
+      handler: async (pos?: unknown) => {
+        const doc = this.activeUri ? this.docs.get(this.activeUri) : undefined;
+        if (!doc) return undefined;
+        this.flushPendingDidChange(doc);
+        const position =
+          (pos as { line: number; character: number } | undefined) ??
+          getFallbackEditorCursor(this.container) ??
+          doc.activeRange?.start ?? { line: 0, character: 0 };
+        const result = await ctx.get('lsp')?.request(doc.languageId, 'textDocument/references', {
+          textDocument: { uri: doc.uri },
+          position,
+          context: { includeDeclaration: true },
+        });
+        if (Array.isArray(result) && result.length === 1) {
+          const loc = result[0] as {
+            uri?: string;
+            range?: {
+              start: { line: number; character: number };
+              end: { line: number; character: number };
+            };
+          };
+          if (loc?.uri && loc.range?.start) {
+            await this.openSpan(
+              {
+                __coordBrand: 'lsp-0based-utf16',
+                uri: loc.uri,
+                start: loc.range.start,
+                end: loc.range.end,
+              },
+              { focus: true, highlight: true },
+            ).catch(() => {});
+          }
+        }
+        return result;
+      },
+    });
+
+    command.registerCommand({
+      id: 'editor.nextDiagnostic',
+      title: 'Editor: Next Diagnostic in File',
+      category: 'Editor',
+      keybinding: 'F8',
+      handler: () => this.navigateDiagnostic(true),
+    });
+
+    command.registerCommand({
+      id: 'editor.previousDiagnostic',
+      title: 'Editor: Previous Diagnostic in File',
+      category: 'Editor',
+      keybinding: 'Shift+F8',
+      handler: () => this.navigateDiagnostic(false),
     });
 
     command.registerCommand({

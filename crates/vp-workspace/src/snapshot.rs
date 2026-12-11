@@ -3,7 +3,8 @@
 
 use crate::config::{
     ConfigWarning, GeneratorSpec, LoadedWorkspaceConfig, PROJECT_CONFIG_FILE, RootSource,
-    SimVerificationSpec, TargetConfig, TargetKind, load_workspace_config,
+    SimVerificationSpec, TargetConfig, TargetKind, display_or_relative_path, load_workspace_config,
+    persist_filelists_to_toml,
 };
 use crate::env::{Env, Variables, XdgDirs};
 use crate::filelist::{
@@ -80,8 +81,39 @@ pub struct WorkspaceFileNode {
     pub path: String,
     pub is_dir: bool,
     pub in_filelist: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_children: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<WorkspaceFileNode>,
+}
+
+/// Non-recursive single-directory listing used for lazy on-demand tree expansion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceDirListing {
+    pub dir: String,
+    pub entries: Vec<WorkspaceFileNode>,
+}
+
+/// Scope for adding, removing, or reordering workspace filelists.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FilelistScope {
+    #[default]
+    Project,
+    Target,
+}
+
+/// Response returned after importing, removing, or reordering workspace filelists.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FilelistMutationResult {
+    pub snapshot: TargetSnapshot,
+    pub targets: Vec<TargetSummary>,
+    pub persisted: bool,
+    pub added: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// Bounded workspace file tree + `externalFiles` (`From filelist (N)`) payload.
@@ -209,6 +241,8 @@ fn collect_watched_fingerprints(
     target_name: &str,
     snapshot: &TargetSnapshot,
     referenced_filelists: &[String],
+    runtime_project_filelists: Option<&[String]>,
+    runtime_target_filelists: &BTreeMap<String, Vec<String>>,
     env: &Env,
 ) -> BTreeMap<String, AssetFingerprint> {
     let mut tracked: Vec<(String, WatchedAssetKind)> = Vec::new();
@@ -245,8 +279,13 @@ fn collect_watched_fingerprints(
     // Track configured top-level filelists and all referenced nested `-f`/`-F` filelists even
     // when currently missing on disk so creation or delete-then-recreate triggers hot-reload.
     let root = &loaded.root_dir;
-    for raw in configured_filelists(loaded, target_name) {
-        let resolved = resolve_against(root, raw).to_string_lossy().into_owned();
+    for raw in effective_configured_filelists(
+        loaded,
+        target_name,
+        runtime_project_filelists,
+        runtime_target_filelists,
+    ) {
+        let resolved = resolve_against(root, &raw).to_string_lossy().into_owned();
         tracked.push((resolved, WatchedAssetKind::Filelist));
     }
     for p in referenced_filelists {
@@ -293,6 +332,8 @@ pub struct WorkspaceSession {
     loaded: LoadedWorkspaceConfig,
     active_target: String,
     runtime_variables: BTreeMap<String, String>,
+    runtime_project_filelists: Option<Vec<String>>,
+    runtime_target_filelists: BTreeMap<String, Vec<String>>,
     active_snapshot: TargetSnapshot,
     referenced_filelists: Vec<String>,
     watched_fingerprints: BTreeMap<String, AssetFingerprint>,
@@ -311,13 +352,23 @@ impl WorkspaceSession {
     ) -> Self {
         let loaded = load_workspace_config(start_dir, &env);
         let active_target = choose_target_name(&loaded, requested_target);
-        let (active_snapshot, referenced_filelists) =
-            build_target_snapshot_with_refs(&loaded, &active_target, &runtime_variables, &env);
+        let runtime_project_filelists = None;
+        let runtime_target_filelists = BTreeMap::new();
+        let (active_snapshot, referenced_filelists) = build_target_snapshot_with_refs(
+            &loaded,
+            &active_target,
+            &runtime_variables,
+            runtime_project_filelists.as_deref(),
+            &runtime_target_filelists,
+            &env,
+        );
         let watched_fingerprints = collect_watched_fingerprints(
             &loaded,
             &active_target,
             &active_snapshot,
             &referenced_filelists,
+            runtime_project_filelists.as_deref(),
+            &runtime_target_filelists,
             &env,
         );
         Self {
@@ -326,6 +377,8 @@ impl WorkspaceSession {
             loaded,
             active_target,
             runtime_variables,
+            runtime_project_filelists,
+            runtime_target_filelists,
             active_snapshot,
             referenced_filelists,
             watched_fingerprints,
@@ -377,10 +430,17 @@ impl WorkspaceSession {
             ));
         }
         self.active_target = target_name.to_string();
+        self.rebuild_snapshot();
+        Ok(self.open_result())
+    }
+
+    fn rebuild_snapshot(&mut self) {
         let (snap, refs) = build_target_snapshot_with_refs(
             &self.loaded,
             &self.active_target,
             &self.runtime_variables,
+            self.runtime_project_filelists.as_deref(),
+            &self.runtime_target_filelists,
             &self.env,
         );
         self.active_snapshot = snap;
@@ -390,9 +450,10 @@ impl WorkspaceSession {
             &self.active_target,
             &self.active_snapshot,
             &self.referenced_filelists,
+            self.runtime_project_filelists.as_deref(),
+            &self.runtime_target_filelists,
             &self.env,
         );
-        Ok(self.open_result())
     }
 
     /// Reloads `vplatform.toml`, `.f / -F` filelists, and `.libdb`/constraint fingerprints from disk.
@@ -419,21 +480,7 @@ impl WorkspaceSession {
         self.rejected_config = None;
         self.loaded = loaded;
         self.active_target = choose_target_name(&self.loaded, Some(&self.active_target));
-        let (snap, refs) = build_target_snapshot_with_refs(
-            &self.loaded,
-            &self.active_target,
-            &self.runtime_variables,
-            &self.env,
-        );
-        self.active_snapshot = snap;
-        self.referenced_filelists = refs;
-        self.watched_fingerprints = collect_watched_fingerprints(
-            &self.loaded,
-            &self.active_target,
-            &self.active_snapshot,
-            &self.referenced_filelists,
-            &self.env,
-        );
+        self.rebuild_snapshot();
         true
     }
 
@@ -448,22 +495,275 @@ impl WorkspaceSession {
                 self.runtime_variables.insert(k, v);
             }
         }
-        let (snap, refs) = build_target_snapshot_with_refs(
-            &self.loaded,
-            &self.active_target,
-            &self.runtime_variables,
-            &self.env,
-        );
-        self.active_snapshot = snap;
-        self.referenced_filelists = refs;
-        self.watched_fingerprints = collect_watched_fingerprints(
-            &self.loaded,
-            &self.active_target,
-            &self.active_snapshot,
-            &self.referenced_filelists,
-            &self.env,
-        );
+        self.rebuild_snapshot();
         self.open_result()
+    }
+
+    /// Imports 1..N filelists into the project or active target (preserving order, deduplicated),
+    /// optionally persisting to `<root>/vplatform.toml` with read-only session fallback.
+    pub fn import_filelists(
+        &mut self,
+        paths: &[String],
+        scope: FilelistScope,
+        persist: bool,
+    ) -> Result<FilelistMutationResult, String> {
+        if paths.is_empty() {
+            return Err("import_filelists requires at least one filelist path".to_string());
+        }
+        let root = self.loaded.root_dir.clone();
+        let mut validated = Vec::with_capacity(paths.len());
+        for raw in paths {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let resolved = resolve_against(&root, trimmed);
+            if !resolved.is_file() {
+                return Err(format!(
+                    "filelist does not exist or is not a file: '{trimmed}'"
+                ));
+            }
+            let canon = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+            validated.push(canon);
+        }
+        if validated.is_empty() {
+            return Err("no valid filelist paths provided".to_string());
+        }
+
+        let target_scope = match scope {
+            FilelistScope::Project => None,
+            FilelistScope::Target => Some(self.active_target.clone()),
+        };
+
+        let mut list = self.current_scope_filelists(target_scope.as_deref());
+        // If no explicit filelists were configured anywhere yet and we are importing into Project,
+        // seed with currently auto-discovered top-level *.f files so existing auto-detected filelists
+        // remain active alongside newly imported ones.
+        if target_scope.is_none()
+            && self.runtime_project_filelists.is_none()
+            && list.is_empty()
+            && self
+                .current_scope_filelists(Some(&self.active_target))
+                .is_empty()
+        {
+            for auto_fl in discover_top_level_filelists(&root) {
+                list.push(display_or_relative_path(&root, &auto_fl));
+            }
+        }
+
+        let mut seen: BTreeSet<PathBuf> = list
+            .iter()
+            .map(|raw| {
+                let p = resolve_against(&root, raw);
+                std::fs::canonicalize(&p).unwrap_or(p)
+            })
+            .collect();
+
+        let mut added = Vec::new();
+        for canon in validated {
+            if seen.insert(canon.clone()) {
+                let entry = display_or_relative_path(&root, &canon);
+                list.push(entry);
+                added.push(canon.to_string_lossy().into_owned());
+            }
+        }
+
+        let (persisted, note) = self.apply_scope_filelists(target_scope.as_deref(), list, persist);
+        Ok(FilelistMutationResult {
+            snapshot: self.active_snapshot.clone(),
+            targets: self.targets(),
+            persisted,
+            added,
+            note,
+        })
+    }
+
+    /// Removes a filelist path from the project or active target (or whichever scope contains it).
+    pub fn remove_filelist(
+        &mut self,
+        path: &str,
+        scope: FilelistScope,
+        persist: bool,
+    ) -> Result<FilelistMutationResult, String> {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return Err("remove_filelist requires a non-empty path".to_string());
+        }
+        let root = self.loaded.root_dir.clone();
+        let target_canon = {
+            let resolved = resolve_against(&root, trimmed);
+            std::fs::canonicalize(&resolved).unwrap_or(resolved)
+        };
+
+        let preferred = match scope {
+            FilelistScope::Project => None,
+            FilelistScope::Target => Some(self.active_target.clone()),
+        };
+        let fallback = match scope {
+            FilelistScope::Project => Some(self.active_target.clone()),
+            FilelistScope::Target => None,
+        };
+
+        let remove_from = |items: &[String]| -> (Vec<String>, bool) {
+            let mut next = Vec::with_capacity(items.len());
+            let mut removed = false;
+            for raw in items {
+                let p = resolve_against(&root, raw);
+                let canon = std::fs::canonicalize(&p).unwrap_or(p);
+                if canon == target_canon || raw == trimmed {
+                    removed = true;
+                } else {
+                    next.push(raw.clone());
+                }
+            }
+            (next, removed)
+        };
+
+        let pref_list = self.current_scope_filelists(preferred.as_deref());
+        let (pref_next, pref_removed) = remove_from(&pref_list);
+        let (effective_scope, next_list) = if pref_removed {
+            (preferred, pref_next)
+        } else {
+            let fb_list = self.current_scope_filelists(fallback.as_deref());
+            let (fb_next, fb_removed) = remove_from(&fb_list);
+            if fb_removed {
+                (fallback, fb_next)
+            } else if self.runtime_project_filelists.is_none()
+                && self.loaded.config.project.filelists.is_empty()
+                && self
+                    .current_scope_filelists(Some(&self.active_target))
+                    .is_empty()
+            {
+                // Removing an auto-discovered top-level *.f: convert remaining ones to explicit list.
+                let auto_entries: Vec<String> = discover_top_level_filelists(&root)
+                    .into_iter()
+                    .map(|p| display_or_relative_path(&root, &p))
+                    .collect();
+                let (auto_next, _) = remove_from(&auto_entries);
+                (None, auto_next)
+            } else {
+                (preferred, pref_next)
+            }
+        };
+
+        let (persisted, note) =
+            self.apply_scope_filelists(effective_scope.as_deref(), next_list, persist);
+        Ok(FilelistMutationResult {
+            snapshot: self.active_snapshot.clone(),
+            targets: self.targets(),
+            persisted,
+            added: Vec::new(),
+            note,
+        })
+    }
+
+    /// Replaces the ordered filelist list for the project or active target (enables reordering).
+    pub fn set_filelists(
+        &mut self,
+        paths: &[String],
+        scope: FilelistScope,
+        persist: bool,
+    ) -> Result<FilelistMutationResult, String> {
+        let root = self.loaded.root_dir.clone();
+        let mut next = Vec::with_capacity(paths.len());
+        let mut seen = BTreeSet::new();
+        for raw in paths {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let resolved = resolve_against(&root, trimmed);
+            if !resolved.is_file() {
+                return Err(format!(
+                    "filelist does not exist or is not a file: '{trimmed}'"
+                ));
+            }
+            let canon = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+            if seen.insert(canon.clone()) {
+                next.push(display_or_relative_path(&root, &canon));
+            }
+        }
+        let target_scope = match scope {
+            FilelistScope::Project => None,
+            FilelistScope::Target => Some(self.active_target.clone()),
+        };
+        let (persisted, note) = self.apply_scope_filelists(target_scope.as_deref(), next, persist);
+        Ok(FilelistMutationResult {
+            snapshot: self.active_snapshot.clone(),
+            targets: self.targets(),
+            persisted,
+            added: Vec::new(),
+            note,
+        })
+    }
+
+    fn current_scope_filelists(&self, target_name: Option<&str>) -> Vec<String> {
+        if let Some(target) = target_name {
+            if let Some(rt) = self.runtime_target_filelists.get(target) {
+                return rt.clone();
+            }
+            return self
+                .loaded
+                .config
+                .targets
+                .get(target)
+                .map(|t| t.filelists.clone())
+                .unwrap_or_default();
+        }
+        if let Some(rt) = &self.runtime_project_filelists {
+            return rt.clone();
+        }
+        self.loaded.config.project.filelists.clone()
+    }
+
+    fn apply_scope_filelists(
+        &mut self,
+        target_name: Option<&str>,
+        list: Vec<String>,
+        persist: bool,
+    ) -> (bool, Option<String>) {
+        let mut persisted = false;
+        let mut note = None;
+        let is_empty = list.is_empty();
+        if persist {
+            match persist_filelists_to_toml(&self.loaded.root_dir, target_name, &list) {
+                Ok(_) => {
+                    persisted = true;
+                    let reloaded = load_workspace_config(&self.start_dir, &self.env);
+                    self.loaded = reloaded;
+                    if let Some(target) = target_name {
+                        if is_empty {
+                            self.runtime_target_filelists
+                                .insert(target.to_string(), Vec::new());
+                        } else {
+                            self.runtime_target_filelists.remove(target);
+                        }
+                    } else if is_empty {
+                        self.runtime_project_filelists = Some(Vec::new());
+                    } else {
+                        self.runtime_project_filelists = None;
+                    }
+                }
+                Err(err) => {
+                    note = Some(format!(
+                        "Applied in active session only (vplatform.toml not writable: {err})"
+                    ));
+                    if let Some(target) = target_name {
+                        self.runtime_target_filelists
+                            .insert(target.to_string(), list);
+                    } else {
+                        self.runtime_project_filelists = Some(list);
+                    }
+                }
+            }
+        } else if let Some(target) = target_name {
+            self.runtime_target_filelists
+                .insert(target.to_string(), list);
+        } else {
+            self.runtime_project_filelists = Some(list);
+        }
+        self.rebuild_snapshot();
+        (persisted, note)
     }
 
     /// Returns live metadata for all tracked `.libdb`, constraint, policy, waiver, filelist, and config files.
@@ -474,6 +774,8 @@ impl WorkspaceSession {
             &self.active_target,
             &self.active_snapshot,
             &self.referenced_filelists,
+            self.runtime_project_filelists.as_deref(),
+            &self.runtime_target_filelists,
             &self.env,
         );
         fingerprints_to_statuses(&current)
@@ -583,9 +885,14 @@ impl WorkspaceSession {
             .iter()
             .map(|(path, fp)| (path.clone(), fingerprint_asset(path, fp.kind)))
             .collect();
-        if configured_filelists(&self.loaded, &self.active_target)
-            .next()
-            .is_none()
+        if effective_configured_filelists(
+            &self.loaded,
+            &self.active_target,
+            self.runtime_project_filelists.as_deref(),
+            &self.runtime_target_filelists,
+        )
+        .is_empty()
+            && self.runtime_project_filelists.is_none()
         {
             for path in discover_top_level_filelists(&self.loaded.root_dir) {
                 let path = path.to_string_lossy().into_owned();
@@ -602,6 +909,12 @@ impl WorkspaceSession {
     #[must_use]
     pub fn list_files(&self, max_depth: usize) -> WorkspaceFilesListing {
         list_workspace_files(&self.loaded.root_dir, &self.active_snapshot, max_depth)
+    }
+
+    /// Lists direct children of a single directory inside the workspace (non-recursive, O(entries)).
+    pub fn list_dir(&self, dir: Option<&Path>) -> Result<WorkspaceDirListing, String> {
+        let target = dir.unwrap_or(&self.loaded.root_dir);
+        list_dir_children(target, &self.loaded.root_dir, &self.active_snapshot)
     }
 }
 
@@ -655,13 +968,23 @@ pub fn build_target_snapshot(
     runtime_variables: &BTreeMap<String, String>,
     env: &Env,
 ) -> TargetSnapshot {
-    build_target_snapshot_with_refs(loaded, target_name, runtime_variables, env).0
+    build_target_snapshot_with_refs(
+        loaded,
+        target_name,
+        runtime_variables,
+        None,
+        &BTreeMap::new(),
+        env,
+    )
+    .0
 }
 
 fn build_target_snapshot_with_refs(
     loaded: &LoadedWorkspaceConfig,
     target_name: &str,
     runtime_variables: &BTreeMap<String, String>,
+    runtime_project_filelists: Option<&[String]>,
+    runtime_target_filelists: &BTreeMap<String, Vec<String>>,
     env: &Env,
 ) -> (TargetSnapshot, Vec<String>) {
     let root = &loaded.root_dir;
@@ -683,17 +1006,25 @@ fn build_target_snapshot_with_refs(
 
     let variables = Variables::new(effective_vars.clone(), BTreeMap::new(), env);
 
-    // Determine configured filelists; if none configured in `vplatform.toml`, auto-discover
-    // top-level `*.f` files sorted lexicographically inside `root_dir`.
+    // Determine configured filelists; if none configured in `vplatform.toml` and no explicit
+    // empty override was set, auto-discover top-level `*.f`/`*.F` files inside `root_dir`.
     let mut configured_fls: Vec<PathBuf> = Vec::new();
     let mut fl_seen = BTreeSet::new();
-    for raw in configured_filelists(loaded, target_name) {
-        let p = resolve_against(root, raw);
+    for raw in effective_configured_filelists(
+        loaded,
+        target_name,
+        runtime_project_filelists,
+        runtime_target_filelists,
+    ) {
+        let p = resolve_against(root, &raw);
         if fl_seen.insert(p.clone()) {
             configured_fls.push(p);
         }
     }
-    if configured_fls.is_empty() {
+    if configured_fls.is_empty()
+        && runtime_project_filelists.is_none()
+        && !runtime_target_filelists.contains_key(target_name)
+    {
         configured_fls = discover_top_level_filelists(root);
     }
 
@@ -823,8 +1154,15 @@ fn build_target_snapshot_with_refs(
     let mut hash_input = serde_json::to_vec(&snapshot).unwrap_or_default();
     // Mix watched asset fingerprints into `snapshot_id` so in-place edits to constraints or
     // libraries always advance the snapshot digest.
-    let asset_fps =
-        collect_watched_fingerprints(loaded, target_name, &snapshot, &referenced_filelists, env);
+    let asset_fps = collect_watched_fingerprints(
+        loaded,
+        target_name,
+        &snapshot,
+        &referenced_filelists,
+        runtime_project_filelists,
+        runtime_target_filelists,
+        env,
+    );
     for (path, fp) in &asset_fps {
         hash_input.extend_from_slice(path.as_bytes());
         hash_input.push(0);
@@ -842,18 +1180,30 @@ fn build_target_snapshot_with_refs(
     (snapshot, referenced_filelists)
 }
 
-fn configured_filelists<'a>(
-    loaded: &'a LoadedWorkspaceConfig,
+fn effective_configured_filelists(
+    loaded: &LoadedWorkspaceConfig,
     target_name: &str,
-) -> impl Iterator<Item = &'a String> {
-    loaded.config.project.filelists.iter().chain(
-        loaded
-            .config
-            .targets
-            .get(target_name)
-            .into_iter()
-            .flat_map(|target| &target.filelists),
-    )
+    runtime_project_filelists: Option<&[String]>,
+    runtime_target_filelists: &BTreeMap<String, Vec<String>>,
+) -> Vec<String> {
+    let proj_slice: &[String] =
+        runtime_project_filelists.unwrap_or(&loaded.config.project.filelists);
+    let target_slice: &[String] = runtime_target_filelists
+        .get(target_name)
+        .map(Vec::as_slice)
+        .or_else(|| {
+            loaded
+                .config
+                .targets
+                .get(target_name)
+                .map(|t| t.filelists.as_slice())
+        })
+        .unwrap_or(&[]);
+    let mut out = Vec::with_capacity(proj_slice.len() + target_slice.len());
+    for raw in proj_slice.iter().chain(target_slice.iter()) {
+        out.push(raw.clone());
+    }
+    out
 }
 
 fn discover_top_level_filelists(root: &Path) -> Vec<PathBuf> {
@@ -863,11 +1213,137 @@ fn discover_top_level_filelists(root: &Path) -> Vec<PathBuf> {
     let mut found: Vec<PathBuf> = entries
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.is_file() && p.extension().is_some_and(|ext| ext == "f"))
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("f"))
+        })
         .map(|p| normalize_path(&p))
         .collect();
     found.sort();
     found
+}
+
+const MAX_SCAN_TREE_ENTRIES: usize = 10_000;
+
+fn build_filelist_sets(
+    root_dir: &Path,
+    snapshot: &TargetSnapshot,
+) -> (PathBuf, BTreeSet<PathBuf>, BTreeSet<PathBuf>) {
+    let canon_root = std::fs::canonicalize(root_dir).unwrap_or_else(|_| normalize_path(root_dir));
+    let mut file_set = BTreeSet::new();
+    let mut dir_set = BTreeSet::new();
+    for p in &snapshot.source_files {
+        let pb = PathBuf::from(p);
+        let canon = std::fs::canonicalize(&pb).unwrap_or_else(|_| normalize_path(&pb));
+        let mut cur = canon.parent();
+        while let Some(ancestor) = cur {
+            if !dir_set.insert(ancestor.to_path_buf()) {
+                break;
+            }
+            if ancestor == canon_root.as_path() {
+                break;
+            }
+            cur = ancestor.parent();
+        }
+        file_set.insert(canon);
+    }
+    (canon_root, file_set, dir_set)
+}
+
+fn sort_workspace_nodes(nodes: &mut [WorkspaceFileNode]) {
+    nodes.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+}
+
+/// Lists direct children of a single directory inside `root_dir` (zero recursion, O(entries)).
+pub fn list_dir_children(
+    dir: &Path,
+    root_dir: &Path,
+    snapshot: &TargetSnapshot,
+) -> Result<WorkspaceDirListing, String> {
+    let (canon_root, filelist_files, filelist_dirs) = build_filelist_sets(root_dir, snapshot);
+    let resolved_dir = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        canon_root.join(dir)
+    };
+    let canon_dir = std::fs::canonicalize(&resolved_dir)
+        .map_err(|e| format!("cannot read directory '{}': {e}", resolved_dir.display()))?;
+    if !canon_dir.starts_with(&canon_root) {
+        return Err(format!(
+            "directory '{}' is outside workspace root",
+            canon_dir.display()
+        ));
+    }
+    if !canon_dir.is_dir() {
+        return Err(format!("not a directory: '{}'", canon_dir.display()));
+    }
+
+    let entries = read_single_dir_nodes(&canon_dir, &filelist_files, &filelist_dirs);
+    Ok(WorkspaceDirListing {
+        dir: canon_dir.to_string_lossy().into_owned(),
+        entries,
+    })
+}
+
+fn read_single_dir_nodes(
+    canon_dir: &Path,
+    filelist_files: &BTreeSet<PathBuf>,
+    filelist_dirs: &BTreeSet<PathBuf>,
+) -> Vec<WorkspaceFileNode> {
+    let Ok(read_dir) = std::fs::read_dir(canon_dir) else {
+        return Vec::new();
+    };
+    let mut nodes = Vec::new();
+    for entry in read_dir.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let is_dir = if ft.is_symlink() {
+            entry.metadata().is_ok_and(|m| m.is_dir())
+        } else {
+            ft.is_dir()
+        };
+        let is_file = if ft.is_symlink() {
+            entry.metadata().is_ok_and(|m| m.is_file())
+        } else {
+            ft.is_file()
+        };
+        let child_path = canon_dir.join(&name);
+        if is_dir {
+            if IGNORED_TREE_DIRS.contains(&name.as_str()) {
+                continue;
+            }
+            let in_fl = filelist_dirs.contains(&child_path);
+            nodes.push(WorkspaceFileNode {
+                name,
+                path: child_path.to_string_lossy().into_owned(),
+                is_dir: true,
+                in_filelist: in_fl,
+                has_children: Some(true),
+                children: Vec::new(),
+            });
+        } else if is_file {
+            let in_fl = filelist_files.contains(&child_path);
+            nodes.push(WorkspaceFileNode {
+                name,
+                path: child_path.to_string_lossy().into_owned(),
+                is_dir: false,
+                in_filelist: in_fl,
+                has_children: None,
+                children: Vec::new(),
+            });
+        }
+    }
+    sort_workspace_nodes(&mut nodes);
+    nodes
 }
 
 /// Builds a bounded directory tree for `root_dir` marking files included in the active filelist,
@@ -878,16 +1354,16 @@ pub fn list_workspace_files(
     snapshot: &TargetSnapshot,
     max_depth: usize,
 ) -> WorkspaceFilesListing {
-    let filelist_set: BTreeSet<PathBuf> = snapshot
-        .source_files
-        .iter()
-        .map(|p| {
-            let pb = PathBuf::from(p);
-            std::fs::canonicalize(&pb).unwrap_or_else(|_| normalize_path(&pb))
-        })
-        .collect();
-
-    let tree = scan_dir_tree(root_dir, &filelist_set, 0, max_depth.min(12));
+    let (canon_root, filelist_files, filelist_dirs) = build_filelist_sets(root_dir, snapshot);
+    let mut remaining = MAX_SCAN_TREE_ENTRIES;
+    let tree = scan_dir_tree(
+        &canon_root,
+        &filelist_files,
+        &filelist_dirs,
+        0,
+        max_depth.min(12),
+        &mut remaining,
+    );
     WorkspaceFilesListing {
         root_dir: snapshot.root_dir.clone(),
         tree,
@@ -897,56 +1373,43 @@ pub fn list_workspace_files(
 }
 
 fn scan_dir_tree(
-    dir: &Path,
-    filelist_set: &BTreeSet<PathBuf>,
+    canon_dir: &Path,
+    filelist_files: &BTreeSet<PathBuf>,
+    filelist_dirs: &BTreeSet<PathBuf>,
     depth: usize,
     max_depth: usize,
+    remaining: &mut usize,
 ) -> Vec<WorkspaceFileNode> {
-    if depth > max_depth {
+    if depth > max_depth || *remaining == 0 {
         return Vec::new();
     }
-    let Ok(read_dir) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut dirs = Vec::new();
-    let mut files = Vec::new();
+    let mut nodes = read_single_dir_nodes(canon_dir, filelist_files, filelist_dirs);
+    if nodes.len() > *remaining {
+        nodes.truncate(*remaining);
+    }
+    *remaining = remaining.saturating_sub(nodes.len());
 
-    for entry in read_dir.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let path = entry.path();
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        if meta.is_dir() {
-            if IGNORED_TREE_DIRS.contains(&name.as_str()) {
+    if depth < max_depth && *remaining > 0 {
+        for node in &mut nodes {
+            if !node.is_dir || *remaining == 0 {
                 continue;
             }
-            let children = scan_dir_tree(&path, filelist_set, depth + 1, max_depth);
-            let any_child_in_fl = children.iter().any(|c| c.in_filelist);
-            dirs.push(WorkspaceFileNode {
-                name,
-                path: normalize_path(&path).to_string_lossy().into_owned(),
-                is_dir: true,
-                in_filelist: any_child_in_fl,
-                children,
-            });
-        } else if meta.is_file() {
-            let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| normalize_path(&path));
-            let in_fl = filelist_set.contains(&canon);
-            files.push(WorkspaceFileNode {
-                name,
-                path: canon.to_string_lossy().into_owned(),
-                is_dir: false,
-                in_filelist: in_fl,
-                children: Vec::new(),
-            });
+            let children = scan_dir_tree(
+                Path::new(&node.path),
+                filelist_files,
+                filelist_dirs,
+                depth + 1,
+                max_depth,
+                remaining,
+            );
+            node.has_children = Some(!children.is_empty());
+            if children.iter().any(|c| c.in_filelist) {
+                node.in_filelist = true;
+            }
+            node.children = children;
         }
     }
-
-    dirs.sort_by(|a, b| a.name.cmp(&b.name));
-    files.sort_by(|a, b| a.name.cmp(&b.name));
-    dirs.extend(files);
-    dirs
+    nodes
 }
 
 // ---------------- Pure-Rust FIPS 180-4 SHA-256 (0 external crate deps) ----------------
@@ -1383,5 +1846,103 @@ envMode = "host-clean"
                 && c.path.ends_with("lint.f")
         }));
         assert_eq!(report_recreate.result.snapshot.source_files.len(), 3);
+    }
+
+    #[test]
+    fn lazy_list_dir_multi_filelist_persistence_and_uppercase_f_discovery() {
+        use crate::FilelistScope;
+
+        let dir = TempDir::new().expect("tempdir");
+        let proj = dir.path().join("soc_fl");
+        fs::create_dir_all(proj.join("rtl/sub")).expect("mkdir rtl/sub");
+        fs::create_dir_all(proj.join("tb")).expect("mkdir tb");
+        fs::write(proj.join("rtl/top.sv"), "module top; endmodule\n").expect("write top");
+        fs::write(proj.join("rtl/sub/leaf.sv"), "module leaf; endmodule\n").expect("write leaf");
+        fs::write(proj.join("tb/tb.sv"), "module tb; endmodule\n").expect("write tb");
+        // Uppercase `.F` should be auto-discovered when no vplatform.toml exists!
+        fs::write(proj.join("design.F"), "rtl/top.sv\nrtl/sub/leaf.sv\n").expect("write design.F");
+        fs::write(proj.join("extra.f"), "tb/tb.sv\n").expect("write extra.f");
+
+        let env = Env::from_pairs([("HOME", dir.path().to_string_lossy().as_ref())]);
+        let mut session = WorkspaceSession::open(&proj, None, BTreeMap::new(), env);
+        assert_eq!(session.open_result().snapshot.source_files.len(), 3);
+
+        // `list_files(0)` returns ONLY top-level entries with `has_children` metadata (collapsed-by-default!).
+        let top_listing = session.list_files(0);
+        let rtl_node = top_listing
+            .tree
+            .iter()
+            .find(|n| n.name == "rtl")
+            .expect("rtl dir present");
+        assert!(rtl_node.is_dir);
+        assert!(
+            rtl_node.in_filelist,
+            "ancestor of filelist source must be marked"
+        );
+        assert_eq!(rtl_node.has_children, Some(true));
+        assert!(
+            rtl_node.children.is_empty(),
+            "depth 0 must not expand subdirectories"
+        );
+
+        // Lazy `list_dir` returns only immediate children of `rtl/`.
+        let rtl_dir = session
+            .list_dir(Some(proj.join("rtl").as_path()))
+            .expect("list_dir rtl");
+        assert_eq!(rtl_dir.entries.len(), 2);
+        let sub_node = rtl_dir
+            .entries
+            .iter()
+            .find(|n| n.name == "sub")
+            .expect("sub dir present");
+        assert!(sub_node.is_dir);
+        assert!(sub_node.in_filelist);
+        assert_eq!(sub_node.has_children, Some(true));
+        assert!(sub_node.children.is_empty());
+
+        // Negative control: `list_dir` outside workspace root is rejected.
+        let outside = dir.path().join("outside_dir");
+        fs::create_dir_all(&outside).expect("mkdir outside");
+        assert!(session.list_dir(Some(outside.as_path())).is_err());
+
+        // Import multiple filelists + persist to `vplatform.toml` cleanly.
+        let imp = session
+            .import_filelists(
+                &[
+                    proj.join("design.F").to_string_lossy().into_owned(),
+                    proj.join("extra.f").to_string_lossy().into_owned(),
+                    proj.join("design.F").to_string_lossy().into_owned(), // duplicate ignored
+                ],
+                FilelistScope::Project,
+                true,
+            )
+            .expect("import_filelists");
+        assert!(imp.persisted);
+        assert_eq!(imp.snapshot.filelists.len(), 2);
+        assert!(imp.snapshot.filelists[0].ends_with("design.F"));
+        assert!(imp.snapshot.filelists[1].ends_with("extra.f"));
+        assert_eq!(imp.snapshot.source_files.len(), 3);
+        let toml_text =
+            fs::read_to_string(proj.join("vplatform.toml")).expect("read vplatform.toml");
+        assert!(toml_text.contains("design.F"));
+        assert!(toml_text.contains("extra.f"));
+
+        // Reorder via `set_filelists` and remove via `remove_filelist`.
+        let reordered = session
+            .set_filelists(
+                &["extra.f".to_string(), "design.F".to_string()],
+                FilelistScope::Project,
+                true,
+            )
+            .expect("set_filelists");
+        assert!(reordered.snapshot.filelists[0].ends_with("extra.f"));
+        assert!(reordered.snapshot.filelists[1].ends_with("design.F"));
+
+        let removed = session
+            .remove_filelist("extra.f", FilelistScope::Project, true)
+            .expect("remove_filelist");
+        assert_eq!(removed.snapshot.filelists.len(), 1);
+        assert!(removed.snapshot.filelists[0].ends_with("design.F"));
+        assert_eq!(removed.snapshot.source_files.len(), 2);
     }
 }

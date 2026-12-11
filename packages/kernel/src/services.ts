@@ -6,6 +6,8 @@ import type {
   CommandRegistration,
   CommandService,
   ConeSubgraph,
+  ContextMenuItem,
+  ContextMenuService,
   DaemonHandle,
   DaemonLaunchSpec,
   DaemonSupervisorService,
@@ -46,6 +48,9 @@ import type {
   WatchedAssetStatus,
   WaveformProvider,
   WaveformService,
+  WorkspaceDirListing,
+  WorkspaceFilelistMutationResult,
+  WorkspaceFilelistScope,
   WorkspaceFilesListing,
   WorkspaceHotReloadResult,
   WorkspaceOpenResult,
@@ -393,6 +398,128 @@ export class WorkspaceClientService extends Service implements WorkspaceService 
       externalFiles: [...this.activeSnapshot.externalFiles],
       filelistCount: this.activeSnapshot.sourceFiles.length,
     };
+  }
+
+  async listDir(dirPath?: string): Promise<WorkspaceDirListing> {
+    const transport = this.getTransport();
+    const targetDir = dirPath ?? this.activeSnapshot?.rootDir ?? '';
+    if (transport) {
+      try {
+        return await transport.request<{ dir?: string }, WorkspaceDirListing>(
+          'host/workspace.listDir',
+          dirPath ? { dir: dirPath } : {},
+        );
+      } catch (err) {
+        if (!this.isMockMissingHandler(transport, err)) throw err;
+      }
+    }
+    return { dir: targetDir, entries: [] };
+  }
+
+  async importFilelists(
+    paths: ReadonlyArray<string>,
+    options?: { scope?: WorkspaceFilelistScope; persist?: boolean },
+  ): Promise<WorkspaceFilelistMutationResult> {
+    const transport = this.getTransport();
+    if (transport) {
+      try {
+        const res = await transport.request<
+          { paths: ReadonlyArray<string>; scope?: WorkspaceFilelistScope; persist?: boolean },
+          WorkspaceFilelistMutationResult
+        >('host/workspace.importFilelists', {
+          paths,
+          scope: options?.scope ?? 'project',
+          persist: options?.persist ?? true,
+        });
+        if (res.targets) this.targets = res.targets;
+        if (res.snapshot) this.applySnapshot(res.snapshot);
+        return res;
+      } catch (err) {
+        if (!this.isMockMissingHandler(transport, err)) throw err;
+      }
+    }
+    if (!this.activeSnapshot) {
+      throw new Error('No active workspace loaded to import filelists');
+    }
+    const merged = Array.from(new Set([...this.activeSnapshot.filelists, ...paths]));
+    const added = paths.filter((p) => !this.activeSnapshot!.filelists.includes(p));
+    const updated: TargetSnapshot = {
+      ...this.activeSnapshot,
+      snapshotId: `${this.activeSnapshot.snapshotId}-fl-${merged.length}`,
+      filelists: merged,
+    };
+    this.setActiveSnapshot(updated);
+    return { snapshot: updated, targets: [...this.targets], persisted: false, added };
+  }
+
+  async removeFilelist(
+    filePath: string,
+    options?: { scope?: WorkspaceFilelistScope; persist?: boolean },
+  ): Promise<WorkspaceFilelistMutationResult> {
+    const transport = this.getTransport();
+    if (transport) {
+      try {
+        const res = await transport.request<
+          { path: string; scope?: WorkspaceFilelistScope; persist?: boolean },
+          WorkspaceFilelistMutationResult
+        >('host/workspace.removeFilelist', {
+          path: filePath,
+          scope: options?.scope ?? 'project',
+          persist: options?.persist ?? true,
+        });
+        if (res.targets) this.targets = res.targets;
+        if (res.snapshot) this.applySnapshot(res.snapshot);
+        return res;
+      } catch (err) {
+        if (!this.isMockMissingHandler(transport, err)) throw err;
+      }
+    }
+    if (!this.activeSnapshot) {
+      throw new Error('No active workspace loaded to remove filelist');
+    }
+    const next = this.activeSnapshot.filelists.filter((p) => p !== filePath);
+    const updated: TargetSnapshot = {
+      ...this.activeSnapshot,
+      snapshotId: `${this.activeSnapshot.snapshotId}-fl-${next.length}`,
+      filelists: next,
+    };
+    this.setActiveSnapshot(updated);
+    return { snapshot: updated, targets: [...this.targets], persisted: false };
+  }
+
+  async setFilelists(
+    paths: ReadonlyArray<string>,
+    options?: { scope?: WorkspaceFilelistScope; persist?: boolean },
+  ): Promise<WorkspaceFilelistMutationResult> {
+    const transport = this.getTransport();
+    if (transport) {
+      try {
+        const res = await transport.request<
+          { paths: ReadonlyArray<string>; scope?: WorkspaceFilelistScope; persist?: boolean },
+          WorkspaceFilelistMutationResult
+        >('host/workspace.setFilelists', {
+          paths,
+          scope: options?.scope ?? 'project',
+          persist: options?.persist ?? true,
+        });
+        if (res.targets) this.targets = res.targets;
+        if (res.snapshot) this.applySnapshot(res.snapshot);
+        return res;
+      } catch (err) {
+        if (!this.isMockMissingHandler(transport, err)) throw err;
+      }
+    }
+    if (!this.activeSnapshot) {
+      throw new Error('No active workspace loaded to set filelists');
+    }
+    const next = Array.from(new Set(paths));
+    const updated: TargetSnapshot = {
+      ...this.activeSnapshot,
+      snapshotId: `${this.activeSnapshot.snapshotId}-fl-${next.length}`,
+      filelists: next,
+    };
+    this.setActiveSnapshot(updated);
+    return { snapshot: updated, targets: [...this.targets], persisted: false };
   }
 
   async checkHotReload(): Promise<WorkspaceHotReloadResult> {
@@ -1355,5 +1482,230 @@ export class CommandKernelService extends Service implements CommandService {
 
   listCommands(): ReadonlyArray<Omit<CommandRegistration, 'handler'>> {
     return Array.from(this.commands.values()).map(({ handler: _h, ...meta }) => meta);
+  }
+}
+
+/**
+ * Shared Cordis `ContextMenuService` rendering viewport-clamped, keyboard-navigable
+ * right-click menus (with section headers, disabled tooltips, danger items, and submenus)
+ * plus a deterministic headless state model for Node.js tests.
+ */
+export class ContextMenuKernelService extends Service implements ContextMenuService {
+  private openState = false;
+  private lastItems: ReadonlyArray<ContextMenuItem> = [];
+  private activeMenus: HTMLElement[] = [];
+  private detachListeners: Dispose | undefined;
+
+  constructor(ctx: Context) {
+    super(ctx, 'contextMenu');
+    ctx.effect(() => () => this.hide());
+  }
+
+  isOpen(): boolean {
+    return this.openState;
+  }
+
+  getLastItems(): ReadonlyArray<ContextMenuItem> {
+    return this.lastItems;
+  }
+
+  hide(): void {
+    this.openState = false;
+    this.detachListeners?.();
+    this.detachListeners = undefined;
+    for (const menu of this.activeMenus) {
+      menu.remove();
+    }
+    this.activeMenus = [];
+  }
+
+  show(pos: { readonly x: number; readonly y: number }, items: ReadonlyArray<ContextMenuItem>): void {
+    this.hide();
+    if (!items || items.length === 0) return;
+
+    this.openState = true;
+    this.lastItems = items;
+
+    if (typeof document === 'undefined' || !document.body) {
+      return;
+    }
+
+    // Close any top-bar dropdown menus so only one floating menu exists at a time.
+    document.querySelectorAll('.vp-dropdown-menu').forEach((el) => el.remove());
+    document.querySelectorAll('.vp-menu-trigger.vp-active').forEach((el) => el.classList.remove('vp-active'));
+
+    const rootMenu = this.buildMenuElement(items, 0);
+    document.body.append(rootMenu);
+    this.activeMenus.push(rootMenu);
+    this.positionMenu(rootMenu, pos.x, pos.y);
+
+    const onMouseDown = (ev: Event) => {
+      const target = ev.target as Node | null;
+      if (target && this.activeMenus.some((m) => m.contains(target))) return;
+      this.hide();
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        this.hide();
+        return;
+      }
+      const topMenu = this.activeMenus[this.activeMenus.length - 1];
+      if (!topMenu) return;
+      const focusable = Array.from(
+        topMenu.querySelectorAll<HTMLButtonElement>('button.vp-menu-item:not(:disabled)'),
+      );
+      if (focusable.length === 0) return;
+      const activeIdx = focusable.indexOf(document.activeElement as HTMLButtonElement);
+      if (ev.key === 'ArrowDown') {
+        ev.preventDefault();
+        focusable[(activeIdx + 1) % focusable.length]?.focus();
+      } else if (ev.key === 'ArrowUp') {
+        ev.preventDefault();
+        focusable[(activeIdx - 1 + focusable.length) % focusable.length]?.focus();
+      } else if (ev.key === 'ArrowLeft' && this.activeMenus.length > 1) {
+        ev.preventDefault();
+        const popped = this.activeMenus.pop();
+        popped?.remove();
+      }
+    };
+    const onScrollOrResize = (ev: Event) => {
+      const target = ev.target as Node | null;
+      if (target && this.activeMenus.some((m) => m.contains(target))) return;
+      this.hide();
+    };
+
+    document.addEventListener('mousedown', onMouseDown, true);
+    document.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('resize', onScrollOrResize);
+    window.addEventListener('blur', onScrollOrResize);
+    document.addEventListener('scroll', onScrollOrResize, true);
+
+    this.detachListeners = () => {
+      document.removeEventListener('mousedown', onMouseDown, true);
+      document.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('resize', onScrollOrResize);
+      window.removeEventListener('blur', onScrollOrResize);
+      document.removeEventListener('scroll', onScrollOrResize, true);
+    };
+  }
+
+  private trimMenusToDepth(depth: number): void {
+    while (this.activeMenus.length > depth + 1) {
+      const popped = this.activeMenus.pop();
+      popped?.remove();
+    }
+  }
+
+  private positionMenu(menu: HTMLElement, x: number, y: number, anchorRect?: DOMRect): void {
+    const pad = 6;
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+    const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+    menu.style.left = `${Math.max(pad, x)}px`;
+    menu.style.top = `${Math.max(pad, y)}px`;
+    const rect = menu.getBoundingClientRect();
+    let finalX = x;
+    let finalY = y;
+    if (anchorRect) {
+      finalX = anchorRect.right - 2;
+      if (finalX + rect.width + pad > vw) {
+        finalX = Math.max(pad, anchorRect.left - rect.width + 2);
+      }
+      finalY = anchorRect.top - 4;
+    }
+    if (finalX + rect.width + pad > vw) {
+      finalX = Math.max(pad, vw - rect.width - pad);
+    }
+    if (finalY + rect.height + pad > vh) {
+      finalY = Math.max(pad, vh - rect.height - pad);
+    }
+    menu.style.left = `${Math.round(finalX)}px`;
+    menu.style.top = `${Math.round(finalY)}px`;
+  }
+
+  private buildMenuElement(items: ReadonlyArray<ContextMenuItem>, depth: number): HTMLElement {
+    const menu = document.createElement('div');
+    menu.className = 'vp-dropdown-menu vp-context-menu';
+    menu.setAttribute('role', 'menu');
+    menu.style.zIndex = String(2100 + depth);
+
+    for (const item of items) {
+      if (item.separator) {
+        const sep = document.createElement('div');
+        sep.className = 'vp-menu-sep';
+        sep.setAttribute('role', 'separator');
+        menu.append(sep);
+        continue;
+      }
+      if (item.sectionHeader) {
+        const hdr = document.createElement('div');
+        hdr.className = 'vp-menu-section-header';
+        hdr.textContent = item.sectionHeader;
+        menu.append(hdr);
+        continue;
+      }
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `vp-menu-item${item.danger ? ' vp-menu-item-danger' : ''}`;
+      btn.setAttribute('role', 'menuitem');
+      btn.disabled = Boolean(item.disabled);
+      if (item.tooltip) {
+        btn.title = item.tooltip;
+      }
+
+      const left = document.createElement('span');
+      left.className = 'vp-menu-item-left';
+      const check = document.createElement('span');
+      check.className = 'vp-menu-check';
+      check.textContent = item.checked ? '✓' : '';
+      const label = document.createElement('span');
+      label.textContent = item.label ?? '';
+      left.append(check, label);
+      btn.append(left);
+
+      const hasSubmenu = Array.isArray(item.submenu) && item.submenu.length > 0;
+      if (hasSubmenu) {
+        const arrow = document.createElement('span');
+        arrow.className = 'vp-menu-submenu-arrow';
+        arrow.textContent = '▸';
+        btn.append(arrow);
+      } else if (item.shortcut) {
+        const sc = document.createElement('span');
+        sc.className = 'vp-menu-shortcut';
+        sc.textContent = item.shortcut;
+        btn.append(sc);
+      }
+
+      if (hasSubmenu && !item.disabled) {
+        const openSub = () => {
+          this.trimMenusToDepth(depth);
+          const subEl = this.buildMenuElement(item.submenu!, depth + 1);
+          document.body.append(subEl);
+          this.activeMenus.push(subEl);
+          this.positionMenu(subEl, 0, 0, btn.getBoundingClientRect());
+        };
+        btn.addEventListener('mouseenter', openSub);
+        btn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          openSub();
+        });
+      } else {
+        btn.addEventListener('mouseenter', () => {
+          this.trimMenusToDepth(depth);
+        });
+        btn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          if (item.disabled) return;
+          this.hide();
+          void item.action?.();
+        });
+      }
+
+      menu.append(btn);
+    }
+
+    return menu;
   }
 }
