@@ -343,12 +343,20 @@ if [[ "${VP_ENV_SNAPSHOT_TAKEN:-0}" != "1" ]]; then
     export VP_ORIG_GSETTINGS_SCHEMA_DIR="${GSETTINGS_SCHEMA_DIR-}"
     export VP_ORIG_GSETTINGS_BACKEND="${GSETTINGS_BACKEND-}"
     export VP_ORIG_GDK_BACKEND="${GDK_BACKEND-}"
+    export VP_ORIG_GLIBC_TUNABLES="${GLIBC_TUNABLES-}"
     export VP_ENV_SNAPSHOT_TAKEN="1"
 fi
 
 export VP_ROOT
 export VP_RUNTIME_ROOT="${VP_ROOT}/runtime"
 export FONTCONFIG_FILE="${VP_ROOT}/runtime/etc/fonts/fonts.conf"
+# Disable glibc rseq registration by default so bundled modern glibc runs reliably on
+# legacy Linux 3.10.0 kernels (e.g. CentOS 7.9); HostCleanEnv restores VP_ORIG_GLIBC_TUNABLES.
+if [[ -z "${GLIBC_TUNABLES:-}" ]]; then
+    export GLIBC_TUNABLES="glibc.pthread.rseq=0"
+elif [[ ":${GLIBC_TUNABLES}:" != *":glibc.pthread.rseq="* ]]; then
+    export GLIBC_TUNABLES="${GLIBC_TUNABLES}:glibc.pthread.rseq=0"
+fi
 
 VP_LOADER="${VP_RUNTIME_ROOT}/ld-linux-x86-64.so.2"
 VP_LIB_DIR="${VP_RUNTIME_ROOT}/lib"

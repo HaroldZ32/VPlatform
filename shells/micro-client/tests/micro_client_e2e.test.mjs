@@ -306,6 +306,18 @@ test('M1-T2 E2E (dynamic engine plugin via $VPLATFORM_PLUGIN_PATH): discovers, a
       `// 中文注释测试行\nmodule leaf_zh(input logic clk, input logic d, output logic q);\n  always_comb begin\n    if (clk) q = d;\n  end\nendmodule\n`,
     );
     flLines.push('rtl/leaf_zh.sv');
+    const loopSv = path.join(rtlDir, 'loop_blk.sv');
+    fs.writeFileSync(
+      loopSv,
+      `module loop_blk(input logic a, output logic x, output logic y);\n  assign x = y & a;\n  assign y = ~x;\nendmodule\n`,
+    );
+    flLines.push('rtl/loop_blk.sv');
+    const vhdlFile = path.join(rtlDir, 'vhdl_buf.vhd');
+    fs.writeFileSync(
+      vhdlFile,
+      `library ieee;\nuse ieee.std_logic_1164.all;\nentity vhdl_buf is\n  port (\n    d : in  std_logic;\n    q : out std_logic\n  );\nend entity vhdl_buf;\narchitecture rtl of vhdl_buf is\nbegin\n  q <= d;\nend architecture rtl;\n`,
+    );
+    flLines.push('rtl/vhdl_buf.vhd');
     fs.writeFileSync(path.join(tmp, 'soc.f'), `${flLines.join('\n')}\n`);
 
     const bridge = new ZeroPortHostBridge({
@@ -334,25 +346,56 @@ test('M1-T2 E2E (dynamic engine plugin via $VPLATFORM_PLUGIN_PATH): discovers, a
       ctx.pluginLoader.registerDiscovered(list.active);
       assert.ok(list.active.length >= 1, 'Expected at least 1 discovered engine plugin');
 
-      // Lazy activate on SystemVerilog language event.
+      // Lazy activate on SystemVerilog language event (must also register VHDL LSP).
       await ctx.pluginLoader.activateForEvent('onLanguage:systemverilog');
       assert.ok(ctx.lsp.getActiveServer('systemverilog'), 'Expected active SV LSP server');
+      assert.ok(ctx.lsp.getActiveServer('vhdl'), 'Expected active VHDL LSP server');
       assert.ok(ctx.diagnostics.listProviders().length >= 1);
       assert.ok(ctx.waiver.listProviders().length >= 1);
 
       await ctx.command.executeCommand('workspace.open', tmp);
 
       if (liveBinary) {
-        // Real 100-module live daemon E2E over Unix Domain Socket (0 TCP ports!).
+        // Real 100+ module live daemon E2E over Unix Domain Socket (0 TCP ports!).
         let diags = { total: 0, items: [] };
         for (let attempt = 0; attempt < 25; attempt += 1) {
-          diags = await ctx.diagnostics.queryDiagnostics({ offset: 0, limit: 100 });
+          diags = await ctx.diagnostics.queryDiagnostics({ offset: 0, limit: 200 });
           const tree = await ctx.hierarchy.getTree();
-          if (tree.length >= 100) break;
+          if (tree.length >= 101) break;
           await new Promise((r) => setTimeout(r, 80));
         }
         const tree = await ctx.hierarchy.getTree();
-        assert.ok(tree.length >= 100, `Expected 100 indexed RTL modules, got ${tree.length}`);
+        assert.ok(tree.length >= 101, `Expected 101+ indexed RTL modules, got ${tree.length}`);
+
+        // Verify live CI-VeriCore 0.1.0 Graph-RCA clusters & diagnostic-ID -> Cone-of-Influence resolution.
+        const clusters = await ctx.diagnostics.getRootCauseClusters();
+        assert.ok(clusters.length >= 1, 'Expected live CombLoop RootCauseCluster from CI-VeriCore 0.1.0');
+        assert.ok(
+          clusters.some((c) => c.summary.includes('VC-L3-COMB-LOOP')),
+          `Expected mapped VC-L3-COMB-LOOP cluster summary, got ${JSON.stringify(clusters)}`,
+        );
+
+        const loopDiag = diags.items.find((d) => d.rule_id === 'VC-L3-COMB-LOOP');
+        assert.ok(loopDiag, 'Expected live VC-L3-COMB-LOOP diagnostic from loop_blk.sv');
+        assert.ok(loopDiag.cluster_id, 'Expected live diagnostic to carry correlated cluster_id');
+
+        const liveCone = await ctx.schematic.openConeForDiagnostic('vp-plugin-vericore', loopDiag.id);
+        assert.ok(liveCone && liveCone.nodes.length >= 2, 'Expected real multi-node logic cone from CI-VeriCore');
+        assert.ok(
+          liveCone.nodes.some((n) => n.highlight === 'root_cause' || n.highlight === 'loop_member'),
+          `Expected root_cause/loop_member highlight in live cone, got ${JSON.stringify(liveCone.nodes)}`,
+        );
+        assert.ok(liveCone.edges.length >= 1, 'Expected real cone edges from CI-VeriCore');
+
+        // Verify vericore.runFormal command works cleanly (degrades gracefully if yosys/solver absent).
+        const formalRes = await ctx.command.executeCommand('vericore.runFormal', {
+          module: 'leaf_zh',
+          wait: true,
+        });
+        assert.ok(
+          ['completed', 'degraded'].includes(formalRes.state),
+          `Expected completed or degraded formal state, got ${JSON.stringify(formalRes)}`,
+        );
 
         const ciState = await ctx.command.executeCommand('chipinsight.refresh');
         assert.ok(
@@ -386,6 +429,7 @@ test('M1-T2 E2E (dynamic engine plugin via $VPLATFORM_PLUGIN_PATH): discovers, a
         await ctx.pluginLoader.unmountPlugin(rec.id);
       }
       assert.equal(ctx.lsp.getActiveServer('systemverilog'), undefined);
+      assert.equal(ctx.lsp.getActiveServer('vhdl'), undefined);
       assert.equal(ctx.diagnostics.listProviders().length, 0);
       assert.equal(ctx.waiver.listProviders().length, 0);
 

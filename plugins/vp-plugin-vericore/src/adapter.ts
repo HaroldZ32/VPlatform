@@ -4,13 +4,25 @@ import {
   type DiagSeverity,
   type EvaluatedDiagnostic,
   type HierarchyNodeSummary,
+  type ObjectAnchor,
   type RootCauseCluster,
   type SchematicEdge,
   type SchematicNode,
+  type SchematicNodeKind,
   type TargetSnapshot,
+  type TraceJumpSpec,
 } from '@vplatform/contracts';
 
 export const PROVIDER_ID = 'vp-plugin-vericore';
+
+/** Raw `SourceSpan` serialized by `vericore-ir`. */
+export interface RawVeriCoreSpan {
+  readonly file: string;
+  readonly start_line: number;
+  readonly start_col: number;
+  readonly end_line: number;
+  readonly end_col: number;
+}
 
 /** Raw `vericore/analysis/getDiagnostics` item serialized by `vericore-rpc`. */
 export interface RawVeriCoreEvaluatedFinding {
@@ -20,21 +32,103 @@ export interface RawVeriCoreEvaluatedFinding {
     readonly tier?: string;
     readonly severity?: string;
     readonly message: string;
-    readonly span: {
-      readonly file: string;
-      readonly start_line: number;
-      readonly start_col: number;
-      readonly end_line: number;
-      readonly end_col: number;
-    };
+    readonly span: RawVeriCoreSpan;
     readonly hier_path?: string;
     readonly signal?: string | null;
     readonly ast_fingerprint?: string;
     readonly ref_tags?: string[];
+    readonly quick_fix?: unknown;
     readonly suggested_fix?: unknown;
   };
   readonly waived_by?: string | null;
   readonly cluster_id?: string | null;
+}
+
+/**
+ * Raw `vericore/analysis/getRootCauseClusters` item.
+ *
+ * Accepts both the live `CI-VeriCore 0.1.0` `vericore_rca::RootCauseCluster` schema
+ * (`root_finding_index`, `root_rule_id`, `root_hier_path`, `root_message`,
+ * `derived_finding_indices`, `affected_modules`) and legacy mock fields
+ * (`root_diagnostic_id`, `summary`, `derived_count`, `affected_hier_paths`).
+ */
+export interface RawVeriCoreRootCauseCluster {
+  readonly cluster_id: string;
+  readonly root_finding_index?: number;
+  readonly root_rule_id?: string;
+  readonly root_hier_path?: string;
+  readonly root_message?: string;
+  readonly derived_finding_indices?: ReadonlyArray<number>;
+  readonly affected_modules?: ReadonlyArray<string>;
+  readonly root_diagnostic_id?: string;
+  readonly summary?: string;
+  readonly derived_count?: number;
+  readonly affected_hier_paths?: ReadonlyArray<string>;
+}
+
+/** Raw `vericore/analysis/runFormal` VCD counterexample signal sample. */
+export interface RawVcdSignalSample {
+  readonly signal: string;
+  readonly width?: number;
+  readonly value?: string;
+  readonly prev_value?: string | null;
+}
+
+/** Raw `vericore/analysis/runFormal` VCD counterexample summary. */
+export interface RawVcdCounterexampleSummary {
+  readonly vcd_path: string;
+  readonly total_cycles: number;
+  readonly trigger_cycle: number;
+  readonly key_signals?: ReadonlyArray<RawVcdSignalSample>;
+}
+
+/** Raw `vericore/analysis/runFormal` per-property result. */
+export interface RawFormalPropertyResult {
+  readonly property?: {
+    readonly id?: string;
+    readonly rule_id?: string | null;
+    readonly signal?: string | null;
+    readonly span?: RawVeriCoreSpan | null;
+  };
+  readonly verdict?: string;
+  readonly detail?: string;
+  readonly counterexample?: RawVcdCounterexampleSummary | null;
+}
+
+/** Raw `vericore/analysis/runFormal` module report. */
+export interface RawFormalRunReport {
+  readonly module_name: string;
+  readonly source_file?: string;
+  readonly status: string;
+  readonly elapsed_ms?: number;
+  readonly max_depth?: number;
+  readonly results?: ReadonlyArray<RawFormalPropertyResult>;
+  readonly vcd_artifacts?: ReadonlyArray<RawVcdCounterexampleSummary>;
+  readonly notes?: ReadonlyArray<string>;
+}
+
+/** Raw `vericore/analysis/runFormal` job snapshot (`FormalJobSnapshot`). */
+export interface RawFormalJobSnapshot {
+  readonly job_id: string;
+  readonly module_name: string;
+  readonly state: string;
+  readonly report?: RawFormalRunReport | null;
+}
+
+const VHDL_EXT_RE = /\.(vhd|vhdl)$/i;
+const VCILM_EXT_RE = /\.vcilm$/i;
+const LIB_TEXT_EXT_RE = /\.lib$/i;
+
+/**
+ * `vericore-formal` writes counterexample VCDs with `$timescale 1ns` and `#(cycle * 10)`
+ * timestamps (`10ns = 10_000ps` per cycle).
+ */
+const VERICORE_FORMAL_CYCLE_PS = 10_000n;
+
+function isRealSourceSpan(span?: RawVeriCoreSpan | null): span is RawVeriCoreSpan {
+  if (!span || !span.file) return false;
+  const file = span.file.trim();
+  return file.length > 0 && file !== '<graph>' && file !== '<synthetic>';
 }
 
 function mapSeverity(raw?: string): DiagSeverity {
@@ -68,15 +162,83 @@ function mapTier(raw?: string): EvaluatedDiagnostic['tier'] {
 }
 
 /**
- * Translates an engine-neutral `TargetSnapshot` into `vericore/workspace/configure` params.
+ * Computes a deterministic identity key for correlating a `vericore-rpc` finding
+ * across unfiltered cluster indices and filtered/paginated diagnostic queries.
+ */
+export function diagnosticIdentityKey(f: RawVeriCoreEvaluatedFinding['finding']): string {
+  const fp = (f.ast_fingerprint ?? '').trim();
+  return [
+    f.rule_id,
+    f.hier_path ?? '',
+    f.signal ?? '',
+    fp,
+    f.span.file,
+    String(f.span.start_line),
+    String(f.span.start_col),
+    f.message,
+  ].join('|');
+}
+
+/**
+ * Resolves the best `hier_path` (including leaf signal net when separate) to pass to
+ * `vericore/analysis/getConeOfInfluence` for a finding.
+ */
+export function resolveDiagnosticHierPath(
+  hierPath?: string | null,
+  signal?: string | null,
+): string {
+  const cleanHier = (hierPath ?? '').trim();
+  const cleanSig = (signal ?? '').trim().replace(/\[.*$/, '');
+  if (!cleanSig) {
+    return cleanHier.replace(/\[.*$/, '');
+  }
+  if (!cleanHier) {
+    return cleanSig;
+  }
+  const lastSeg = cleanHier.split('.').pop()?.replace(/\[.*$/, '') ?? '';
+  if (lastSeg === cleanSig) {
+    return cleanHier.replace(/\[.*$/, '');
+  }
+  return `${cleanHier}.${cleanSig}`;
+}
+
+/**
+ * Translates an engine-neutral `TargetSnapshot` into `vericore/workspace/configure` params,
+ * routing `.vhd`/`.vhdl` sources into `vhdl_files` and `.vcilm`/`.lib` assets cleanly.
  */
 export function buildConfigureParams(snapshot: TargetSnapshot): Record<string, unknown> {
+  const sourceFiles: string[] = [];
+  const vhdlFiles: string[] = [];
+  for (const file of snapshot.sourceFiles) {
+    if (VHDL_EXT_RE.test(file)) {
+      vhdlFiles.push(file);
+    } else {
+      sourceFiles.push(file);
+    }
+  }
+
+  const libdbFiles: string[] = [];
+  const libFiles: string[] = [];
+  const vcilmFiles: string[] = [];
+  for (const libPath of snapshot.libdbPaths) {
+    if (VCILM_EXT_RE.test(libPath)) {
+      vcilmFiles.push(libPath);
+    } else if (LIB_TEXT_EXT_RE.test(libPath)) {
+      libFiles.push(libPath);
+    } else {
+      libdbFiles.push(libPath);
+    }
+  }
+
   const params: Record<string, unknown> = {
     root_dir: snapshot.rootDir,
-    source_files: snapshot.sourceFiles,
+    source_files: sourceFiles,
+    vhdl_files: vhdlFiles,
     include_dirs: snapshot.includeDirs,
     defines: snapshot.defines,
-    libdb_files: snapshot.libdbPaths,
+    libdb_files: libdbFiles,
+    lib_files: libFiles,
+    vcilm_files: vcilmFiles,
     sgdc_files: snapshot.constraintPaths,
   };
   if (snapshot.topModule) {
@@ -97,6 +259,7 @@ export function buildConfigureParams(snapshot: TargetSnapshot): Record<string, u
 export function mapEvaluatedFinding(
   raw: RawVeriCoreEvaluatedFinding,
   index: number,
+  overrides?: { readonly clusterId?: string; readonly id?: string },
 ): EvaluatedDiagnostic {
   const f = raw.finding;
   const span = createSourceSpan1Based({
@@ -109,7 +272,7 @@ export function mapEvaluatedFinding(
   const hier = f.hier_path ?? '';
   const fp = f.ast_fingerprint ?? `${f.rule_id}:${span.file}:${span.start_line}:${index}`;
   return {
-    id: `${PROVIDER_ID}:${f.rule_id}:${fp}:${index}`,
+    id: overrides?.id ?? `${PROVIDER_ID}:${f.rule_id}:${fp}:${index}`,
     providerId: PROVIDER_ID,
     rule_id: f.rule_id,
     rule_name: f.rule_name ?? f.rule_id,
@@ -120,10 +283,10 @@ export function mapEvaluatedFinding(
     hier_path: hier,
     signal: f.signal ?? undefined,
     ast_fingerprint: fp,
-    cluster_id: raw.cluster_id ?? undefined,
+    cluster_id: raw.cluster_id ?? overrides?.clusterId ?? undefined,
     waived_by: raw.waived_by ?? null,
     ref_tags: f.ref_tags ?? [],
-    has_quick_fix: Boolean(f.suggested_fix),
+    has_quick_fix: Boolean(f.quick_fix ?? f.suggested_fix),
   };
 }
 
@@ -145,22 +308,113 @@ export function mapHierarchyNodes(
 }
 
 export function mapRootCauseClusters(
-  rawClusters: ReadonlyArray<{
-    cluster_id: string;
-    root_diagnostic_id?: string;
-    summary?: string;
-    derived_count?: number;
-    affected_hier_paths?: string[];
-  }>,
+  rawClusters: ReadonlyArray<RawVeriCoreRootCauseCluster>,
+  indexedDiagnosticIds?: ReadonlyMap<number, string>,
 ): RootCauseCluster[] {
-  return rawClusters.map((c) => ({
-    providerId: PROVIDER_ID,
-    cluster_id: c.cluster_id,
-    root_diagnostic_id: c.root_diagnostic_id ?? c.cluster_id,
-    summary: c.summary ?? c.cluster_id,
-    derived_count: c.derived_count ?? 0,
-    affected_hier_paths: c.affected_hier_paths ?? [],
-  }));
+  return rawClusters.map((c) => {
+    const resolvedRootId =
+      c.root_diagnostic_id ??
+      (typeof c.root_finding_index === 'number'
+        ? indexedDiagnosticIds?.get(c.root_finding_index)
+        : undefined) ??
+      (c.root_hier_path && c.root_hier_path.trim().length > 0 ? c.root_hier_path : undefined) ??
+      c.cluster_id;
+
+    let summary = c.summary;
+    if (!summary) {
+      if (c.root_rule_id && c.root_message) {
+        const hierPrefix = c.root_hier_path ? `${c.root_hier_path}: ` : '';
+        summary = `[${c.root_rule_id}] ${hierPrefix}${c.root_message}`;
+      } else {
+        summary = c.root_message ?? c.root_hier_path ?? c.cluster_id;
+      }
+    }
+
+    const derivedCount =
+      typeof c.derived_count === 'number'
+        ? c.derived_count
+        : Array.isArray(c.derived_finding_indices)
+          ? c.derived_finding_indices.length
+          : 0;
+
+    let affectedPaths: string[];
+    if (Array.isArray(c.affected_hier_paths)) {
+      affectedPaths = [...c.affected_hier_paths];
+    } else {
+      const seen = new Set<string>();
+      affectedPaths = [];
+      for (const candidate of [c.root_hier_path, ...(c.affected_modules ?? [])]) {
+        const trimmed = candidate?.trim();
+        if (trimmed && !seen.has(trimmed)) {
+          seen.add(trimmed);
+          affectedPaths.push(trimmed);
+        }
+      }
+    }
+
+    return {
+      providerId: PROVIDER_ID,
+      cluster_id: c.cluster_id,
+      root_diagnostic_id: resolvedRootId,
+      summary,
+      derived_count: derivedCount,
+      affected_hier_paths: affectedPaths,
+    };
+  });
+}
+
+function mapConeNodeKind(rawKind?: string): SchematicNodeKind {
+  switch ((rawKind ?? '').toLowerCase()) {
+    case 'seq_flop':
+    case 'flop':
+    case 'register':
+      return 'seq_flop';
+    case 'latch':
+      return 'latch';
+    case 'module_box':
+    case 'module':
+      return 'module_box';
+    case 'port_feedthrough':
+    case 'port':
+      return 'port_feedthrough';
+    case 'blackbox_cell':
+    case 'blackbox':
+      return 'blackbox_cell';
+    case 'bus_bundle':
+    case 'bus':
+      return 'bus_bundle';
+    case 'net_tie':
+    case 'signal':
+    case 'net':
+      return 'net_tie';
+    case 'comb_loop_net':
+    case 'comb_op':
+    default:
+      return 'comb_op';
+  }
+}
+
+function mapConeNodeHighlight(
+  rawHighlight?: string,
+  isLoopMember?: boolean,
+): NonNullable<SchematicNode['highlight']> {
+  switch ((rawHighlight ?? '').toLowerCase()) {
+    case 'root_cause':
+    case 'anchor':
+      return 'root_cause';
+    case 'loop_member':
+      return 'loop_member';
+    case 'clock_domain':
+      return 'clock_domain';
+    case 'x_source':
+      return 'x_source';
+    case 'cone':
+    case 'none':
+    case '':
+      return isLoopMember ? 'loop_member' : 'none';
+    default:
+      return isLoopMember ? 'loop_member' : 'none';
+  }
 }
 
 export function mapConeSubgraph(
@@ -170,7 +424,8 @@ export function mapConeSubgraph(
       hier_path?: string;
       label?: string;
       kind?: string;
-      span?: { file: string; start_line: number; start_col: number; end_line: number; end_col: number };
+      span?: RawVeriCoreSpan | null;
+      highlight?: string;
       is_loop_member?: boolean;
     }>;
     edges?: Array<{
@@ -187,10 +442,10 @@ export function mapConeSubgraph(
 ): ConeSubgraph {
   const nodes: SchematicNode[] = (rawCone.nodes ?? []).map((n, idx) => ({
     id: n.id ?? n.hier_path ?? `n_${idx}`,
-    kind: n.kind === 'seq_flop' ? 'seq_flop' : n.kind === 'latch' ? 'latch' : 'comb_op',
+    kind: mapConeNodeKind(n.kind),
     label: n.label ?? n.hier_path ?? `node_${idx}`,
     hier_path: n.hier_path ?? n.id ?? `n_${idx}`,
-    span: n.span
+    span: isRealSourceSpan(n.span)
       ? createSourceSpan1Based({
           file: n.span.file,
           start_line: Math.max(1, n.span.start_line),
@@ -199,7 +454,7 @@ export function mapConeSubgraph(
           end_col: Math.max(1, n.span.end_col),
         })
       : undefined,
-    highlight: n.is_loop_member ? 'loop_member' : 'none',
+    highlight: mapConeNodeHighlight(n.highlight, n.is_loop_member),
   }));
   const edges: SchematicEdge[] = (rawCone.edges ?? []).map((e, idx) => ({
     id: e.id ?? `e_${idx}`,
@@ -216,4 +471,86 @@ export function mapConeSubgraph(
     nodes,
     edges,
   };
+}
+
+function buildKeySignalAnchors(
+  moduleName: string,
+  samples?: ReadonlyArray<RawVcdSignalSample>,
+  fallbackSignal?: string | null,
+): ObjectAnchor[] {
+  const seen = new Set<string>();
+  const anchors: ObjectAnchor[] = [];
+  const pushSignal = (rawSig?: string | null) => {
+    const trimmed = rawSig?.trim();
+    if (!trimmed) return;
+    const hier =
+      moduleName && !trimmed.startsWith(`${moduleName}.`) && trimmed !== moduleName
+        ? `${moduleName}.${trimmed}`
+        : trimmed;
+    if (seen.has(hier)) return;
+    seen.add(hier);
+    anchors.push({
+      hier_path: hier,
+      module_name: moduleName || hier.split('.')[0] || hier,
+    });
+  };
+
+  for (const sample of samples ?? []) {
+    pushSignal(sample.signal);
+  }
+  if (anchors.length === 0) {
+    pushSignal(fallbackSignal);
+  }
+  return anchors;
+}
+
+/**
+ * Extracts neutral `TraceJumpSpec` waveform jump payloads from a `vericore/analysis/runFormal`
+ * job snapshot (`FormalJobSnapshot`).
+ */
+export function mapFormalReportToTraceSpecs(
+  snapshot: RawFormalJobSnapshot | null | undefined,
+): TraceJumpSpec[] {
+  const report = snapshot?.report;
+  if (!report) return [];
+  const moduleName = report.module_name || snapshot.module_name || '';
+  const specs: TraceJumpSpec[] = [];
+  const seenPaths = new Set<string>();
+
+  for (const res of report.results ?? []) {
+    const cex = res.counterexample;
+    if (!cex?.vcd_path || seenPaths.has(cex.vcd_path)) continue;
+    seenPaths.add(cex.vcd_path);
+    const prop = res.property;
+    const originSpan = isRealSourceSpan(prop?.span)
+      ? createSourceSpan1Based({
+          file: prop.span.file,
+          start_line: Math.max(1, prop.span.start_line),
+          start_col: Math.max(1, prop.span.start_col),
+          end_line: Math.max(1, prop.span.end_line),
+          end_col: Math.max(1, prop.span.end_col),
+        })
+      : undefined;
+    specs.push({
+      source: 'formal',
+      wavePath: cex.vcd_path,
+      focusTimePs: BigInt(Math.max(0, Math.trunc(cex.trigger_cycle))) * VERICORE_FORMAL_CYCLE_PS,
+      keySignals: buildKeySignalAnchors(moduleName, cex.key_signals, prop?.signal),
+      originSpan,
+      diagnosticId: prop?.rule_id ?? prop?.id ?? undefined,
+    });
+  }
+
+  for (const art of report.vcd_artifacts ?? []) {
+    if (!art?.vcd_path || seenPaths.has(art.vcd_path)) continue;
+    seenPaths.add(art.vcd_path);
+    specs.push({
+      source: 'formal',
+      wavePath: art.vcd_path,
+      focusTimePs: BigInt(Math.max(0, Math.trunc(art.trigger_cycle))) * VERICORE_FORMAL_CYCLE_PS,
+      keySignals: buildKeySignalAnchors(moduleName, art.key_signals),
+    });
+  }
+
+  return specs;
 }
