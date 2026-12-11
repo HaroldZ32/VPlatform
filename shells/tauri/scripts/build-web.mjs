@@ -29,13 +29,13 @@ fs.copyFileSync(path.join(TAURI_ROOT, 'web', 'tauri_entry.mjs'), path.join(OUT_W
 
 const htmlPath = path.join(OUT_WEB, 'index.html');
 const originalHtml = fs.readFileSync(htmlPath, 'utf8');
-const updatedHtml = originalHtml.replace(
-  'src="./bootstrap.mjs"',
-  'src="./tauri_entry.mjs"',
-);
-if (updatedHtml === originalHtml) {
-  throw new Error('Failed to wire tauri_entry.mjs into index.html');
+const entry = 'src="./bootstrap.mjs"';
+const copiedCsp = /<meta\s+http-equiv="Content-Security-Policy"[^>]*>\s*/i;
+if (!originalHtml.includes(entry) || !copiedCsp.test(originalHtml)) {
+  throw new Error('Tauri bundle requires the shared bootstrap entry and Electron CSP');
 }
+// Tauri sets its own CSP, including the inline import map hash.
+const updatedHtml = originalHtml.replace(copiedCsp, '').replace(entry, 'src="./tauri_entry.mjs"');
 fs.writeFileSync(htmlPath, updatedHtml);
 
 console.log(`tauri-shell web bundle built -> ${OUT_WEB}`);

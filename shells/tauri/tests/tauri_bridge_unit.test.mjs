@@ -6,10 +6,31 @@ import { fileURLToPath } from 'node:url';
 import { encodeBinaryFrame } from '@vplatform/contracts';
 import {
   TAURI_CHANNEL_TAG_BINARY,
+  TAURI_CHANNEL_TAG_CLOSED,
   TAURI_CHANNEL_TAG_CONTROL,
   TauriChannelTransport,
 } from '../web/tauri_bridge.mjs';
-import { bootstrapTauriWorkbench, resolveConnectSpecFromSearch } from '../web/tauri_entry.mjs';
+import {
+  bootstrapTauriWorkbench,
+  resolveConnectSpecFromSearch,
+  resolveTauriPluginAssetUrl,
+} from '../web/tauri_entry.mjs';
+
+function packet(tag, text) {
+  const bytes = new TextEncoder().encode(text);
+  const packet = new Uint8Array(1 + bytes.length);
+  packet[0] = tag;
+  packet.set(bytes, 1);
+  return packet;
+}
+
+function replyToPing(args, deliver) {
+  const request = JSON.parse(args.json);
+  if (request.method === 'host/ping') {
+    const response = JSON.stringify({ jsonrpc: '2.0', id: request.id, result: { ok: true } });
+    deliver(packet(TAURI_CHANNEL_TAG_CONTROL, response).buffer);
+  }
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -91,6 +112,7 @@ test('TauriChannelTransport implements Contract 0 HostTransport over tauri::ipc:
 test('bootstrapTauriWorkbench connects TauriChannelTransport onto window.vplatformBridge BEFORE loading workbench bootstrap', async () => {
   const order = [];
   const connectCalls = [];
+  let channel;
   const fakeWindow = {
     location: { search: '?sshHost=eda-srv-01&sshUser=icdev&sshPort=2222' },
     __TAURI__: {
@@ -102,6 +124,9 @@ test('bootstrapTauriWorkbench connects TauriChannelTransport onto window.vplatfo
           if (cmd === 'vp_host_connect') {
             order.push('connect');
             connectCalls.push(args.spec);
+            channel = args.onEvent;
+          } else if (cmd === 'vp_control_send') {
+            replyToPing(args, channel.onmessage);
           }
         },
       },
@@ -134,4 +159,67 @@ test('bootstrapTauriWorkbench connects TauriChannelTransport onto window.vplatfo
   assert.ok(fs.existsSync(path.resolve(__dirname, '../dist/web/tauri_entry.mjs')));
   assert.ok(fs.existsSync(path.resolve(__dirname, '../dist/web/tauri_bridge.mjs')));
   assert.ok(fs.existsSync(path.resolve(__dirname, '../dist/web/bootstrap.mjs')));
+  assert.ok(!builtHtml.includes('http-equiv="Content-Security-Policy"'));
+});
+
+test('native closure rejects pending RPCs once and stale packets cannot affect a reconnect', { timeout: 1000 }, async () => {
+  const events = new Map();
+  const closed = [];
+  const transport = new TauriChannelTransport({
+    createChannel: (deliver) => deliver,
+    async invoke(command, args) {
+      if (command === 'vp_host_connect') events.set(args.sessionId, args.onEvent);
+      if (command === 'vp_control_send') replyToPing(args, events.get(args.sessionId));
+    },
+  });
+  transport.onNotification('host/transport.closed', ({ reason }) => closed.push(reason));
+  await transport.connect();
+  const first = [...events.values()][0];
+  const stream = transport.openBinaryStream(12, () => {});
+  const rejected = assert.rejects(transport.request('host/example'), /Host closed its output/);
+  first(packet(TAURI_CHANNEL_TAG_CLOSED, 'Host closed its output').buffer);
+  await rejected;
+  assert.equal(transport.isConnected, false);
+  assert.deepEqual(closed, ['Host closed its output']);
+
+  await transport.connect();
+  first(packet(TAURI_CHANNEL_TAG_CLOSED, 'Old session closed').buffer);
+  assert.equal(transport.isConnected, true);
+  assert.deepEqual(closed, ['Host closed its output']);
+  assert.throws(() => stream.write(new Uint8Array()), /stream session is disconnected/);
+  assert.deepEqual(await transport.request('host/ping'), { ok: true });
+  await transport.disconnect();
+});
+
+test('startup failure keeps the workbench available for retry', async () => {
+  let channel;
+  let attempts = 0;
+  const fakeWindow = {
+    __TAURI__: {
+      core: {
+        Channel: class MockChannel {},
+        async invoke(command, args) {
+          if (command === 'vp_host_connect') {
+            if (++attempts === 1) throw new Error('Could not start host');
+            channel = args.onEvent;
+          }
+          if (command === 'vp_control_send') replyToPing(args, channel.onmessage);
+        },
+      },
+    },
+  };
+  await bootstrapTauriWorkbench(fakeWindow, async () => {
+    assert.equal(fakeWindow.vplatformBridge.isConnected, false);
+    assert.equal(fakeWindow.vplatformBridge.connectionError, 'Could not start host');
+  });
+  await fakeWindow.vplatformBridge.connect();
+  assert.equal(fakeWindow.vplatformBridge.isConnected, true);
+  assert.equal(fakeWindow.vplatformBridge.connectionError, undefined);
+  await fakeWindow.vplatformBridge.disconnect();
+});
+
+test('Tauri plugin URLs preserve directory structure and use the native WebView scheme', () => {
+  const record = { id: 'fixture-plugin', manifest: { web: { entry: 'web/nested folder/index.mjs' } } };
+  assert.equal(resolveTauriPluginAssetUrl(record, 'tauri:'), 'vp-plugin://localhost/fixture-plugin/web/nested%20folder/index.mjs');
+  assert.equal(resolveTauriPluginAssetUrl(record, 'https:'), 'https://vp-plugin.localhost/fixture-plugin/web/nested%20folder/index.mjs');
 });

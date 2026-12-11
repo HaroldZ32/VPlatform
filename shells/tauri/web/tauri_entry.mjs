@@ -27,10 +27,38 @@ export function resolveConnectSpecFromSearch(search = '') {
   };
 }
 
-/**
- * Initializes and connects `TauriChannelTransport` on `targetWindow.vplatformBridge`,
- * then loads the shared workbench bootstrap module.
- */
+export function resolveTauriPluginAssetUrl(record, protocol) {
+  const origin = protocol === 'http:' || protocol === 'https:'
+    ? `${protocol}//vp-plugin.localhost`
+    : 'vp-plugin://localhost';
+  const entry = record.manifest.web.entry.split('/').map(encodeURIComponent).join('/');
+  return `${origin}/${encodeURIComponent(record.id)}/${entry}`;
+}
+
+function installRetry(targetWindow, transport, connect) {
+  const document = targetWindow.document;
+  const status = document?.getElementById('vp-status-ipc');
+  if (!status) return;
+  const retry = document.createElement('button');
+  retry.type = 'button';
+  retry.className = 'vp-status-pill';
+  retry.textContent = 'Reconnect host';
+  retry.hidden = true;
+  status.after(retry);
+  transport.onNotification('host/transport.connected', () => { retry.hidden = true; });
+  transport.onNotification('host/transport.closed', () => { retry.hidden = false; });
+  retry.addEventListener('click', async () => {
+    retry.disabled = true;
+    status.textContent = 'IPC: reconnecting';
+    try {
+      await connect();
+    } catch (error) {
+      status.textContent = `IPC: disconnected — ${error.message}`;
+    } finally {
+      retry.disabled = false;
+    }
+  });
+}
 export async function bootstrapTauriWorkbench(targetWindow, loadBootstrap) {
   const core = targetWindow?.__TAURI__?.core;
   if (core && typeof core.invoke === 'function' && typeof core.Channel === 'function') {
@@ -43,11 +71,22 @@ export async function bootstrapTauriWorkbench(targetWindow, loadBootstrap) {
       },
     });
     const spec = resolveConnectSpecFromSearch(targetWindow.location?.search ?? '');
-    await transport.connect(spec);
+    const connect = () => transport.connect(spec);
     targetWindow.vplatformBridge = transport;
+    targetWindow.vplatformPluginAssetUrl = (record) => {
+      if (spec.kind === 'ssh') throw new Error('Plugin web assets require a local host connection');
+      return resolveTauriPluginAssetUrl(record, targetWindow.location?.protocol);
+    };
+    installRetry(targetWindow, transport, connect);
     targetWindow.addEventListener?.('beforeunload', () => {
       void transport.disconnect();
     });
+    try {
+      await connect();
+    } catch (error) {
+      const status = targetWindow.document?.getElementById('vp-status-ipc');
+      if (status) status.textContent = `IPC: disconnected — ${error.message}`;
+    }
   }
   await loadBootstrap();
 }

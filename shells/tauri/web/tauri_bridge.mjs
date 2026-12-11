@@ -1,10 +1,7 @@
 /**
- * Tauri V2 `tauri::ipc::Channel<Vec<u8>>` adapter implementing VPlatform Contract 0 `HostTransport`
- * (`mode: 'tauri-ipc'`) with strictly zero TCP listening ports.
- *
- * Wire envelope over Tauri Channel:
- *   byte 0 == 0x01: UTF-8 JSON-RPC 2.0 control message (response or server notification)
- *   byte 0 == 0x02: Raw 9-byte little-endian BinaryFrameHeader + binary payload (PTY / Task / VPW1 LOD)
+ * Tauri IPC channel adapter for VPlatform HostTransport.
+ * The first byte identifies the payload: JSON-RPC (0x01), a binary frame (0x02),
+ * or a UTF-8 host closure reason (0x03).
  */
 
 import {
@@ -15,8 +12,10 @@ import {
 
 export const TAURI_CHANNEL_TAG_CONTROL = 0x01;
 export const TAURI_CHANNEL_TAG_BINARY = 0x02;
+export const TAURI_CHANNEL_TAG_CLOSED = 0x03;
 
 const utf8Decoder = new TextDecoder('utf-8');
+const STARTUP_TIMEOUT_MS = 10_000;
 
 export class TauriChannelTransport {
   readonlyMode = 'tauri-ipc';
@@ -26,7 +25,8 @@ export class TauriChannelTransport {
   #pending = new Map();
   #notifHandlers = new Map();
   #binaryHandlers = new Map();
-  #connected = false;
+  #session;
+  #connectionError;
 
   /**
    * @param {{
@@ -47,23 +47,63 @@ export class TauriChannelTransport {
   }
 
   get isConnected() {
-    return this.#connected;
+    return this.#session?.connected === true;
   }
 
-  async connect(spec = { kind: 'local' }) {
-    const channel = this.#createChannel((raw) => this.handleChannelPacket(raw));
-    await this.#invoke('vp_host_connect', { spec, onEvent: channel });
-    this.#connected = true;
+  get connectionError() {
+    return this.#connectionError;
   }
 
-  /**
-   * Decodes one envelope delivered from Rust `tauri::ipc::Channel<Vec<u8>>`.
-   */
-  handleChannelPacket(raw) {
-    const bytes = raw instanceof Uint8Array ? raw : Uint8Array.from(raw);
+  connect(spec = { kind: 'local' }) {
+    if (this.#session) return this.#session.ready;
+    const session = { id: crypto.getRandomValues(new Uint32Array(4)).join('-'), connected: false };
+    this.#session = session;
+    this.#connectionError = undefined;
+    session.ready = this.#start(session, spec);
+    return session.ready;
+  }
+
+  async #start(session, spec) {
+    let timeout;
+    try {
+      const channel = this.#createChannel((raw) => {
+        if (this.#session === session) this.#handlePacket(session, raw);
+      });
+      const startup = async () => {
+        await this.#invoke('vp_host_connect', { spec, sessionId: session.id, onEvent: channel });
+        if (this.#session !== session) {
+          await this.#stopNative(session);
+          throw session.error;
+        }
+        const pong = await this.#request(session, 'host/ping', {});
+        if (pong?.ok !== true) throw new Error('Host did not acknowledge startup');
+      };
+      const deadline = new Promise((_, reject) => {
+        timeout = setTimeout(() => reject(new Error('Host startup timed out')), STARTUP_TIMEOUT_MS);
+      });
+      await Promise.race([startup(), deadline]);
+      if (this.#session !== session) throw session.error;
+      session.connected = true;
+      this.#publish('host/transport.connected', {});
+    } catch (cause) {
+      const error = cause instanceof Error ? cause : new Error(String(cause));
+      if (this.#retire(session, error)) await this.#stopNative(session);
+      throw error;
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  #handlePacket(session, raw) {
+    const bytes = raw instanceof ArrayBuffer ? new Uint8Array(raw) : Uint8Array.from(raw);
     if (bytes.byteLength < 2) return;
     const tag = bytes[0];
     const body = bytes.subarray(1);
+
+    if (tag === TAURI_CHANNEL_TAG_CLOSED) {
+      this.#retire(session, new Error(utf8Decoder.decode(body)));
+      return;
+    }
 
     if (tag === TAURI_CHANNEL_TAG_CONTROL) {
       const msg = JSON.parse(utf8Decoder.decode(body));
@@ -78,12 +118,7 @@ export class TauriChannelTransport {
           }
         }
       } else if (msg.method) {
-        const set = this.#notifHandlers.get(msg.method);
-        if (set) {
-          for (const fn of set) {
-            fn(msg.params);
-          }
-        }
+        this.#publish(msg.method, msg.params);
       }
       return;
     }
@@ -105,25 +140,51 @@ export class TauriChannelTransport {
   }
 
   request(method, params = {}) {
-    if (!this.#connected) {
-      return Promise.reject(new Error('TauriChannelTransport is not connected'));
+    const session = this.#session;
+    if (!session?.connected) {
+      return Promise.reject(new Error(this.#connectionError ?? 'Host is not connected'));
     }
+    return this.#request(session, method, params);
+  }
+
+  #request(session, method, params) {
     const id = this.#nextId++;
-    const msg = { jsonrpc: '2.0', id, method, params };
+    const json = JSON.stringify({ jsonrpc: '2.0', id, method, params });
     return new Promise((resolve, reject) => {
       this.#pending.set(id, { resolve, reject });
-      Promise.resolve(this.#invoke('vp_control_send', { json: JSON.stringify(msg) })).catch((err) => {
-        if (this.#pending.delete(id)) {
-          reject(err);
-        }
+      this.#send(session, 'vp_control_send', { json }).catch((error) => {
+        if (this.#pending.delete(id)) reject(error);
       });
     });
   }
 
   notify(method, params = {}) {
-    if (!this.#connected) return;
-    const msg = { jsonrpc: '2.0', method, params };
-    void Promise.resolve(this.#invoke('vp_control_send', { json: JSON.stringify(msg) })).catch(() => {});
+    const session = this.#session;
+    if (!session?.connected) return;
+    const json = JSON.stringify({ jsonrpc: '2.0', method, params });
+    void this.#send(session, 'vp_control_send', { json }).catch((error) => {
+      console.error('Host notification could not be sent', error);
+    });
+  }
+
+  async #send(session, command, args) {
+    try {
+      await this.#invoke(command, { ...args, sessionId: session.id });
+    } catch (cause) {
+      const error = cause instanceof Error ? cause : new Error(String(cause));
+      if (this.#retire(session, error)) await this.#stopNative(session);
+      throw error;
+    }
+  }
+
+  #publish(method, params) {
+    for (const fn of this.#notifHandlers.get(method) ?? []) {
+      try {
+        fn(params);
+      } catch (error) {
+        console.error(`Host notification handler failed for ${method}`, error);
+      }
+    }
   }
 
   onNotification(method, handler) {
@@ -140,6 +201,7 @@ export class TauriChannelTransport {
   }
 
   openBinaryStream(streamId, onChunk) {
+    const session = this.#session;
     let set = this.#binaryHandlers.get(streamId);
     if (!set) {
       set = new Set();
@@ -148,28 +210,46 @@ export class TauriChannelTransport {
     set.add(onChunk);
     return {
       write: (data, flags = 0) => {
-        if (!this.#connected) {
-          throw new Error('TauriChannelTransport is not connected');
+        if (!session?.connected || this.#session !== session) {
+          throw new Error('Host stream session is disconnected');
         }
         const payload = data instanceof Uint8Array ? data : new Uint8Array(data);
         const frame = encodeBinaryFrame(streamId, flags, payload);
-        void Promise.resolve(this.#invoke('vp_binary_send', { bytes: Array.from(frame) })).catch(
-          () => {},
-        );
+        void this.#send(session, 'vp_binary_send', { bytes: Array.from(frame) }).catch((error) => {
+          console.error('Host binary frame could not be sent', error);
+        });
       },
       close: () => {
         set.delete(onChunk);
-        if (set.size === 0) this.#binaryHandlers.delete(streamId);
+        if (set.size === 0 && this.#binaryHandlers.get(streamId) === set) this.#binaryHandlers.delete(streamId);
       },
     };
   }
 
-  async disconnect() {
-    this.#connected = false;
-    for (const [, waiter] of this.#pending) {
-      waiter.reject(new Error('TauriChannelTransport disconnected'));
-    }
+  #retire(session, error) {
+    if (this.#session !== session) return false;
+    this.#session = undefined;
+    session.error = error;
+    this.#connectionError = error.message;
+    for (const waiter of this.#pending.values()) waiter.reject(error);
     this.#pending.clear();
-    await Promise.resolve(this.#invoke('vp_host_disconnect', {})).catch(() => {});
+    this.#binaryHandlers.clear();
+    this.#publish('host/transport.closed', { reason: error.message });
+    return true;
+  }
+
+  async #stopNative(session) {
+    try {
+      await this.#invoke('vp_host_disconnect', { sessionId: session.id });
+    } catch (error) {
+      console.error('Host session could not be closed', error);
+    }
+  }
+
+  async disconnect() {
+    const session = this.#session;
+    if (!session) return;
+    this.#retire(session, new Error('Host disconnected'));
+    await this.#stopNative(session);
   }
 }
