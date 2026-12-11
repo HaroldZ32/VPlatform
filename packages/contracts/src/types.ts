@@ -103,6 +103,8 @@ export interface TargetSnapshot {
   readonly topModule?: string;
   readonly paramOverrides: Record<string, string>;
   readonly filelists: string[];
+  readonly projectFilelists?: string[];
+  readonly targetFilelists?: string[];
   readonly sourceFiles: string[];
   readonly externalFiles: string[];
   readonly includeDirs: string[];

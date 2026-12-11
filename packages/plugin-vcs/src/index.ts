@@ -349,18 +349,21 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
     rerender();
   };
 
-  const runPanelAction = async (action: () => Promise<unknown>): Promise<void> => {
+  const runPanelAction = async <T>(action: () => Promise<T>): Promise<T | undefined> => {
     panelError = '';
     panelMessage = 'Working…';
     rerender();
     try {
-      await action();
+      const value = await action();
       if (panelMessage === 'Working…') panelMessage = '';
+      rerender();
+      return value;
     } catch (err) {
       panelMessage = '';
       reportError(err);
+      rerender();
+      return undefined;
     }
-    rerender();
   };
 
   const writeFromPanel = async (params: VcsWriteParams): Promise<boolean> => {
@@ -790,27 +793,27 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
         if (!msg || commitPending) return;
         commitPending = true;
         rerender();
-        const paths = checkedCommitPaths.size > 0 ? Array.from(checkedCommitPaths) : undefined;
-        const ok = await new Promise<boolean>((resolve) => {
-          void runPanelAction(async () => {
-            const success = await writeFromPanel({
+        try {
+          const paths = checkedCommitPaths.size > 0 ? Array.from(checkedCommitPaths) : undefined;
+          const ok = await runPanelAction(() =>
+            writeFromPanel({
               op: backend === 'svn' ? 'svn_commit' : 'git_commit',
               message: msg,
               paths,
               author: backend === 'git' && commitAuthorDraft.trim() ? commitAuthorDraft.trim() : undefined,
               amend: backend === 'git' ? commitAmendDraft : false,
-            });
-            resolve(success);
-          });
-        });
-        commitPending = false;
-        if (ok) {
-          commitDraft = '';
-          commitAmendDraft = false;
-          checkedCommitPaths.clear();
-          activeDialog = undefined;
+            }),
+          );
+          if (ok) {
+            commitDraft = '';
+            commitAmendDraft = false;
+            checkedCommitPaths.clear();
+            activeDialog = undefined;
+          }
+        } finally {
+          commitPending = false;
+          rerender();
         }
-        rerender();
       });
 
       drawer.append(form);

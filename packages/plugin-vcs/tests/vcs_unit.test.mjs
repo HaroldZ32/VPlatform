@@ -301,3 +301,200 @@ test('VcsPlugin exposes VEdit-aligned SVN capability gating and extended info/sh
   await fiber.dispose();
   await root.fiber.dispose();
 });
+
+test('VcsPlugin commit drawer settles and resets commitPending when host write rejects', async () => {
+  class MiniEl {
+    constructor(tag) {
+      this.tagName = tag.toUpperCase();
+      this.className = '';
+      this.textContent = '';
+      this.title = '';
+      this.type = '';
+      this.value = '';
+      this.placeholder = '';
+      this.disabled = false;
+      this.checked = false;
+      this.rows = 3;
+      this.style = {};
+      this.children = [];
+      this.listeners = new Map();
+      this._innerHTML = '';
+    }
+    get innerHTML() {
+      return this._innerHTML;
+    }
+    set innerHTML(val) {
+      this._innerHTML = String(val);
+      if (val === '') this.children = [];
+    }
+    append(...nodes) {
+      this.children.push(...nodes);
+    }
+    setAttribute() {}
+    addEventListener(type, fn) {
+      let arr = this.listeners.get(type);
+      if (!arr) {
+        arr = [];
+        this.listeners.set(type, arr);
+      }
+      arr.push(fn);
+    }
+    async dispatchEvent(type, ev = {}) {
+      for (const fn of this.listeners.get(type) ?? []) {
+        await fn({ preventDefault() {}, stopPropagation() {}, ...ev });
+      }
+    }
+  }
+
+  const findAll = (el, pred, out = []) => {
+    if (pred(el)) out.push(el);
+    for (const ch of el.children) findAll(ch, pred, out);
+    return out;
+  };
+
+  const prevDoc = globalThis.document;
+  globalThis.document = { createElement: (tag) => new MiniEl(tag) };
+  try {
+    const root = new Context();
+    const commands = new Map();
+    const panelFactories = new Map();
+    let shouldReject = true;
+    let commitAttempts = 0;
+
+    class MockTransport extends Service {
+      constructor(ctx) {
+        super(ctx, 'transport');
+        this.mode = 'mock';
+      }
+      async request(method, params) {
+        if (method === 'host/vcs.status') {
+          return {
+            backend: 'svn',
+            working_tree: '/proj/soc',
+            branch: 'trunk',
+            changes: [{ path: 'rtl/alu.sv', kind: 'modified', staged: false }],
+            note: null,
+          };
+        }
+        if (method === 'host/vcs.info') {
+          return {
+            backend: 'svn',
+            working_tree: '/proj/soc',
+            branch: 'trunk',
+            revision: 'r10',
+            refs: [],
+            remotes: [],
+            stashes: [],
+          };
+        }
+        if (method === 'host/vcs.write' && params.op === 'svn_commit') {
+          commitAttempts += 1;
+          if (shouldReject) {
+            throw new Error('simulated transport disconnect');
+          }
+          return {
+            requires_confirmation: false,
+            outcome: { backend: 'svn', op: 'svn_commit', success: true, stdout: 'Committed r11', stderr: '' },
+          };
+        }
+        return {};
+      }
+      notify() {}
+      onNotification() {
+        return () => {};
+      }
+      openBinaryStream() {
+        return { write() {}, close() {} };
+      }
+    }
+    class MockLayout extends Service {
+      constructor(ctx) {
+        super(ctx, 'layout');
+      }
+      registerPanelComponent(name, factory) {
+        panelFactories.set(name, factory);
+        return () => panelFactories.delete(name);
+      }
+      openPanel() {
+        return () => {};
+      }
+      closePanel() {}
+      listPanels() {
+        return [];
+      }
+      setVncCrispMode() {}
+      isVncCrispMode() {
+        return false;
+      }
+      exportLayoutJson() {
+        return {};
+      }
+      restoreLayoutJson() {}
+    }
+    class MockCommand extends Service {
+      constructor(ctx) {
+        super(ctx, 'command');
+      }
+      registerCommand(cmd) {
+        commands.set(cmd.id, cmd);
+        return () => commands.delete(cmd.id);
+      }
+      async executeCommand(id, ...args) {
+        return commands.get(id).handler(...args);
+      }
+      listCommands() {
+        return Array.from(commands.values());
+      }
+    }
+
+    await root.use(MockTransport);
+    await root.use(MockLayout);
+    await root.use(MockCommand);
+
+    const fiber = root.use(VcsPlugin, { openPanelOnStart: false });
+    await fiber;
+
+    const container = new MiniEl('div');
+    const disposePanel = panelFactories.get('vcs-panel')(container);
+    await root.command.executeCommand('vcs.status');
+    await new Promise((r) => setImmediate(r));
+
+    // Open Commit drawer.
+    const commitTrigger = findAll(container, (e) => e.tagName === 'BUTTON' && e.textContent === 'Commit…')[0];
+    assert.ok(commitTrigger, 'Commit… action button must exist');
+    await commitTrigger.dispatchEvent('click');
+
+    // Fill commit message and submit while host write rejects.
+    const msgArea = findAll(container, (e) => e.tagName === 'TEXTAREA')[0];
+    assert.ok(msgArea, 'Commit message textarea must exist');
+    msgArea.value = 'Fix RTL timing';
+    await msgArea.dispatchEvent('input');
+
+    const form = findAll(container, (e) => e.tagName === 'FORM')[0];
+    await form.dispatchEvent('submit');
+    assert.equal(commitAttempts, 1);
+
+    // After rejection, commitPending MUST be cleared so submit button is re-enabled for retry!
+    const retryBtn = findAll(container, (e) => e.tagName === 'BUTTON' && e.type === 'submit')[0];
+    assert.ok(retryBtn, 'Commit submit button must still be visible after error');
+    assert.equal(retryBtn.disabled, false, 'Commit button must not remain permanently disabled after rejection');
+    assert.equal(retryBtn.textContent, 'Commit');
+
+    // Retrying after transport recovers succeeds and closes the drawer.
+    shouldReject = false;
+    const retryForm = findAll(container, (e) => e.tagName === 'FORM')[0];
+    await retryForm.dispatchEvent('submit');
+    assert.equal(commitAttempts, 2);
+    assert.equal(
+      findAll(container, (e) => e.className === 'vp-vcs-dialog-drawer').length,
+      0,
+      'Commit drawer must close after successful retry',
+    );
+
+    disposePanel?.();
+    await fiber.dispose();
+    await root.fiber.dispose();
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});

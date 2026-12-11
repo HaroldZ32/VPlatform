@@ -13,13 +13,17 @@ import {
   collapseAllFilesInContainer,
   disposeFilesScaffold,
   flattenVisibleFilesTree,
+  getExpandedDirsInContainer,
   isFilelistFileName,
   markDirLoadingInContainer,
+  pruneExpandedDirsInContainer,
   renderFilesPanel,
   renderProjectPanel,
+  reorderScopedFilelist,
   requestFilesInlinePrompt,
   revealPathInFilesContainer,
   type FilesTreeFlatRow,
+  type ScopedFilelistRow,
 } from './panels.js';
 import {
   buildFilesTreeViewModel,
@@ -140,7 +144,10 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
       lastListingRootDir = undefined;
       return;
     }
-    if (clearLazyCache || lastListingRootDir !== snap.rootDir) {
+    const rootChanged = lastListingRootDir !== snap.rootDir;
+    const expandedToRefresh =
+      clearLazyCache && !rootChanged ? getExpandedDirsInContainer(filesContainer) : [];
+    if (rootChanged) {
       loadedDirs = new Map<string, WorkspaceFileNode[]>();
       lastListingRootDir = snap.rootDir;
     }
@@ -148,8 +155,35 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
       // Depth 0 reads ONLY the workspace root's direct children (1 readdir, 0 recursion).
       // Deeper directories are loaded lazily on demand when expanded via `listDir`.
       const listing = await ctx.workspace.listFiles(0);
-      if (!disposed) {
-        latestListing = listing;
+      if (disposed) return;
+      latestListing = listing;
+
+      // When invalidating the lazy cache for the SAME workspace root (e.g. `workspace.reload`
+      // or hot-reload), refresh every currently expanded directory in parallel so expanded
+      // folders never appear empty until collapsed and re-expanded.
+      if (clearLazyCache && !rootChanged) {
+        const nextLoaded = new Map<string, WorkspaceFileNode[]>();
+        const missingDirs: string[] = [];
+        if (expandedToRefresh.length > 0 && ctx.workspace.listDir) {
+          const listDirFn = ctx.workspace.listDir.bind(ctx.workspace);
+          await Promise.all(
+            expandedToRefresh.map(async (dirPath) => {
+              try {
+                const res = await listDirFn(dirPath);
+                nextLoaded.set(dirPath, [...res.entries]);
+              } catch {
+                missingDirs.push(dirPath);
+              }
+            }),
+          );
+        } else if (expandedToRefresh.length > 0) {
+          // Fallback when host lacks `listDir`: clear stale expanded flags so UI stays honest.
+          missingDirs.push(...expandedToRefresh);
+        }
+        if (!disposed) {
+          loadedDirs = nextLoaded;
+          pruneExpandedDirsInContainer(filesContainer, missingDirs);
+        }
       }
     } catch {
       if (!disposed) {
@@ -658,15 +692,13 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
 
   const showFilelistContextMenu = (
     pos: { readonly x: number; readonly y: number },
-    filePath: string,
-    index: number,
-    total: number,
-    scope: WorkspaceFilelistScope,
+    row: ScopedFilelistRow,
   ): void => {
     const menu = ctx.get('contextMenu');
     if (!menu) return;
-    const snap = ctx.workspace.getActiveSnapshot();
-    const list = snap?.filelists ?? [];
+    const filePath = row.path;
+    const moveUp = reorderScopedFilelist(row, -1);
+    const moveDown = reorderScopedFilelist(row, 1);
     menu.show(pos, [
       {
         label: 'Open in Editor',
@@ -679,28 +711,24 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
       { separator: true },
       {
         label: 'Move Up',
-        disabled: index <= 0,
+        disabled: !moveUp,
         action: () => {
-          if (index <= 0) return;
-          const next = [...list];
-          [next[index - 1], next[index]] = [next[index]!, next[index - 1]!];
-          void setFilelists(next, scope, true).catch(() => {});
+          if (!moveUp) return;
+          void setFilelists(moveUp.nextPaths, moveUp.scope, true).catch(() => {});
         },
       },
       {
         label: 'Move Down',
-        disabled: index >= total - 1,
+        disabled: !moveDown,
         action: () => {
-          if (index >= total - 1) return;
-          const next = [...list];
-          [next[index], next[index + 1]] = [next[index + 1]!, next[index]!];
-          void setFilelists(next, scope, true).catch(() => {});
+          if (!moveDown) return;
+          void setFilelists(moveDown.nextPaths, moveDown.scope, true).catch(() => {});
         },
       },
       {
         label: 'Remove Filelist',
         danger: true,
-        action: () => void removeFilelist(filePath, scope, true).catch(() => {}),
+        action: () => void removeFilelist(filePath, row.scope, true).catch(() => {}),
       },
       { separator: true },
       {

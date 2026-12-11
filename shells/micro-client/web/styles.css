@@ -1552,6 +1552,23 @@ body,
   min-width: 18px;
 }
 
+.vp-filelist-scope-badge {
+  flex: 0 0 auto;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--vp-text-muted);
+  background: var(--vp-surface-alt);
+  border: 1px solid var(--vp-border);
+}
+
+.vp-filelist-scope-target {
+  color: var(--vp-accent);
+  border-color: var(--vp-accent);
+  background: var(--vp-info-bg);
+}
+
 .vp-filelist-name {
   flex: 1 1 auto;
   min-width: 0;

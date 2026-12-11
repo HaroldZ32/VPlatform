@@ -6,7 +6,11 @@ import WorkspacePlugin, {
   buildFilesTreeViewModel,
   buildProjectPanelViewModel,
 } from '../dist/index.js';
-import { flattenVisibleFilesTree } from '../dist/panels.js';
+import {
+  buildScopedFilelistRows,
+  flattenVisibleFilesTree,
+  reorderScopedFilelist,
+} from '../dist/panels.js';
 
 test('buildFilesTreeViewModel groups external IP under From filelist (N) and rolls up active diagnostics', () => {
   const snapshot = {
@@ -725,4 +729,266 @@ test('WorkspacePlugin multi-filelist commands forward import, reorder, and remov
 
   await fiber.dispose();
   await root.fiber.dispose();
+});
+
+test('scoped filelist rows reorder only within their owning scope without leaking target filelists into project', () => {
+  const vm = buildProjectPanelViewModel(
+    {
+      snapshotId: 'snap-scoped',
+      targetName: 'sim',
+      kind: 'sim',
+      rootDir: '/proj/soc',
+      paramOverrides: {},
+      filelists: ['/proj/soc/rtl/core.f', '/proj/soc/tb/sim_a.f', '/proj/soc/tb/sim_b.f'],
+      projectFilelists: ['/proj/soc/rtl/core.f'],
+      targetFilelists: ['/proj/soc/tb/sim_a.f', '/proj/soc/tb/sim_b.f'],
+      sourceFiles: [],
+      externalFiles: [],
+      includeDirs: [],
+      defines: [],
+      libdbPaths: [],
+      constraintPaths: [],
+      policyPaths: [],
+      waiverPaths: [],
+      variables: {},
+      missingVariables: [],
+      diagnostics: [],
+    },
+    [{ name: 'sim', kind: 'sim' }],
+  );
+
+  const rows = buildScopedFilelistRows(vm);
+  assert.equal(rows.length, 3);
+  assert.equal(rows[0].scope, 'project');
+  assert.equal(rows[1].scope, 'target');
+  assert.equal(rows[2].scope, 'target');
+
+  // Project has only 1 filelist -> neither move-up nor move-down is permitted (never drags target filelists into project).
+  assert.equal(reorderScopedFilelist(rows[0], -1), undefined);
+  assert.equal(reorderScopedFilelist(rows[0], 1), undefined);
+
+  // Target row 0 cannot move up into project scope; moving down swaps ONLY target filelists under 'target' scope.
+  assert.equal(reorderScopedFilelist(rows[1], -1), undefined);
+  const movedTarget = reorderScopedFilelist(rows[1], 1);
+  assert.deepEqual(movedTarget, {
+    scope: 'target',
+    nextPaths: ['/proj/soc/tb/sim_b.f', '/proj/soc/tb/sim_a.f'],
+  });
+});
+
+test('WorkspacePlugin workspace.reload refreshes currently expanded directories after clearing lazy cache', async () => {
+  class MiniEl {
+    constructor(tag) {
+      this.tagName = tag.toUpperCase();
+      this.className = '';
+      this.textContent = '';
+      this.title = '';
+      this.type = '';
+      this.value = '';
+      this.placeholder = '';
+      this.disabled = false;
+      this.hidden = false;
+      this.scrollTop = 0;
+      this.clientHeight = 400;
+      this.style = {};
+      this.dataset = {};
+      this.children = [];
+      this.listeners = new Map();
+      this._innerHTML = '';
+    }
+    get innerHTML() {
+      return this._innerHTML;
+    }
+    set innerHTML(val) {
+      this._innerHTML = String(val);
+      if (val === '') this.children = [];
+    }
+    append(...nodes) {
+      this.children.push(...nodes);
+    }
+    replaceChildren(...nodes) {
+      this.children = [...nodes];
+    }
+    setAttribute() {}
+    focus() {}
+    select() {}
+    addEventListener(type, fn) {
+      let arr = this.listeners.get(type);
+      if (!arr) {
+        arr = [];
+        this.listeners.set(type, arr);
+      }
+      arr.push(fn);
+    }
+    dispatchEvent(type, ev = {}) {
+      for (const fn of this.listeners.get(type) ?? []) {
+        fn({ preventDefault() {}, stopPropagation() {}, ...ev });
+      }
+    }
+  }
+
+  const prevDoc = globalThis.document;
+  globalThis.document = { createElement: (tag) => new MiniEl(tag) };
+  try {
+    const root = new Context();
+    const commands = new Map();
+    const panelFactories = new Map();
+    let dirVersion = 1;
+    let listDirCalls = 0;
+
+    class CmdSvc extends Service {
+      constructor(ctx) {
+        super(ctx, 'command');
+      }
+      registerCommand(cmd) {
+        commands.set(cmd.id, cmd);
+        return () => commands.delete(cmd.id);
+      }
+      async executeCommand(id, ...args) {
+        return commands.get(id).handler(...args);
+      }
+      listCommands() {
+        return Array.from(commands.values());
+      }
+    }
+    class LayoutSvc extends Service {
+      constructor(ctx) {
+        super(ctx, 'layout');
+      }
+      registerPanelComponent(name, factory) {
+        panelFactories.set(name, factory);
+        return () => panelFactories.delete(name);
+      }
+      openPanel() {
+        return () => {};
+      }
+      closePanel() {}
+      listPanels() {
+        return [];
+      }
+      setVncCrispMode() {}
+      isVncCrispMode() {
+        return false;
+      }
+      exportLayoutJson() {
+        return {};
+      }
+      restoreLayoutJson() {}
+    }
+    class DiagSvc extends Service {
+      constructor(ctx) {
+        super(ctx, 'diagnostics');
+      }
+      registerProvider() {
+        return () => {};
+      }
+      listProviders() {
+        return [];
+      }
+      async queryDiagnostics() {
+        return { total: 0, revision: 1, items: [] };
+      }
+      async getRootCauseClusters() {
+        return [];
+      }
+    }
+    const snap = {
+      snapshotId: 'snap-reload',
+      targetName: 'default',
+      kind: 'lint',
+      rootDir: '/proj/lazy',
+      paramOverrides: {},
+      filelists: [],
+      projectFilelists: [],
+      targetFilelists: [],
+      sourceFiles: [],
+      externalFiles: [],
+      includeDirs: [],
+      defines: [],
+      libdbPaths: [],
+      constraintPaths: [],
+      policyPaths: [],
+      waiverPaths: [],
+      variables: {},
+      missingVariables: [],
+      diagnostics: [],
+    };
+    class WsSvc extends Service {
+      constructor(ctx) {
+        super(ctx, 'workspace');
+      }
+      getActiveSnapshot() {
+        return snap;
+      }
+      async reload() {
+        dirVersion += 1;
+        return snap;
+      }
+      async listFiles() {
+        return {
+          rootDir: '/proj/lazy',
+          filelistCount: 0,
+          externalFiles: [],
+          tree: [
+            {
+              name: 'rtl',
+              path: '/proj/lazy/rtl',
+              isDir: true,
+              inFilelist: false,
+              hasChildren: true,
+              children: [],
+            },
+          ],
+        };
+      }
+      async listDir(dirPath) {
+        listDirCalls += 1;
+        return {
+          dir: dirPath,
+          entries: [
+            {
+              name: `alu_v${dirVersion}.sv`,
+              path: `${dirPath}/alu_v${dirVersion}.sv`,
+              isDir: false,
+              inFilelist: false,
+            },
+          ],
+        };
+      }
+    }
+
+    await root.use(CmdSvc);
+    await root.use(LayoutSvc);
+    await root.use(DiagSvc);
+    await root.use(WsSvc);
+
+    const fiber = root.use(WorkspacePlugin);
+    await fiber;
+    await new Promise((r) => setImmediate(r));
+
+    const container = new MiniEl('div');
+    const disposePanel = panelFactories.get('workspace-files')(container);
+
+    // Expand `rtl` via revealFile so it enters expandedDirs and loads v1 children.
+    await root.command.executeCommand('workspace.revealFile', '/proj/lazy/rtl/alu_v1.sv');
+    assert.equal(listDirCalls, 1);
+    let vm = await root.command.executeCommand('workspace.getFilesViewModel');
+    assert.equal(vm.tree[0].children[0]?.name, 'alu_v1.sv');
+
+    // Trigger workspace.reload (which clears lazy cache) -> expanded `rtl` MUST be reloaded automatically!
+    await root.command.executeCommand('workspace.reload');
+    assert.equal(listDirCalls, 2, 'expanded directory must be re-fetched on cache invalidation');
+    vm = await root.command.executeCommand('workspace.getFilesViewModel');
+    assert.equal(
+      vm.tree[0].children[0]?.name,
+      'alu_v2.sv',
+      'expanded directory must show refreshed children instead of appearing empty',
+    );
+
+    disposePanel?.();
+    await fiber.dispose();
+    await root.fiber.dispose();
+  } finally {
+    globalThis.document = prevDoc;
+  }
 });

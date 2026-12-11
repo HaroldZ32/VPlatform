@@ -51,6 +51,64 @@ export interface FilesPanelCallbacks {
   ): void;
 }
 
+export interface ScopedFilelistRow {
+  readonly path: string;
+  readonly scope: WorkspaceFilelistScope;
+  readonly scopeLabel: string;
+  readonly indexInScope: number;
+  readonly scopeList: ReadonlyArray<string>;
+}
+
+export function buildScopedFilelistRows(
+  model: Pick<
+    ProjectPanelViewModel,
+    'filelists' | 'projectFilelists' | 'targetFilelists' | 'targetName'
+  >,
+): ScopedFilelistRow[] {
+  const proj = model.projectFilelists ?? [];
+  const tgt = model.targetFilelists ?? [];
+  if (proj.length > 0 || tgt.length > 0) {
+    const rows: ScopedFilelistRow[] = [];
+    proj.forEach((p, idx) =>
+      rows.push({
+        path: p,
+        scope: 'project',
+        scopeLabel: 'Project',
+        indexInScope: idx,
+        scopeList: proj,
+      }),
+    );
+    tgt.forEach((p, idx) =>
+      rows.push({
+        path: p,
+        scope: 'target',
+        scopeLabel: model.targetName || 'Target',
+        indexInScope: idx,
+        scopeList: tgt,
+      }),
+    );
+    return rows;
+  }
+  return model.filelists.map((p, idx) => ({
+    path: p,
+    scope: 'project' as const,
+    scopeLabel: 'Auto',
+    indexInScope: idx,
+    scopeList: model.filelists,
+  }));
+}
+
+export function reorderScopedFilelist(
+  row: ScopedFilelistRow,
+  delta: -1 | 1,
+): { readonly scope: WorkspaceFilelistScope; readonly nextPaths: string[] } | undefined {
+  const targetIdx = row.indexInScope + delta;
+  if (targetIdx < 0 || targetIdx >= row.scopeList.length) return undefined;
+  const next = [...row.scopeList];
+  [next[row.indexInScope], next[targetIdx]] = [next[targetIdx]!, next[row.indexInScope]!];
+  return { scope: row.scope, nextPaths: next };
+}
+
 export interface ProjectPanelCallbacks {
   onSwitchTarget(targetName: string): Promise<unknown>;
   onReload(): void;
@@ -65,10 +123,7 @@ export interface ProjectPanelCallbacks {
   onOpenFile?(filePath: string): void;
   onFilelistContextMenu?(
     ev: { readonly x: number; readonly y: number },
-    filePath: string,
-    index: number,
-    total: number,
-    scope: WorkspaceFilelistScope,
+    row: ScopedFilelistRow,
   ): void;
 }
 
@@ -163,6 +218,26 @@ export function collapseAllFilesInContainer(container: HTMLElement | undefined):
   s.uiState.expandedDirs.clear();
   s.uiState.externalExpanded = false;
   rebuildAndPaintVisible(s);
+}
+
+export function getExpandedDirsInContainer(container: HTMLElement | undefined): string[] {
+  if (!container) return [];
+  const s = filesScaffolds.get(container);
+  if (!s) return [];
+  return Array.from(s.uiState.expandedDirs).sort((a, b) => a.length - b.length);
+}
+
+export function pruneExpandedDirsInContainer(
+  container: HTMLElement | undefined,
+  missingDirs: ReadonlyArray<string>,
+): void {
+  if (!container || missingDirs.length === 0) return;
+  const s = filesScaffolds.get(container);
+  if (!s) return;
+  for (const dir of missingDirs) {
+    s.uiState.expandedDirs.delete(dir);
+    s.uiState.loadingDirs.delete(dir);
+  }
 }
 
 export function revealPathInFilesContainer(
@@ -1099,7 +1174,8 @@ export function renderProjectPanel(
     flCard.append(msgDiv);
   }
 
-  if (model.filelists.length === 0) {
+  const scopedRows = buildScopedFilelistRows(model);
+  if (scopedRows.length === 0) {
     const hint = document.createElement('div');
     hint.className = 'vp-project-empty-hint';
     hint.textContent =
@@ -1108,14 +1184,25 @@ export function renderProjectPanel(
   } else {
     const ul = document.createElement('ul');
     ul.className = 'vp-filelist-items';
-    model.filelists.forEach((flPath, idx) => {
+    scopedRows.forEach((row, idx) => {
+      const flPath = row.path;
       const li = document.createElement('li');
       li.className = 'vp-filelist-row';
-      li.title = flPath;
+      li.title = `${flPath} (${row.scopeLabel})`;
 
       const idxSpan = document.createElement('span');
       idxSpan.className = 'vp-filelist-idx';
       idxSpan.textContent = `${idx + 1}.`;
+
+      const scopeTag = document.createElement('span');
+      scopeTag.className = `vp-filelist-scope-badge${row.scope === 'target' ? ' vp-filelist-scope-target' : ''}`;
+      scopeTag.textContent = row.scopeLabel;
+      scopeTag.title =
+        row.scope === 'target'
+          ? `Configured under [targets.${model.targetName}]`
+          : row.scopeLabel === 'Auto'
+            ? 'Auto-discovered top-level filelist'
+            : 'Configured under shared [project]';
 
       const nameBtn = document.createElement('button');
       nameBtn.type = 'button';
@@ -1131,13 +1218,13 @@ export function renderProjectPanel(
       upBtn.type = 'button';
       upBtn.className = 'vp-btn vp-btn-sm';
       upBtn.textContent = '↑';
-      upBtn.title = 'Move filelist up';
-      upBtn.disabled = idx === 0;
+      upBtn.title = `Move filelist up within ${row.scopeLabel} scope`;
+      upBtn.disabled = row.indexInScope === 0;
       upBtn.addEventListener('click', async () => {
-        const next = [...model.filelists];
-        [next[idx - 1], next[idx]] = [next[idx]!, next[idx - 1]!];
+        const reordered = reorderScopedFilelist(row, -1);
+        if (!reordered) return;
         try {
-          await callbacks.onSetFilelists?.(next, ui.scope);
+          await callbacks.onSetFilelists?.(reordered.nextPaths, reordered.scope);
         } catch (err) {
           ui.statusError = err instanceof Error ? err.message : String(err);
           rerender();
@@ -1148,13 +1235,13 @@ export function renderProjectPanel(
       downBtn.type = 'button';
       downBtn.className = 'vp-btn vp-btn-sm';
       downBtn.textContent = '↓';
-      downBtn.title = 'Move filelist down';
-      downBtn.disabled = idx === model.filelists.length - 1;
+      downBtn.title = `Move filelist down within ${row.scopeLabel} scope`;
+      downBtn.disabled = row.indexInScope === row.scopeList.length - 1;
       downBtn.addEventListener('click', async () => {
-        const next = [...model.filelists];
-        [next[idx], next[idx + 1]] = [next[idx + 1]!, next[idx]!];
+        const reordered = reorderScopedFilelist(row, 1);
+        if (!reordered) return;
         try {
-          await callbacks.onSetFilelists?.(next, ui.scope);
+          await callbacks.onSetFilelists?.(reordered.nextPaths, reordered.scope);
         } catch (err) {
           ui.statusError = err instanceof Error ? err.message : String(err);
           rerender();
@@ -1165,10 +1252,10 @@ export function renderProjectPanel(
       remBtn.type = 'button';
       remBtn.className = 'vp-btn vp-btn-sm';
       remBtn.textContent = '×';
-      remBtn.title = 'Remove filelist from project';
+      remBtn.title = `Remove filelist from ${row.scopeLabel} scope`;
       remBtn.addEventListener('click', async () => {
         try {
-          await callbacks.onRemoveFilelist?.(flPath, ui.scope);
+          await callbacks.onRemoveFilelist?.(flPath, row.scope);
           ui.statusError = undefined;
         } catch (err) {
           ui.statusError = err instanceof Error ? err.message : String(err);
@@ -1179,17 +1266,11 @@ export function renderProjectPanel(
       li.addEventListener('contextmenu', (ev) => {
         ev.preventDefault();
         ev.stopPropagation();
-        callbacks.onFilelistContextMenu?.(
-          { x: ev.clientX, y: ev.clientY },
-          flPath,
-          idx,
-          model.filelists.length,
-          ui.scope,
-        );
+        callbacks.onFilelistContextMenu?.({ x: ev.clientX, y: ev.clientY }, row);
       });
 
       rowBtns.append(upBtn, downBtn, remBtn);
-      li.append(idxSpan, nameBtn, rowBtns);
+      li.append(idxSpan, scopeTag, nameBtn, rowBtns);
       ul.append(li);
     });
     flCard.append(ul);

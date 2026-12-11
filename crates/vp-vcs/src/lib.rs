@@ -408,7 +408,7 @@ pub fn info_with<R: CommandRunner>(root: &Path, command_runner: &R) -> RepoInfo 
                 &working_tree,
                 &[
                     "for-each-ref".to_string(),
-                    "--format=%(refname)%x1f%(refname:short)%x1f%(objectname:short)%x1f%(HEAD)"
+                    "--format=%(refname)%1f%(refname:short)%1f%(objectname:short)%1f%(HEAD)"
                         .to_string(),
                     "refs/heads".to_string(),
                     "refs/tags".to_string(),
@@ -1937,6 +1937,34 @@ mod tests {
         let cjk_diff = file_diff_with(dir.path(), cjk_name, &SystemRunner);
         assert!(cjk_diff.patch.contains("// 中文修改"));
         assert!(cjk_diff.patch.contains(cjk_name));
+
+        // Regression: `info_with` must parse Git branches & tags via `for-each-ref` `%1f` delimiters.
+        let mut tag_req = WriteRequest::new(dir.path(), WriteOp::GitTagCreate);
+        tag_req.name = Some("v0.1.0-test".to_string());
+        assert!(
+            run_write_with(&tag_req, &SystemWriteRunner)
+                .expect("create tag")
+                .success
+        );
+        let git_info = info_with(dir.path(), &SystemRunner);
+        assert_eq!(git_info.backend, Backend::Git);
+        assert_eq!(git_info.branch.as_deref(), Some("feat-branch"));
+        assert!(
+            git_info
+                .refs
+                .iter()
+                .any(|r| r.kind == RefKind::Branch && r.name == "feat-branch" && r.current),
+            "expected active branch 'feat-branch' in refs, got: {:?}",
+            git_info.refs
+        );
+        assert!(
+            git_info
+                .refs
+                .iter()
+                .any(|r| r.kind == RefKind::Tag && r.name == "v0.1.0-test"),
+            "expected tag 'v0.1.0-test' in refs, got: {:?}",
+            git_info.refs
+        );
     }
 
     #[test]

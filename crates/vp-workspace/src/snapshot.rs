@@ -10,7 +10,7 @@ use crate::env::{Env, Variables, XdgDirs};
 use crate::filelist::{
     FilelistDiagnostic, normalize_define, normalize_path, parse_filelists, resolve_against,
 };
-use crate::provenance::ProvenanceEntry;
+use crate::provenance::{ConfigSource, ProvenanceEntry};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -42,6 +42,10 @@ pub struct TargetSnapshot {
     pub top_module: Option<String>,
     pub param_overrides: BTreeMap<String, String>,
     pub filelists: Vec<String>,
+    #[serde(default)]
+    pub project_filelists: Vec<String>,
+    #[serde(default)]
+    pub target_filelists: Vec<String>,
     pub source_files: Vec<String>,
     pub external_files: Vec<String>,
     pub include_dirs: Vec<String>,
@@ -541,6 +545,7 @@ impl WorkspaceSession {
         // remain active alongside newly imported ones.
         if target_scope.is_none()
             && self.runtime_project_filelists.is_none()
+            && !has_explicit_filelists_config(&self.loaded, &self.active_target)
             && list.is_empty()
             && self
                 .current_scope_filelists(Some(&self.active_target))
@@ -629,6 +634,7 @@ impl WorkspaceSession {
             if fb_removed {
                 (fallback, fb_next)
             } else if self.runtime_project_filelists.is_none()
+                && !has_explicit_filelists_config(&self.loaded, &self.active_target)
                 && self.loaded.config.project.filelists.is_empty()
                 && self
                     .current_scope_filelists(Some(&self.active_target))
@@ -724,7 +730,6 @@ impl WorkspaceSession {
     ) -> (bool, Option<String>) {
         let mut persisted = false;
         let mut note = None;
-        let is_empty = list.is_empty();
         if persist {
             match persist_filelists_to_toml(&self.loaded.root_dir, target_name, &list) {
                 Ok(_) => {
@@ -732,14 +737,7 @@ impl WorkspaceSession {
                     let reloaded = load_workspace_config(&self.start_dir, &self.env);
                     self.loaded = reloaded;
                     if let Some(target) = target_name {
-                        if is_empty {
-                            self.runtime_target_filelists
-                                .insert(target.to_string(), Vec::new());
-                        } else {
-                            self.runtime_target_filelists.remove(target);
-                        }
-                    } else if is_empty {
-                        self.runtime_project_filelists = Some(Vec::new());
+                        self.runtime_target_filelists.remove(target);
                     } else {
                         self.runtime_project_filelists = None;
                     }
@@ -893,6 +891,10 @@ impl WorkspaceSession {
         )
         .is_empty()
             && self.runtime_project_filelists.is_none()
+            && !self
+                .runtime_target_filelists
+                .contains_key(&self.active_target)
+            && !has_explicit_filelists_config(&self.loaded, &self.active_target)
         {
             for path in discover_top_level_filelists(&self.loaded.root_dir) {
                 let path = path.to_string_lossy().into_owned();
@@ -1007,16 +1009,32 @@ fn build_target_snapshot_with_refs(
     let variables = Variables::new(effective_vars.clone(), BTreeMap::new(), env);
 
     // Determine configured filelists; if none configured in `vplatform.toml` and no explicit
-    // empty override was set, auto-discover top-level `*.f`/`*.F` files inside `root_dir`.
-    let mut configured_fls: Vec<PathBuf> = Vec::new();
-    let mut fl_seen = BTreeSet::new();
-    for raw in effective_configured_filelists(
+    // empty override was set (either in runtime session or persisted in `vplatform.toml`),
+    // auto-discover top-level `*.f`/`*.F` files inside `root_dir`.
+    let (project_raw, target_raw) = effective_scoped_filelists(
         loaded,
         target_name,
         runtime_project_filelists,
         runtime_target_filelists,
-    ) {
-        let p = resolve_against(root, &raw);
+    );
+    let resolve_scope_fls = |raws: &[String]| -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        for raw in raws {
+            let p = resolve_against(root, raw).to_string_lossy().into_owned();
+            if seen.insert(p.clone()) {
+                out.push(p);
+            }
+        }
+        out
+    };
+    let project_filelists = resolve_scope_fls(&project_raw);
+    let target_filelists = resolve_scope_fls(&target_raw);
+
+    let mut configured_fls: Vec<PathBuf> = Vec::new();
+    let mut fl_seen = BTreeSet::new();
+    for raw in project_raw.iter().chain(target_raw.iter()) {
+        let p = resolve_against(root, raw);
         if fl_seen.insert(p.clone()) {
             configured_fls.push(p);
         }
@@ -1024,6 +1042,7 @@ fn build_target_snapshot_with_refs(
     if configured_fls.is_empty()
         && runtime_project_filelists.is_none()
         && !runtime_target_filelists.contains_key(target_name)
+        && !has_explicit_filelists_config(loaded, target_name)
     {
         configured_fls = discover_top_level_filelists(root);
     }
@@ -1126,6 +1145,8 @@ fn build_target_snapshot_with_refs(
             .into_iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect(),
+        project_filelists,
+        target_filelists,
         source_files,
         external_files,
         include_dirs,
@@ -1180,12 +1201,20 @@ fn build_target_snapshot_with_refs(
     (snapshot, referenced_filelists)
 }
 
-fn effective_configured_filelists(
+fn has_explicit_filelists_config(loaded: &LoadedWorkspaceConfig, target_name: &str) -> bool {
+    let target_key = format!("targets.{target_name}.filelists");
+    loaded.provenance.iter().any(|entry| {
+        entry.source != ConfigSource::Default
+            && (entry.key == "project.filelists" || entry.key == target_key)
+    })
+}
+
+fn effective_scoped_filelists(
     loaded: &LoadedWorkspaceConfig,
     target_name: &str,
     runtime_project_filelists: Option<&[String]>,
     runtime_target_filelists: &BTreeMap<String, Vec<String>>,
-) -> Vec<String> {
+) -> (Vec<String>, Vec<String>) {
     let proj_slice: &[String] =
         runtime_project_filelists.unwrap_or(&loaded.config.project.filelists);
     let target_slice: &[String] = runtime_target_filelists
@@ -1199,10 +1228,24 @@ fn effective_configured_filelists(
                 .map(|t| t.filelists.as_slice())
         })
         .unwrap_or(&[]);
-    let mut out = Vec::with_capacity(proj_slice.len() + target_slice.len());
-    for raw in proj_slice.iter().chain(target_slice.iter()) {
-        out.push(raw.clone());
-    }
+    (proj_slice.to_vec(), target_slice.to_vec())
+}
+
+fn effective_configured_filelists(
+    loaded: &LoadedWorkspaceConfig,
+    target_name: &str,
+    runtime_project_filelists: Option<&[String]>,
+    runtime_target_filelists: &BTreeMap<String, Vec<String>>,
+) -> Vec<String> {
+    let (proj, target) = effective_scoped_filelists(
+        loaded,
+        target_name,
+        runtime_project_filelists,
+        runtime_target_filelists,
+    );
+    let mut out = Vec::with_capacity(proj.len() + target.len());
+    out.extend(proj);
+    out.extend(target);
     out
 }
 
@@ -1944,5 +1987,50 @@ envMode = "host-clean"
         assert_eq!(removed.snapshot.filelists.len(), 1);
         assert!(removed.snapshot.filelists[0].ends_with("design.F"));
         assert_eq!(removed.snapshot.source_files.len(), 2);
+
+        // Regression (Codex #3): removing the last filelist persists `filelists = []` and MUST NOT
+        // re-trigger top-level `.f`/`.F` autodiscovery after closing and reopening the workspace.
+        let cleared = session
+            .remove_filelist("design.F", FilelistScope::Project, true)
+            .expect("remove last filelist");
+        assert!(cleared.persisted);
+        assert!(cleared.snapshot.filelists.is_empty());
+        assert!(cleared.snapshot.source_files.is_empty());
+
+        let reopen_env = Env::from_pairs([("HOME", dir.path().to_string_lossy().as_ref())]);
+        let mut reopened = WorkspaceSession::open(&proj, None, BTreeMap::new(), reopen_env);
+        assert!(
+            reopened.active_snapshot().filelists.is_empty(),
+            "persisted explicit empty filelists = [] must remain empty after reopen"
+        );
+        assert!(reopened.active_snapshot().source_files.is_empty());
+
+        // Importing a single filelist after reopen must NOT resurrect previously deleted top-level `design.F`.
+        let reimported = reopened
+            .import_filelists(
+                &[proj.join("extra.f").to_string_lossy().into_owned()],
+                FilelistScope::Project,
+                true,
+            )
+            .expect("reimport single filelist");
+        assert_eq!(reimported.snapshot.project_filelists.len(), 1);
+        assert!(reimported.snapshot.project_filelists[0].ends_with("extra.f"));
+        assert!(reimported.snapshot.target_filelists.is_empty());
+        assert_eq!(reimported.snapshot.source_files.len(), 1);
+
+        // Regression (Codex #1): target-scoped filelists stay isolated in `target_filelists`
+        // and never bleed into `project_filelists`.
+        let target_imp = reopened
+            .import_filelists(
+                &[proj.join("design.F").to_string_lossy().into_owned()],
+                FilelistScope::Target,
+                true,
+            )
+            .expect("import target filelist");
+        assert_eq!(target_imp.snapshot.project_filelists.len(), 1);
+        assert!(target_imp.snapshot.project_filelists[0].ends_with("extra.f"));
+        assert_eq!(target_imp.snapshot.target_filelists.len(), 1);
+        assert!(target_imp.snapshot.target_filelists[0].ends_with("design.F"));
+        assert_eq!(target_imp.snapshot.filelists.len(), 2);
     }
 }
