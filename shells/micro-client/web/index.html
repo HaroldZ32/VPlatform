@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-vp-theme="shenye" data-vp-dark="true">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -21,12 +21,28 @@
   </head>
   <body>
     <div id="vp-app">
-      <div id="vp-workbench-root" class="dockview-theme-abyss"></div>
+      <header id="vp-chrome-top">
+        <nav id="vp-menubar" aria-label="Main menu"></nav>
+        <div id="vp-toolbar" role="toolbar" aria-label="Main toolbar"></div>
+      </header>
+      <main id="vp-workbench-root"></main>
       <footer id="vp-statusbar">
-        <span id="vp-status-ipc">IPC: initializing</span>
-        <span id="vp-status-plugins">Plugins: 0</span>
-        <button id="vp-vnc-toggle" type="button">VNC Crisp: OFF</button>
+        <div class="vp-status-left">
+          <button id="vp-status-project" class="vp-status-pill" type="button" title="Open or switch workspace">Project: (none)</button>
+          <span id="vp-status-doc" class="vp-status-item"></span>
+          <span id="vp-status-toast" class="vp-status-toast"></span>
+        </div>
+        <div class="vp-status-right">
+          <button id="vp-status-findings" class="vp-status-pill" type="button" title="Focus Findings panel">0 errors · 0 warnings</button>
+          <span id="vp-status-ipc" class="vp-status-item">IPC: initializing</span>
+          <span id="vp-status-plugins" class="vp-status-item">Plugins: 0</span>
+          <button id="vp-status-theme" class="vp-status-pill" type="button" title="Switch UI theme">Theme: Deep Navy</button>
+          <button id="vp-vnc-toggle" type="button" title="Toggle VNC Crisp Mode (disables animations and shadows)">VNC Crisp: OFF</button>
+        </div>
       </footer>
+    </div>
+    <div id="vp-overlay-backdrop" class="vp-overlay-backdrop" hidden>
+      <div id="vp-overlay-dialog" class="vp-overlay-dialog" role="dialog" aria-modal="true"></div>
     </div>
     <script type="module" src="./bootstrap.mjs"></script>
   </body>

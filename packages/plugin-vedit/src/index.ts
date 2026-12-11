@@ -26,6 +26,7 @@ import {
 } from './renderer.js';
 
 export { detectLanguageId, fileUriToPath, normalizeUri, pathToFileUri } from './languageDetect.js';
+export { highlightSourceToHtml } from './syntaxHighlight.js';
 export { renderFallbackEditorPanel, type MonacoRuntimeAdapter } from './renderer.js';
 
 export interface FileBufferIO {
@@ -252,6 +253,7 @@ export class VEditEditorService extends Service implements EditorService {
     if (existing) {
       if (opts?.focus ?? true) {
         this.activeUri = existing.uri;
+        this.focusEditorPanel();
       }
       this.rerender();
       return this.toState(existing);
@@ -275,6 +277,7 @@ export class VEditEditorService extends Service implements EditorService {
     this.docs.set(uri, doc);
     if (opts?.focus ?? true) {
       this.activeUri = uri;
+      this.focusEditorPanel();
     }
 
     const lsp = this.ctx.get('lsp');
@@ -288,6 +291,7 @@ export class VEditEditorService extends Service implements EditorService {
     });
 
     this.rerender();
+    void this.refreshActiveDocumentDiagnosticsFromProviders();
     return this.toState(doc);
   }
 
@@ -607,8 +611,27 @@ export class VEditEditorService extends Service implements EditorService {
         onJumpUpstream: () => {
           void this.ctx.get('command')?.executeCommand('editor.jumpToUpstreamSource');
         },
+        onFormatDoc: () => {
+          void this.ctx.get('command')?.executeCommand('editor.format');
+        },
+        onGotoDefinition: (pos) => {
+          void this.ctx.get('command')?.executeCommand('editor.gotoDefinition', pos);
+        },
       },
     );
+  }
+
+  private focusEditorPanel(): void {
+    const layout = this.ctx.get('layout');
+    if (!layout) return;
+    if (layout.listPanels().some((p) => p.id === 'vp-vedit-editor')) {
+      layout.openPanel({
+        id: 'vp-vedit-editor',
+        title: 'VEdit',
+        component: 'vedit-editor',
+        location: 'center',
+      });
+    }
   }
 
   private registerCommands(ctx: Context): void {
@@ -649,6 +672,21 @@ export class VEditEditorService extends Service implements EditorService {
     });
 
     command.registerCommand({
+      id: 'editor.saveAll',
+      title: 'Editor: Save All Dirty Documents',
+      category: 'Editor',
+      handler: async () => {
+        const saved: EditorDocumentState[] = [];
+        for (const doc of this.docs.values()) {
+          if (doc.text !== doc.savedText) {
+            saved.push(await this.saveDocument(doc.uri));
+          }
+        }
+        return saved;
+      },
+    });
+
+    command.registerCommand({
       id: 'editor.close',
       title: 'Editor: Close Active Document',
       category: 'Editor',
@@ -670,10 +708,35 @@ export class VEditEditorService extends Service implements EditorService {
         const position =
           (pos as { line: number; character: number } | undefined) ??
           doc.activeRange?.start ?? { line: 0, character: 0 };
-        return ctx.get('lsp')?.request(doc.languageId, 'textDocument/definition', {
+        const result = await ctx.get('lsp')?.request(doc.languageId, 'textDocument/definition', {
           textDocument: { uri: doc.uri },
           position,
         });
+        const firstLoc = Array.isArray(result) ? result[0] : result;
+        if (
+          firstLoc &&
+          typeof firstLoc === 'object' &&
+          typeof (firstLoc as { uri?: unknown }).uri === 'string' &&
+          (firstLoc as { range?: { start?: { line?: number; character?: number } } }).range?.start
+        ) {
+          const loc = firstLoc as {
+            uri: string;
+            range: {
+              start: { line: number; character: number };
+              end: { line: number; character: number };
+            };
+          };
+          await this.openSpan(
+            {
+              __coordBrand: 'lsp-0based-utf16',
+              uri: loc.uri,
+              start: loc.range.start,
+              end: loc.range.end,
+            },
+            { focus: true, highlight: true },
+          ).catch(() => {});
+        }
+        return result;
       },
     });
 
@@ -704,12 +767,50 @@ export class VEditEditorService extends Service implements EditorService {
         const doc = this.activeUri ? this.docs.get(this.activeUri) : undefined;
         if (!doc) return [];
         this.flushPendingDidChange(doc);
-        return (
-          (await ctx.get('lsp')?.request(doc.languageId, 'textDocument/formatting', {
+        const edits =
+          (await ctx.get('lsp')?.request<
+            unknown,
+            Array<{
+              range: {
+                start: { line: number; character: number };
+                end: { line: number; character: number };
+              };
+              newText: string;
+            }>
+          >(doc.languageId, 'textDocument/formatting', {
             textDocument: { uri: doc.uri },
             options: { tabSize: 4, insertSpaces: true },
-          })) ?? []
-        );
+          })) ?? [];
+        if (Array.isArray(edits) && edits.length > 0) {
+          let nextText = doc.text;
+          const sorted = [...edits].sort((a, b) => {
+            if (b.range.start.line !== a.range.start.line) {
+              return b.range.start.line - a.range.start.line;
+            }
+            return b.range.start.character - a.range.start.character;
+          });
+          const lineStarts = (txt: string): number[] => {
+            const starts = [0];
+            for (let i = 0; i < txt.length; i += 1) {
+              if (txt.charCodeAt(i) === 10) starts.push(i + 1);
+            }
+            return starts;
+          };
+          const toOff = (starts: number[], txtLen: number, line: number, ch: number): number => {
+            const base = starts[Math.max(0, Math.min(line, starts.length - 1))] ?? txtLen;
+            return Math.min(base + Math.max(0, ch), txtLen);
+          };
+          for (const edit of sorted) {
+            const starts = lineStarts(nextText);
+            const sOff = toOff(starts, nextText.length, edit.range.start.line, edit.range.start.character);
+            const eOff = toOff(starts, nextText.length, edit.range.end.line, edit.range.end.character);
+            nextText = `${nextText.slice(0, sOff)}${edit.newText}${nextText.slice(eOff)}`;
+          }
+          if (nextText !== doc.text) {
+            this.updateBuffer(doc.uri, nextText);
+          }
+        }
+        return edits;
       },
     });
 

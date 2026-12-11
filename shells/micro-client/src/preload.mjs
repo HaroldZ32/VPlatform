@@ -30,6 +30,12 @@ contextBridge.exposeInMainWorld('vplatformBridge', {
   vncCrispDefault: process.env.VP_VNC_CRISP === '1' || Boolean(process.env.VNCDESKTOP),
   initialWorkspace:
     process.env.VP_INITIAL_WORKSPACE || process.env.VPLATFORM_INITIAL_WORKSPACE || undefined,
+  openFolderDialog() {
+    return ipcRenderer.invoke('vp:dialog.openFolder');
+  },
+  openFileDialog() {
+    return ipcRenderer.invoke('vp:dialog.openFile');
+  },
   request(method, params) {
     return ipcRenderer.invoke('vp:request', { method, params });
   },

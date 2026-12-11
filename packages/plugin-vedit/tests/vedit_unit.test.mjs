@@ -4,6 +4,7 @@ import { Context, Service } from 'cordis';
 import { createLspRange0Based, createSourceSpan1Based } from '@vplatform/contracts';
 import VEditEditorService, {
   detectLanguageId,
+  highlightSourceToHtml,
   renderFallbackEditorPanel,
 } from '../dist/index.js';
 
@@ -555,6 +556,99 @@ test('saveDocument keeps document dirty and reports written snapshot if buffer c
   const stateAfterSave2 = await save2Promise;
   assert.equal(stateAfterSave2.isDirty, false);
   assert.equal(files.get('/proj/race.sv'), 'module race; // v2\nendmodule\n');
+
+  await editorFiber.dispose();
+  await env.root.fiber.dispose();
+});
+
+test('highlightSourceToHtml highlights SystemVerilog, VHDL, Tcl, escapes HTML, and caps oversized text', () => {
+  const svHtml = highlightSourceToHtml(
+    '// comment <tag>\nmodule top #(parameter W = 8\'hFF) (\n  input logic clk,\n  output logic [7:0] q\n);\n  `define MACRO 1\n  $display("hi & bye");\nendmodule',
+    'systemverilog',
+  );
+  assert.match(svHtml, /<span class="vp-syn-comment">\/\/ comment &lt;tag&gt;<\/span>/);
+  assert.match(svHtml, /<span class="vp-syn-keyword">module<\/span>/);
+  assert.match(svHtml, /<span class="vp-syn-type">logic<\/span>/);
+  assert.match(svHtml, /<span class="vp-syn-number">8'hFF<\/span>/);
+  assert.match(svHtml, /<span class="vp-syn-preproc">`define<\/span>/);
+  assert.match(svHtml, /<span class="vp-syn-func">\$display<\/span>/);
+  assert.match(svHtml, /<span class="vp-syn-string">"hi &amp; bye"<\/span>/);
+
+  const vhdlHtml = highlightSourceToHtml('-- vhdl comment\nentity alu is\n  port (a : in std_logic);\nend entity;', 'vhdl');
+  assert.match(vhdlHtml, /<span class="vp-syn-comment">-- vhdl comment<\/span>/);
+  assert.match(vhdlHtml, /<span class="vp-syn-keyword">entity<\/span>/);
+  assert.match(vhdlHtml, /<span class="vp-syn-type">std_logic<\/span>/);
+
+  const tclHtml = highlightSourceToHtml('# constraint\ncreate_clock -period 10 [get_ports clk]', 'tcl');
+  assert.match(tclHtml, /<span class="vp-syn-comment"># constraint<\/span>/);
+  assert.match(tclHtml, /<span class="vp-syn-keyword">create_clock<\/span>/);
+
+  // Oversized text falls back cleanly to HTML-escaped plain text without emitting span tags.
+  const huge = '<wire> '.repeat(30_000);
+  const hugeHtml = highlightSourceToHtml(huge, 'systemverilog');
+  assert.equal(hugeHtml.includes('<span'), false);
+  assert.ok(hugeHtml.startsWith('&lt;wire&gt; '));
+});
+
+test('editor.saveAll, editor.format, and editor.gotoDefinition execute end-to-end against LSP', async () => {
+  const files = new Map([
+    ['/proj/top.sv', 'module top;\n  sub u0();\nendmodule\n'],
+    ['/proj/sub.sv', 'module sub;\nendmodule\n'],
+  ]);
+  const env = createMockKernelForEditor(files);
+  await env.init();
+
+  env.root.lsp.registerLanguageServer({
+    id: 'mock-sv-lsp',
+    languageIds: ['systemverilog'],
+    request: async (method) => {
+      if (method === 'textDocument/definition') {
+        return {
+          uri: 'file:///proj/sub.sv',
+          range: { start: { line: 0, character: 7 }, end: { line: 0, character: 10 } },
+        };
+      }
+      if (method === 'textDocument/formatting') {
+        return [
+          {
+            range: { start: { line: 1, character: 0 }, end: { line: 1, character: 11 } },
+            newText: '    sub u0();',
+          },
+        ];
+      }
+      return undefined;
+    },
+    notify() {},
+  });
+
+  const editorFiber = env.root.use(VEditEditorService, { openPanelOnStart: false });
+  await editorFiber;
+
+  await env.root.editor.openFile('/proj/top.sv');
+  // Format via command applies TextEdit[] into active buffer.
+  const formattedEdits = await env.root.command.executeCommand('editor.format');
+  assert.equal(Array.isArray(formattedEdits), true);
+  assert.equal(formattedEdits.length, 1);
+  assert.equal(
+    env.root.editor.getDocumentText('/proj/top.sv'),
+    'module top;\n    sub u0();\nendmodule\n',
+  );
+  assert.equal(env.root.editor.getOpenDocuments()[0].isDirty, true);
+
+  // SaveAll persists dirty documents.
+  await env.root.command.executeCommand('editor.saveAll');
+  assert.equal(files.get('/proj/top.sv'), 'module top;\n    sub u0();\nendmodule\n');
+  assert.equal(env.root.editor.getOpenDocuments()[0].isDirty, false);
+
+  // GotoDefinition jumps to sub.sv and sets it as the active document.
+  const defRes = await env.root.command.executeCommand('editor.gotoDefinition', { line: 1, character: 4 });
+  assert.ok(defRes);
+  const docs = env.root.editor.getOpenDocuments();
+  assert.equal(docs.length, 2);
+  const subDoc = docs.find((d) => d.path === '/proj/sub.sv');
+  assert.ok(subDoc);
+  assert.equal(subDoc.activeRange?.start.line, 0);
+  assert.equal(subDoc.activeRange?.start.character, 7);
 
   await editorFiber.dispose();
   await env.root.fiber.dispose();

@@ -3,6 +3,7 @@ import test from 'node:test';
 import { Context, Service } from 'cordis';
 import VeriCorePlugin, {
   buildConfigureParams,
+  canonicalizeSpanFilePath,
   computeFallbackCacheDir,
   isReadOnlyCacheError,
   mapConeSubgraph,
@@ -1152,4 +1153,28 @@ test('syncWorkspaceSnapshot falls back to user-private 0700 cache_dir when works
 
   await fiber.dispose();
   await env.root.fiber.dispose();
+});
+
+test('canonicalizeSpanFilePath normalizes relative and ../.. daemon spans back to canonical workspace paths', () => {
+  const pathCtx = {
+    rootDir: '/tmp/rtl-proj',
+    sourceFiles: ['/tmp/rtl-proj/rtl/top_mixed.sv', '/tmp/rtl-proj/rtl/loop_blk.sv', '/shared/ip/axi.sv'],
+  };
+  assert.equal(canonicalizeSpanFilePath('rtl/top_mixed.sv', pathCtx), '/tmp/rtl-proj/rtl/top_mixed.sv');
+  assert.equal(
+    canonicalizeSpanFilePath('../../../../../tmp/rtl-proj/rtl/loop_blk.sv', pathCtx),
+    '/tmp/rtl-proj/rtl/loop_blk.sv',
+  );
+  assert.equal(
+    canonicalizeSpanFilePath('../../../../shared/ip/axi.sv', pathCtx),
+    '/shared/ip/axi.sv',
+  );
+  assert.equal(
+    canonicalizeSpanFilePath('inc/defs.svh', pathCtx),
+    '/tmp/rtl-proj/inc/defs.svh',
+  );
+  assert.equal(
+    canonicalizeSpanFilePath('file:///tmp/rtl-proj/rtl/../rtl/top_mixed.sv', pathCtx),
+    '/tmp/rtl-proj/rtl/top_mixed.sv',
+  );
 });

@@ -12,7 +12,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { BrowserWindow, app, ipcMain, protocol } from 'electron';
+import { BrowserWindow, Menu, app, dialog, ipcMain, protocol } from 'electron';
 import { ZeroPortHostBridge } from './host_bridge.mjs';
 import { resolveAppProtocolPath } from './protocol_security.mjs';
 
@@ -133,11 +133,16 @@ app.whenReady().then(async () => {
     }
   });
 
+  Menu.setApplicationMenu(null);
+
   const mainWin = new BrowserWindow({
     width: 1440,
     height: 900,
-    title: 'VPlatform',
-    backgroundColor: '#14171d',
+    minWidth: 960,
+    minHeight: 600,
+    title: 'VPlatform — EDA Workbench',
+    backgroundColor: '#0F1622',
+    autoHideMenuBar: true,
     webPreferences: {
       preload: preloadScript,
       contextIsolation: true,
@@ -150,7 +155,8 @@ app.whenReady().then(async () => {
   mainWin.webContents.setWindowOpenHandler(() => ({
     action: 'allow',
     overrideBrowserWindowOptions: {
-      backgroundColor: '#14171d',
+      backgroundColor: '#0F1622',
+      autoHideMenuBar: true,
       webPreferences: {
         preload: preloadScript,
         contextIsolation: true,
@@ -159,6 +165,30 @@ app.whenReady().then(async () => {
       },
     },
   }));
+
+  ipcMain.handle('vp:dialog.openFolder', async (ev) => {
+    const win = BrowserWindow.fromWebContents(ev.sender) ?? mainWin;
+    const res = await dialog.showOpenDialog(win, {
+      title: 'Open RTL Workspace Folder',
+      properties: ['openDirectory'],
+    });
+    return res.canceled ? null : (res.filePaths[0] ?? null);
+  });
+
+  ipcMain.handle('vp:dialog.openFile', async (ev) => {
+    const win = BrowserWindow.fromWebContents(ev.sender) ?? mainWin;
+    const res = await dialog.showOpenDialog(win, {
+      title: 'Open HDL Source or Filelist',
+      properties: ['openFile'],
+      filters: [
+        { name: 'HDL Sources (*.sv *.v *.vhd *.vhdl)', extensions: ['sv', 'svh', 'svi', 'v', 'vh', 'vl', 'vhd', 'vhdl'] },
+        { name: 'Filelists (*.f *.F)', extensions: ['f', 'F', 'fl'] },
+        { name: 'Constraints & Config (*.sdc *.sgdc *.tcl *.toml)', extensions: ['sdc', 'sgdc', 'tcl', 'upf', 'toml', 'py', 'scala'] },
+        { name: 'All Files (*)', extensions: ['*'] },
+      ],
+    });
+    return res.canceled ? null : (res.filePaths[0] ?? null);
+  });
 
   ipcMain.handle('vp:request', async (_ev, { method, params }) => {
     const res = await bridge.request(method, params);
@@ -236,6 +266,11 @@ app.whenReady().then(async () => {
       state.hasDockview &&
       (!expectWorkspace || state.workspace.startsWith('Workspace ready:')) &&
       smokeErrors.length === 0;
+    if (ok && process.env.VP_GUI_CAPTURE_PNG) {
+      await new Promise((r) => setTimeout(r, 1200));
+      const img = await mainWin.webContents.capturePage();
+      fs.writeFileSync(process.env.VP_GUI_CAPTURE_PNG, img.toPNG());
+    }
     console.log(
       `${ok ? 'VP_GUI_SMOKE_OK' : 'VP_GUI_SMOKE_FAIL'} ${JSON.stringify({ state, smokeErrors })}`,
     );

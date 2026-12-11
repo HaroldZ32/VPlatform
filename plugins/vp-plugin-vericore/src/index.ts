@@ -12,6 +12,7 @@ import type {
 import {
   PROVIDER_ID,
   buildConfigureParams,
+  canonicalizeSpanFilePath,
   computeFallbackCacheDir,
   diagnosticIdentityKey,
   isReadOnlyCacheError,
@@ -24,11 +25,13 @@ import {
   type RawFormalJobSnapshot,
   type RawVeriCoreEvaluatedFinding,
   type RawVeriCoreRootCauseCluster,
+  type SpanFileResolutionContext,
 } from './adapter.js';
 
 export {
   PROVIDER_ID,
   buildConfigureParams,
+  canonicalizeSpanFilePath,
   computeFallbackCacheDir,
   diagnosticIdentityKey,
   isReadOnlyCacheError,
@@ -38,6 +41,7 @@ export {
   mapHierarchyNodes,
   mapRootCauseClusters,
   resolveDiagnosticHierPath,
+  type SpanFileResolutionContext,
 } from './adapter.js';
 
 export const name = PROVIDER_ID;
@@ -111,6 +115,12 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
   let lastSnapshotId = '';
   let lastResolvedTool: ToolResolveResponse | undefined;
   let disposed = false;
+
+  const getSpanPathCtx = (): SpanFileResolutionContext | undefined => {
+    const snap = ctx.workspace.getActiveSnapshot();
+    if (!snap) return undefined;
+    return { rootDir: snap.rootDir, sourceFiles: snap.sourceFiles };
+  };
 
   const lspNotifSubscribers = new Map<string, Set<(params: unknown) => void>>();
   let daemonDiagUnsub: Dispose | undefined;
@@ -317,7 +327,7 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
         const raw = allItems[i];
         if (!raw) continue;
         const clusterId = raw.cluster_id ?? idxToCluster.get(i);
-        const mapped = mapEvaluatedFinding(raw, i, { clusterId });
+        const mapped = mapEvaluatedFinding(raw, i, { clusterId, pathCtx: getSpanPathCtx() });
         cachedIndexToDiagId.set(i, mapped.id);
         diagIdToHierPath.set(
           mapped.id,
@@ -550,6 +560,7 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
         const mapped = mapEvaluatedFinding(raw, query.offset + idx, {
           clusterId: cached?.clusterId,
           id: cached?.diagId,
+          pathCtx: getSpanPathCtx(),
         });
         const coneHier = resolveDiagnosticHierPath(raw.finding.hier_path, raw.finding.signal);
         if (coneHier) {
@@ -641,7 +652,7 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
           'vericore/analysis/getConeOfInfluence',
           { hier_path: moduleName, direction: 'both', max_depth: 2, max_nodes: 60 },
         );
-        return mapConeSubgraph(cone as never, lastRevision);
+        return mapConeSubgraph(cone as never, lastRevision, undefined, getSpanPathCtx());
       }
       const tree = await d.request<
         { module: string },
@@ -688,7 +699,7 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
         for (let i = 0; i < full.items.length; i += 1) {
           const raw = full.items[i];
           if (!raw) continue;
-          const mapped = mapEvaluatedFinding(raw, i);
+          const mapped = mapEvaluatedFinding(raw, i, { pathCtx: getSpanPathCtx() });
           const coneHier = resolveDiagnosticHierPath(raw.finding.hier_path, raw.finding.signal);
           if (coneHier) {
             diagIdToHierPath.set(mapped.id, coneHier);
@@ -700,7 +711,7 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
         'vericore/analysis/getConeOfInfluence',
         { hier_path: targetHier ?? diagnosticId, direction: 'both', max_depth: 4, max_nodes: 80 },
       );
-      return mapConeSubgraph(cone as never, lastRevision, diagnosticId);
+      return mapConeSubgraph(cone as never, lastRevision, diagnosticId, getSpanPathCtx());
     },
     traceFanIn: async (anchor, opts) => {
       const d = await ensureDaemon();
@@ -717,7 +728,7 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
           max_nodes: 60,
         },
       );
-      return mapConeSubgraph(cone as never, lastRevision);
+      return mapConeSubgraph(cone as never, lastRevision, undefined, getSpanPathCtx());
     },
     traceFanOut: async (anchor, opts) => {
       const d = await ensureDaemon();
@@ -734,7 +745,7 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
           max_nodes: 60,
         },
       );
-      return mapConeSubgraph(cone as never, lastRevision);
+      return mapConeSubgraph(cone as never, lastRevision, undefined, getSpanPathCtx());
     },
   });
 
@@ -939,7 +950,7 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
           };
         }
 
-        const traceSpecs = mapFormalReportToTraceSpecs(snap);
+        const traceSpecs = mapFormalReportToTraceSpecs(snap, getSpanPathCtx());
         let waveformOpened = false;
         const firstTrace = traceSpecs[0];
         if (opts.autoOpenWaveform !== false && firstTrace) {

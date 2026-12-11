@@ -121,6 +121,78 @@ const LIB_TEXT_EXT_RE = /\.lib$/i;
 const READONLY_CACHE_ERR_RE =
   /permission denied|read-only file system|os error 13|os error 30|\beacces\b|\berofs\b/i;
 
+export interface SpanFileResolutionContext {
+  readonly rootDir?: string;
+  readonly sourceFiles?: ReadonlyArray<string>;
+}
+
+function normalizePosixPath(input: string): string {
+  const clean = input.replace(/\\/g, '/');
+  const isAbs = clean.startsWith('/');
+  const out: string[] = [];
+  for (const part of clean.split('/')) {
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      if (out.length > 0 && out[out.length - 1] !== '..') {
+        out.pop();
+      } else if (!isAbs) {
+        out.push('..');
+      }
+    } else {
+      out.push(part);
+    }
+  }
+  return isAbs ? `/${out.join('/')}` : out.join('/');
+}
+
+/**
+ * Resolves relative or unnormalized `span.file` paths emitted by `vericore-cli`
+ * (e.g. `rtl/top.sv` or `../../../../../tmp/proj/rtl/top.sv`) into canonical
+ * absolute paths so Files tree diagnostic dots, VEdit gutter markers, and click-to-jump
+ * resolve reliably against the active workspace.
+ */
+export function canonicalizeSpanFilePath(
+  rawFile: string,
+  pathCtx?: SpanFileResolutionContext,
+): string {
+  const trimmed = rawFile.trim();
+  if (!trimmed) return rawFile;
+  const unprefixed = trimmed.startsWith('file://') ? trimmed.slice('file://'.length) : trimmed;
+  const normalized = normalizePosixPath(unprefixed);
+  if (normalized.startsWith('/')) {
+    return normalized;
+  }
+
+  const stripped = normalized.replace(/^(?:\.\.\/)+/, '');
+  if (pathCtx?.sourceFiles && pathCtx.sourceFiles.length > 0) {
+    const absCandidate = `/${stripped}`;
+    const exactAbs = pathCtx.sourceFiles.find((f) => normalizePosixPath(f) === absCandidate);
+    if (exactAbs) {
+      return normalizePosixPath(exactAbs);
+    }
+    const suffix = `/${stripped}`;
+    const suffixMatches = pathCtx.sourceFiles.filter((f) =>
+      normalizePosixPath(f).endsWith(suffix),
+    );
+    if (suffixMatches.length === 1 && suffixMatches[0]) {
+      return normalizePosixPath(suffixMatches[0]);
+    }
+  }
+
+  if (normalized.startsWith('../') && pathCtx?.rootDir) {
+    const rootNoLead = normalizePosixPath(pathCtx.rootDir).replace(/^\/+/, '').replace(/\/+$/, '');
+    if (rootNoLead && (stripped === rootNoLead || stripped.startsWith(`${rootNoLead}/`))) {
+      return `/${stripped}`;
+    }
+  }
+
+  if (pathCtx?.rootDir) {
+    const rootClean = pathCtx.rootDir.replace(/\/+$/, '');
+    return normalizePosixPath(`${rootClean}/${normalized}`);
+  }
+  return normalized;
+}
+
 /**
  * Computes a deterministic 64-bit hex fingerprint (dual FNV-1a 32-bit lanes) for a string
  * using pure JS with zero Node.js crypto dependencies.
@@ -308,11 +380,15 @@ export function buildConfigureParams(snapshot: TargetSnapshot): Record<string, u
 export function mapEvaluatedFinding(
   raw: RawVeriCoreEvaluatedFinding,
   index: number,
-  overrides?: { readonly clusterId?: string; readonly id?: string },
+  overrides?: {
+    readonly clusterId?: string;
+    readonly id?: string;
+    readonly pathCtx?: SpanFileResolutionContext;
+  },
 ): EvaluatedDiagnostic {
   const f = raw.finding;
   const span = createSourceSpan1Based({
-    file: f.span.file,
+    file: canonicalizeSpanFilePath(f.span.file, overrides?.pathCtx),
     start_line: Math.max(1, f.span.start_line),
     start_col: Math.max(1, f.span.start_col),
     end_line: Math.max(1, f.span.end_line),
@@ -488,6 +564,7 @@ export function mapConeSubgraph(
   },
   revision: number,
   diagnosticId?: string,
+  pathCtx?: SpanFileResolutionContext,
 ): ConeSubgraph {
   const nodes: SchematicNode[] = (rawCone.nodes ?? []).map((n, idx) => ({
     id: n.id ?? n.hier_path ?? `n_${idx}`,
@@ -496,7 +573,7 @@ export function mapConeSubgraph(
     hier_path: n.hier_path ?? n.id ?? `n_${idx}`,
     span: isRealSourceSpan(n.span)
       ? createSourceSpan1Based({
-          file: n.span.file,
+          file: canonicalizeSpanFilePath(n.span.file, pathCtx),
           start_line: Math.max(1, n.span.start_line),
           start_col: Math.max(1, n.span.start_col),
           end_line: Math.max(1, n.span.end_line),
@@ -559,6 +636,7 @@ function buildKeySignalAnchors(
  */
 export function mapFormalReportToTraceSpecs(
   snapshot: RawFormalJobSnapshot | null | undefined,
+  pathCtx?: SpanFileResolutionContext,
 ): TraceJumpSpec[] {
   const report = snapshot?.report;
   if (!report) return [];
@@ -573,7 +651,7 @@ export function mapFormalReportToTraceSpecs(
     const prop = res.property;
     const originSpan = isRealSourceSpan(prop?.span)
       ? createSourceSpan1Based({
-          file: prop.span.file,
+          file: canonicalizeSpanFilePath(prop.span.file, pathCtx),
           start_line: Math.max(1, prop.span.start_line),
           start_col: Math.max(1, prop.span.start_col),
           end_line: Math.max(1, prop.span.end_line),

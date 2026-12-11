@@ -97,6 +97,30 @@ test('micro-client web build emits singleton importmap vendor bundles and dockvi
   assert.match(indexHtml, /"@vplatform\/contracts": "\.\/vendor\/contracts\.mjs"/);
   assert.match(indexHtml, /script-src 'self' app: 'sha256-[A-Za-z0-9+/=]+'/);
   assert.equal(indexHtml.includes('__IMPORTMAP_SHA256__'), false);
+  for (const requiredId of [
+    'id="vp-menubar"',
+    'id="vp-toolbar"',
+    'id="vp-workbench-root"',
+    'id="vp-statusbar"',
+    'id="vp-status-ipc"',
+    'id="vp-status-plugins"',
+    'id="vp-vnc-toggle"',
+    'id="vp-overlay-backdrop"',
+  ]) {
+    assert.ok(indexHtml.includes(requiredId), `index.html must include ${requiredId}`);
+  }
+  const stylesCss = fs.readFileSync(path.join(webDir, 'styles.css'), 'utf8');
+  for (const requiredSelector of [
+    '.vp-dockview-theme',
+    '#vp-menubar',
+    '#vp-toolbar',
+    '.vp-vedit-gutter',
+    '.vp-syn-keyword',
+    '.vp-workspace-files',
+    '.vp-overlay-dialog',
+  ]) {
+    assert.ok(stylesCss.includes(requiredSelector), `styles.css must define ${requiredSelector}`);
+  }
 });
 
 test('micro-client shell build emits self-contained main.mjs and CJS preload.cjs with zero relative workspace imports', () => {
