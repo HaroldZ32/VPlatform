@@ -6,7 +6,31 @@
  * (`--vp-syn-*`) so all 6 VEdit light/dark themes maintain WCAG-verified contrast.
  */
 
-const MAX_HIGHLIGHT_CHARS = 150_000;
+export const MAX_HIGHLIGHT_CHARS = 150_000;
+
+const SV_COMMENT_OR_STRING = String.raw`/\*[\s\S]*?\*/|//[^\n]*|"(?:\\.|[^"\\])*"`;
+const SV_PATTERN = new RegExp(
+  `${SV_COMMENT_OR_STRING}|` +
+    String.raw`\x60[A-Za-z_]\w*|\$[A-Za-z_]\w*|\b\d*'[sS]?[bBoOdDhH][0-9a-fA-FxXzZ_?]+\b|\b\d+(?:\.\d+)?\b|\b[A-Za-z_]\w*\b`,
+  'g',
+);
+
+export function splitHighlightBlocks(source: string, plain: boolean): readonly string[] {
+  // Newlines matched independently of comments and strings are safe restart points for SV.
+  const breaks = plain ? /\n/g : new RegExp(`${SV_COMMENT_OR_STRING}|\\n`, 'g');
+  const blocks: string[] = [];
+  let start = 0;
+  let lines = 0;
+  for (const match of source.matchAll(breaks)) {
+    if (match[0] !== '\n' || ++lines < 32) continue;
+    const end = match.index + 1;
+    blocks.push(source.slice(start, end));
+    start = end;
+    lines = 0;
+  }
+  blocks.push(source.slice(start));
+  return blocks;
+}
 
 const SV_KEYWORDS = new Set([
   'module', 'endmodule', 'interface', 'endinterface', 'package', 'endpackage',
@@ -129,9 +153,7 @@ export function highlightSourceToHtml(source: string, languageId: string): strin
   const lang = languageId.toLowerCase();
 
   if (lang === 'systemverilog' || lang === 'verilog') {
-    const re =
-      /\/\*[\s\S]*?\*\/|\/\/[^\n]*|"(?:\\.|[^"\\])*"|`[A-Za-z_]\w*|\$[A-Za-z_]\w*|\b\d*'[sS]?[bBoOdDhH][0-9a-fA-FxXzZ_?]+\b|\b\d+(?:\.\d+)?\b|\b[A-Za-z_]\w*\b/g;
-    return highlightCodeWithRegex(source, re, (m) => {
+    return highlightCodeWithRegex(source, SV_PATTERN, (m) => {
       const t = m[0];
       if (t.startsWith('//') || t.startsWith('/*')) return 'comment';
       if (t.startsWith('"')) return 'string';

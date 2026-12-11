@@ -119,6 +119,47 @@ fn classify_stable_value(val: &str, width: u32) -> LodBucketKind {
     LodBucketKind::StableBus
 }
 
+pub(crate) struct LodBucket<T> {
+    toggles: u32,
+    has_xz: bool,
+    last: Option<T>,
+}
+
+impl<T> Default for LodBucket<T> {
+    fn default() -> Self {
+        Self {
+            toggles: 0,
+            has_xz: false,
+            last: None,
+        }
+    }
+}
+
+impl<T> LodBucket<T> {
+    pub(crate) fn push(&mut self, value: T, has_xz: bool) {
+        self.toggles = self.toggles.saturating_add(1);
+        self.has_xz |= has_xz;
+        self.last = Some(value);
+    }
+
+    pub(crate) fn map<U>(self, map: impl FnOnce(T) -> Option<U>) -> LodBucket<U> {
+        LodBucket {
+            toggles: self.toggles,
+            has_xz: self.has_xz,
+            last: self.last.and_then(map),
+        }
+    }
+}
+
+pub(crate) fn bucket_index(time_ps: u64, start_time_ps: u64, span: u64, buckets: usize) -> usize {
+    if span == 0 {
+        return 0;
+    }
+    let rel = u128::from(time_ps.saturating_sub(start_time_ps));
+    let idx = (rel.saturating_mul(buckets as u128)) / u128::from(span);
+    (idx as usize).min(buckets - 1)
+}
+
 /// Computes an RLE-compressed pixel-bucket LOD track for one signal across `[start_time_ps, end_time_ps]`.
 #[must_use]
 pub fn build_lod_track(
@@ -134,58 +175,61 @@ pub fn build_lod_track(
     // Track transitions strictly inside `(start_time_ps, end_time_ps]` (or at `start_time_ps` when
     // `span == 0`). A transition exactly at `start_time_ps` updates the initial boundary state
     // without falsely double-counting bucket 0 as a multi-toggle.
-    let mut bucket_toggles: Vec<u32> = vec![0; buckets];
-    let mut bucket_has_xz: Vec<bool> = vec![false; buckets];
-    let mut bucket_last_val: Vec<Option<&str>> = vec![None; buckets];
-    let mut current_val: Option<&str> = input.initial_value.as_deref();
+    let mut summaries: Vec<_> = (0..buckets).map(|_| LodBucket::default()).collect();
+    let mut initial = input.initial_value.as_deref();
 
     for (t_ps, val) in &input.transitions {
         if *t_ps < start_time_ps || *t_ps > end_time_ps {
             continue;
         }
         if *t_ps == start_time_ps && span > 0 {
-            current_val = Some(val.as_str());
+            initial = Some(val.as_str());
             continue;
         }
-        let b_idx = if span == 0 {
-            0
-        } else {
-            let rel = u128::from(t_ps.saturating_sub(start_time_ps));
-            let idx = (rel.saturating_mul(buckets as u128)) / u128::from(span);
-            (idx as usize).min(buckets - 1)
-        };
-        bucket_toggles[b_idx] = bucket_toggles[b_idx].saturating_add(1);
-        if value_contains_xz(val) {
-            bucket_has_xz[b_idx] = true;
-        }
-        bucket_last_val[b_idx] = Some(val.as_str());
+        let index = bucket_index(*t_ps, start_time_ps, span, buckets);
+        summaries[index].push(val.as_str(), value_contains_xz(val));
     }
+    finish_lod_track(
+        input.handle_id,
+        input.width,
+        initial,
+        &summaries,
+        include_labels,
+    )
+}
 
+pub(crate) fn finish_lod_track<'a, T: AsRef<str>>(
+    handle_id: u32,
+    width: u32,
+    mut current_val: Option<&'a str>,
+    summaries: &'a [LodBucket<T>],
+    include_labels: bool,
+) -> LodTrack {
+    let buckets = summaries.len();
     let mut kinds: Vec<LodBucketKind> = Vec::with_capacity(buckets);
     let mut stable_vals: Vec<Option<&str>> = Vec::with_capacity(buckets);
 
-    for b in 0..buckets {
-        let toggles = bucket_toggles[b];
-        if toggles == 0 {
+    for summary in summaries {
+        if summary.toggles == 0 {
             let kind = match current_val {
-                Some(v) => classify_stable_value(v, input.width),
+                Some(v) => classify_stable_value(v, width),
                 None => LodBucketKind::NoData,
             };
             kinds.push(kind);
             stable_vals.push(current_val);
-        } else if toggles == 1 {
+        } else if summary.toggles == 1 {
             // Single transition inside this bucket: if entering with an X/Z state and recovering
             // to a known value mid-bucket, keep the bucket visibly marked as MultiToggleWithXZ
             // so brief initial X/Z pulses are never erased.
             let prev_xz = current_val.map(value_contains_xz).unwrap_or(false);
-            current_val = bucket_last_val[b];
+            current_val = summary.last.as_ref().map(AsRef::as_ref);
             let next_xz = current_val.map(value_contains_xz).unwrap_or(false);
             if prev_xz && !next_xz {
                 kinds.push(LodBucketKind::MultiToggleWithXZ);
                 stable_vals.push(None);
             } else {
                 let kind = match current_val {
-                    Some(v) => classify_stable_value(v, input.width),
+                    Some(v) => classify_stable_value(v, width),
                     None => LodBucketKind::NoData,
                 };
                 kinds.push(kind);
@@ -193,8 +237,8 @@ pub fn build_lod_track(
             }
         } else {
             let had_prev_xz = current_val.map(value_contains_xz).unwrap_or(false);
-            current_val = bucket_last_val[b];
-            let kind = if bucket_has_xz[b] || had_prev_xz {
+            current_val = summary.last.as_ref().map(AsRef::as_ref);
+            let kind = if summary.has_xz || had_prev_xz {
                 LodBucketKind::MultiToggleWithXZ
             } else {
                 LodBucketKind::MultiToggle
@@ -222,7 +266,7 @@ pub fn build_lod_track(
 
     // Emit bus value labels only for zoomed-in stable spans >= 6 buckets wide (or single wide span).
     let mut labels: Vec<LodLabel> = Vec::new();
-    if include_labels && input.width > 1 {
+    if include_labels && width > 1 {
         let mut idx = 0usize;
         while idx < buckets {
             if let Some(val) = stable_vals[idx] {
@@ -245,8 +289,8 @@ pub fn build_lod_track(
     }
 
     LodTrack {
-        handle_id: input.handle_id,
-        bit_width: input.width,
+        handle_id,
+        bit_width: width,
         runs,
         labels,
     }
@@ -265,55 +309,60 @@ pub fn build_and_encode_bounded_lod_frame(
     end_time_ps: u64,
     requested_pixels: u32,
 ) -> Result<(LodFrame, Vec<u8>), WaveError> {
-    if inputs.len() > u16::MAX as usize {
-        return Err(WaveError::LodCodec(format!(
-            "too many signals in single LOD frame: {}",
-            inputs.len()
-        )));
-    }
-    let initial_buckets = requested_pixels.clamp(1, 4096);
-
-    // Attempt 1: full resolution with labels.
-    let tracks_with_labels: Vec<LodTrack> = inputs
-        .iter()
-        .map(|s| build_lod_track(s, start_time_ps, end_time_ps, initial_buckets, true))
-        .collect();
-    let frame = LodFrame {
-        bucket_count: initial_buckets,
+    encode_bounded_lod_frame(
+        inputs.len(),
         start_time_ps,
         end_time_ps,
-        tracks: tracks_with_labels,
+        requested_pixels,
+        |buckets, include_labels| {
+            inputs
+                .iter()
+                .map(|s| build_lod_track(s, start_time_ps, end_time_ps, buckets, include_labels))
+                .collect()
+        },
+    )
+}
+
+pub(crate) fn encode_bounded_lod_frame(
+    track_count: usize,
+    start_time_ps: u64,
+    end_time_ps: u64,
+    requested_pixels: u32,
+    mut build_tracks: impl FnMut(u32, bool) -> Vec<LodTrack>,
+) -> Result<(LodFrame, Vec<u8>), WaveError> {
+    if track_count > u16::MAX as usize {
+        return Err(WaveError::LodCodec(format!(
+            "too many signals in single LOD frame: {track_count}"
+        )));
+    }
+    let mut buckets = requested_pixels.clamp(1, 4096);
+    let mut frame = LodFrame {
+        bucket_count: buckets,
+        start_time_ps,
+        end_time_ps,
+        tracks: build_tracks(buckets, true),
     };
     let bytes = encode_lod_frame(&frame)?;
     if bytes.len() <= MAX_LOD_FRAME_BYTES {
         return Ok((frame, bytes));
     }
 
-    // Attempt 2+: drop labels and progressively downsample bucket count until <= 32KB.
-    let mut buckets = initial_buckets;
+    for track in &mut frame.tracks {
+        track.labels.clear();
+    }
     loop {
-        let tracks: Vec<LodTrack> = inputs
-            .iter()
-            .map(|s| build_lod_track(s, start_time_ps, end_time_ps, buckets, false))
-            .collect();
-        let candidate = LodFrame {
-            bucket_count: buckets,
-            start_time_ps,
-            end_time_ps,
-            tracks,
-        };
-        let encoded = encode_lod_frame(&candidate)?;
+        let encoded = encode_lod_frame(&frame)?;
         if encoded.len() <= MAX_LOD_FRAME_BYTES {
-            return Ok((candidate, encoded));
+            return Ok((frame, encoded));
         }
         if buckets <= 1 {
             return Err(WaveError::LodCodec(format!(
-                "cannot fit {} tracks into {} bytes even at 1 bucket",
-                inputs.len(),
-                MAX_LOD_FRAME_BYTES
+                "cannot fit {track_count} tracks into {MAX_LOD_FRAME_BYTES} bytes even at 1 bucket"
             )));
         }
-        buckets = (buckets / 2).max(1);
+        buckets /= 2;
+        frame.bucket_count = buckets;
+        frame.tracks = build_tracks(buckets, false);
     }
 }
 

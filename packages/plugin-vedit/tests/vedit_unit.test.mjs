@@ -348,6 +348,8 @@ test('renderFallbackEditorPanel preserves textarea DOM identity and avoids reset
       this.listeners = new Map();
       this._value = '';
       this.valueSetterCount = 0;
+      this.htmlWrites = 0;
+      this.html = '';
     }
     get value() {
       return this._value;
@@ -357,9 +359,11 @@ test('renderFallbackEditorPanel preserves textarea DOM identity and avoids reset
       this._value = String(v);
     }
     get innerHTML() {
-      return '';
+      return this.html;
     }
     set innerHTML(val) {
+      this.htmlWrites += 1;
+      this.html = val;
       if (val === '') {
         for (const ch of this.children) ch.parentNode = null;
         this.children.length = 0;
@@ -401,6 +405,9 @@ test('renderFallbackEditorPanel preserves textarea DOM identity and avoids reset
   try {
     const container = new MockElement('div');
     let currentText = 'module a; endmodule';
+    let version = 1;
+    let diagnostics = [];
+    const diagnosticsRange = { start: { line: 1, character: 0 }, end: { line: 1, character: 2 } };
     const docA = {
       uri: 'file:///proj/a.sv',
       path: '/proj/a.sv',
@@ -422,13 +429,14 @@ test('renderFallbackEditorPanel preserves textarea DOM identity and avoids reset
       onSelectDoc() {},
       onEditDoc(_uri, text) {
         currentText = text;
+        const edited = { ...docA, version: ++version, isDirty: true, lineCount: text.split('\n').length };
         renderFallbackEditorPanel(
           container,
           {
-            activeDoc: { ...docA, version: 2, isDirty: true },
+            activeDoc: edited,
             activeText: currentText,
-            openDocs: [{ ...docA, version: 2, isDirty: true }, docB],
-            diagnostics: [],
+            openDocs: [edited, docB],
+            diagnostics,
             decorations: [],
           },
           callbacks,
@@ -472,6 +480,22 @@ test('renderFallbackEditorPanel preserves textarea DOM identity and avoids reset
       'rerender matching current textarea.value must not reassign value (preserves cursor & IME)',
     );
 
+    const tabs = container.children[0].children[0];
+    const gutter = findByTag(container, 'TEXTAREA').parentNode.parentNode.children[0];
+    const tabWrites = tabs.htmlWrites;
+    const gutterWrites = gutter.htmlWrites;
+    textareaBefore._value = 'module a; // 中文输入法\nendmodule';
+    textareaBefore.dispatchEvent('input');
+    assert.equal(tabs.htmlWrites, tabWrites, 'typing into a dirty tab must retain the tab bar');
+    assert.equal(gutter.htmlWrites, gutterWrites, 'same-line typing must retain the gutter');
+    assert.equal(textareaBefore.valueSetterCount, setsAfterInitial);
+
+    diagnostics = [{ range: diagnosticsRange, severity: 2, message: 'warning' },
+      { range: diagnosticsRange, severity: 1, message: 'error "quoted"' }];
+    textareaBefore.dispatchEvent('input');
+    assert.match(gutter.innerHTML, /vp-gutter-err.*error &quot;quoted&quot;/);
+    assert.doesNotMatch(gutter.innerHTML, /vp-gutter-warn/);
+
     // Switching tabs updates textarea.value in place while still preserving the same textarea node.
     renderFallbackEditorPanel(
       container,
@@ -486,6 +510,31 @@ test('renderFallbackEditorPanel preserves textarea DOM identity and avoids reset
     );
     assert.equal(findByTag(container, 'TEXTAREA'), textareaBefore);
     assert.equal(textareaBefore.value, 'module b; endmodule');
+
+    const lines = Array.from({ length: 86 }, (_, i) => `wire w_${i};`);
+    lines.splice(30, 3, '/* comment starts', 'wire inside_comment;', 'comment ends */');
+    lines.splice(64, 2, 'string s = "first line', 'second <line>";');
+    const source = `${lines.join('\n')}\n`;
+    const highlighted = { ...docA, lineCount: lines.length + 1 };
+    renderFallbackEditorPanel(container, {
+      activeDoc: highlighted,
+      activeText: source,
+      openDocs: [highlighted, docB],
+      diagnostics: [],
+      decorations: [],
+    }, callbacks);
+    const overlay = findByTag(container, 'PRE');
+    const renderedHtml = () => overlay.innerHTML + overlay.children.map((child) => child.innerHTML).join('');
+    assert.equal(renderedHtml(), `${highlightSourceToHtml(source, docA.languageId)}\n`);
+    assert.ok(overlay.children.length > 1, 'long HDL should use more than one highlight block');
+    const unchangedBlock = overlay.children[0];
+    const unchangedWrites = unchangedBlock.htmlWrites;
+    const editedSource = source.replace('second <line>', 'second &line');
+    textareaBefore._value = editedSource;
+    textareaBefore.dispatchEvent('input');
+    assert.equal(renderedHtml(), `${highlightSourceToHtml(editedSource, docA.languageId)}\n`);
+    assert.equal(overlay.children[0], unchangedBlock);
+    assert.equal(unchangedBlock.htmlWrites, unchangedWrites);
   } finally {
     globalThis.document = prevDocument;
   }

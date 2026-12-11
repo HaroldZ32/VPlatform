@@ -4,8 +4,8 @@ import type {
   LspDiagnosticItem,
   PatchPreviewRequest,
 } from '@vplatform/contracts';
+import { createHighlightOverlay } from './highlightOverlay.js';
 import { createInlineCompletion } from './inlineCompletion.js';
-import { highlightSourceToHtml } from './syntaxHighlight.js';
 
 /**
  * Optional Monaco runtime binding seam. When Monaco is loaded in a browser/Micro-Client
@@ -88,6 +88,7 @@ interface FallbackDomScaffold {
   readonly inlineCompletion: ReturnType<typeof createInlineCompletion>;
   readonly gutter: HTMLElement;
   readonly highlightPre: HTMLElement;
+  readonly highlight: ReturnType<typeof createHighlightOverlay>;
   readonly textarea: HTMLTextAreaElement;
   readonly diagSection: HTMLElement;
   readonly diagHeader: HTMLElement;
@@ -95,10 +96,12 @@ interface FallbackDomScaffold {
   activeUri?: string;
   activeDoc?: EditorDocumentState;
   activeLang: string;
-  lastHighlightedText?: string;
-  lastHighlightedLang?: string;
+  openDocs: ReadonlyArray<EditorDocumentState>;
+  tabsActiveUri?: string;
   lastScrolledRangeKey?: string;
-  lastRenderedLineCount: number;
+  gutterLineCount: number;
+  gutterActiveLine?: number;
+  diagnostics?: ReadonlyArray<LspDiagnosticItem>;
   findOpen: boolean;
   findMatches: number[];
   findMatchIdx: number;
@@ -310,21 +313,15 @@ function updateFindMatches(s: FallbackDomScaffold, jumpToMatch = false): void {
   }
 }
 
-function syncHighlightAndGutter(
+function syncGutter(
   s: FallbackDomScaffold,
-  text: string,
-  lang: string,
+  lineCount: number,
   diagnostics: ReadonlyArray<LspDiagnosticItem>,
-  activeLine1?: number,
+  activeLine1: number,
+  diagnosticsChanged: boolean,
 ): void {
-  if (s.lastHighlightedText !== text || s.lastHighlightedLang !== lang) {
-    // Trailing newline keeps <pre> scroll height strictly matched with <textarea>.
-    s.highlightPre.innerHTML = `${highlightSourceToHtml(text, lang)}\n`;
-    s.lastHighlightedText = text;
-    s.lastHighlightedLang = lang;
-  }
+  if (s.gutterLineCount === lineCount && s.gutterActiveLine === activeLine1 && !diagnosticsChanged) return;
 
-  const lineCount = text.length === 0 ? 1 : text.split('\n').length;
   const diagByLine = new Map<number, { sev: number; msg: string }>();
   for (const d of diagnostics) {
     const ln1 = d.range.start.line + 1;
@@ -345,7 +342,8 @@ function syncHighlightAndGutter(
     gutterParts.push(`<div class="vp-gutter-line${activeCls}">${dotHtml}<span>${ln}</span></div>`);
   }
   s.gutter.innerHTML = gutterParts.join('');
-  s.lastRenderedLineCount = lineCount;
+  s.gutterLineCount = lineCount;
+  s.gutterActiveLine = activeLine1;
 }
 
 function ensureScaffold(
@@ -518,12 +516,14 @@ function ensureScaffold(
       scaffold.callbacks.onInlineCompletion?.(prefix, suffix)),
     gutter,
     highlightPre,
+    highlight: createHighlightOverlay(highlightPre),
     textarea,
     diagSection,
     diagHeader,
     diagList,
     activeLang: 'plaintext',
-    lastRenderedLineCount: 0,
+    openDocs: [],
+    gutterLineCount: 0,
     findOpen: false,
     findMatches: [],
     findMatchIdx: -1,
@@ -544,9 +544,10 @@ function ensureScaffold(
     textarea.focus?.();
   };
 
-  const updateCursorStatus = () => {
-    const pos = computeCursorLineCol(textarea.value, textarea.selectionStart ?? 0);
-    posInfo.textContent = `Ln ${pos.line}, Col ${pos.col}`;
+  const updateCursorStatus = (text = textarea.value) => {
+    const pos = computeCursorLineCol(text, textarea.selectionStart ?? 0);
+    const label = `Ln ${pos.line}, Col ${pos.col}`;
+    if (posInfo.textContent !== label) posInfo.textContent = label;
   };
 
   saveBtn.addEventListener('click', () => {
@@ -604,13 +605,10 @@ function ensureScaffold(
 
   textarea.addEventListener('input', () => {
     scaffold.inlineCompletion.cancel();
-    highlightPre.innerHTML = `${highlightSourceToHtml(textarea.value, scaffold.activeLang)}\n`;
-    scaffold.lastHighlightedText = textarea.value;
-    scaffold.lastHighlightedLang = scaffold.activeLang;
-    updateCursorStatus();
-    if (scaffold.activeUri) {
-      scaffold.callbacks.onEditDoc(scaffold.activeUri, textarea.value);
-    }
+    const text = textarea.value;
+    scaffold.highlight.update(text, scaffold.activeLang);
+    updateCursorStatus(text);
+    if (scaffold.activeUri) scaffold.callbacks.onEditDoc(scaffold.activeUri, text);
   });
 
   textarea.addEventListener('blur', () => scaffold.inlineCompletion.cancel());
@@ -717,29 +715,21 @@ function ensureScaffold(
   return scaffold;
 }
 
-/**
- * Renders the crisp VEdit HDL editor UI while preserving the focused `<textarea>` DOM node
- * across buffer updates so typing, selection, and CJK IME composition are never interrupted.
- */
-export function renderFallbackEditorPanel(
-  container: HTMLElement,
-  model: EditorPanelRenderModel,
-  callbacks: EditorPanelCallbacks,
-): void {
-  const s = ensureScaffold(container, callbacks);
+function syncTabs(s: FallbackDomScaffold, model: EditorPanelRenderModel): void {
+  const previous = s.openDocs;
+  const activeUri = model.activeDoc?.uri;
+  const unchanged = s.tabsActiveUri === activeUri && previous.length === model.openDocs.length &&
+    model.openDocs.every((doc, index) => {
+      const old = previous[index];
+      return old?.uri === doc.uri && old.path === doc.path && old.isDirty === doc.isDirty;
+    });
+  s.openDocs = model.openDocs;
+  s.tabsActiveUri = activeUri;
+  if (unchanged) return;
 
-  if (s.activeDoc?.documentId !== model.activeDoc?.documentId ||
-      s.activeDoc?.version !== model.activeDoc?.version || s.activeDoc?.uri !== model.activeDoc?.uri) {
-    s.inlineCompletion.cancel();
-  }
-  s.activeDoc = model.activeDoc;
-  s.saveStatus.textContent = model.saveError ?? '';
-  s.saveStatus.hidden = !model.saveError;
-
-  // Update pill tab bar in place with per-tab close button and VEdit tab context menu.
   s.tabs.innerHTML = '';
   for (const [idx, doc] of model.openDocs.entries()) {
-    const isActive = doc.uri === model.activeDoc?.uri;
+    const isActive = doc.uri === activeUri;
     const tab = document.createElement('div');
     tab.className = isActive ? 'vp-vedit-tab vp-vedit-tab-active' : 'vp-vedit-tab';
     tab.title = doc.path;
@@ -762,29 +752,43 @@ export function renderFallbackEditorPanel(
     });
 
     tab.addEventListener('contextmenu', (ev) => {
-      if (!s.callbacks.onTabContextMenu) return;
+      const current = s.openDocs[idx];
+      if (current?.uri !== doc.uri || !s.callbacks.onTabContextMenu) return;
       ev.preventDefault();
       ev.stopPropagation();
-      s.callbacks.onTabContextMenu(
-        { x: ev.clientX, y: ev.clientY },
-        doc,
-        idx,
-        model.openDocs.length,
-      );
+      s.callbacks.onTabContextMenu({ x: ev.clientX, y: ev.clientY }, current, idx, s.openDocs.length);
     });
 
     tab.append(label, closeBtn);
     s.tabs.append(tab);
   }
+}
+
+/** Renders the fallback panel without replacing its focused textarea. */
+export function renderFallbackEditorPanel(
+  container: HTMLElement,
+  model: EditorPanelRenderModel,
+  callbacks: EditorPanelCallbacks,
+): void {
+  const s = ensureScaffold(container, callbacks);
+
+  if (s.activeDoc?.documentId !== model.activeDoc?.documentId ||
+      s.activeDoc?.version !== model.activeDoc?.version || s.activeDoc?.uri !== model.activeDoc?.uri) {
+    s.inlineCompletion.cancel();
+  }
+  s.activeDoc = model.activeDoc;
+  s.saveStatus.textContent = model.saveError ?? '';
+  s.saveStatus.hidden = !model.saveError;
+  syncTabs(s, model);
 
   if (!model.activeDoc) {
     s.activeUri = undefined;
     s.activeLang = 'plaintext';
     s.textarea.value = '';
     s.diffSlot.innerHTML = '';
-    s.highlightPre.innerHTML = '';
+    s.highlight.clear();
     s.gutter.innerHTML = '';
-    s.lastHighlightedText = undefined;
+    s.gutterLineCount = 0;
     s.lastScrolledRangeKey = undefined;
     s.empty.style.display = 'flex';
     s.workspaceArea.style.display = 'none';
@@ -804,7 +808,7 @@ export function renderFallbackEditorPanel(
   s.langBadge.textContent = active.languageId.toUpperCase();
 
   // Update Patch Diff Preview slot without touching the persistent textarea.
-  s.diffSlot.innerHTML = '';
+  if (s.diffSlot.firstChild) s.diffSlot.innerHTML = '';
   if (model.pendingDiff) {
     const { req, resolve } = model.pendingDiff;
     const diffBox = document.createElement('div');
@@ -849,10 +853,14 @@ export function renderFallbackEditorPanel(
     s.textarea.value = model.activeText;
   }
 
-  syncHighlightAndGutter(s, model.activeText, active.languageId, model.diagnostics, ln);
+  const diagnosticsChanged = s.diagnostics !== model.diagnostics &&
+    (s.diagnostics?.length !== 0 || model.diagnostics.length !== 0);
+  s.highlight.update(model.activeText, active.languageId);
+  syncGutter(s, active.lineCount, model.diagnostics, ln, diagnosticsChanged);
   s.inlineCompletion.render();
   const cursor = computeCursorLineCol(s.textarea.value, s.textarea.selectionStart ?? 0);
-  s.posInfo.textContent = `Ln ${cursor.line}, Col ${cursor.col}`;
+  const cursorLabel = `Ln ${cursor.line}, Col ${cursor.col}`;
+  if (s.posInfo.textContent !== cursorLabel) s.posInfo.textContent = cursorLabel;
 
   const rangeKey = active.activeRange
     ? `${active.uri}:${active.activeRange.start.line}:${active.activeRange.start.character}:${active.activeRange.end.line}:${active.activeRange.end.character}`
@@ -868,7 +876,9 @@ export function renderFallbackEditorPanel(
     s.lastScrolledRangeKey = undefined;
   }
 
-  // Update inline diagnostics footer tray cleanly (hidden when 0 diagnostics).
+  if (!diagnosticsChanged) return;
+  s.diagnostics = model.diagnostics;
+  // Update the diagnostics tray only when its items change.
   s.diagList.innerHTML = '';
   if (model.diagnostics.length === 0) {
     s.diagSection.style.display = 'none';

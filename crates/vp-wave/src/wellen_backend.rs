@@ -1,11 +1,14 @@
 //! Pure-Rust `wellen` waveform backend (VCD / FST / GHW) with lazy on-demand signal loading.
 
 use crate::WaveBackend;
-use crate::lod::{LodFrame, build_and_encode_bounded_lod_frame};
+use crate::lod::{
+    LodBucket, LodBucketKind, LodFrame, LodRun, LodTrack, bucket_index, build_lod_track,
+    encode_bounded_lod_frame, finish_lod_track,
+};
 use crate::types::{
     BitSliceQuery, ScopePrefixMap, SignalTrackTransitions, ValueFormat, ViewportLodRequest,
     WaveError, WaveScope, WaveSignalMeta, WaveSummary, extract_bit_slice, format_logic_bits,
-    split_signal_bit_slice,
+    split_signal_bit_slice, value_contains_xz,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -306,109 +309,131 @@ impl WaveBackend for WellenWaveBackend {
         &mut self,
         req: &ViewportLodRequest,
     ) -> Result<(LodFrame, Vec<u8>), WaveError> {
-        let mut resolved = Vec::with_capacity(req.paths.len());
-        let mut needed_refs = Vec::with_capacity(req.paths.len());
-        for p in &req.paths {
-            if let Some(entry @ (_, sig_ref, _, _)) =
-                self.resolve_query_path(p, req.scope_map.as_ref())
-            {
-                needed_refs.push(sig_ref);
-                resolved.push((p.clone(), Some(entry)));
-            } else {
-                resolved.push((p.clone(), None));
-            }
-        }
+        let resolved: Vec<_> = req
+            .paths
+            .iter()
+            .map(|path| self.resolve_query_path(path, req.scope_map.as_ref()))
+            .collect();
+        let needed_refs: Vec<_> = resolved
+            .iter()
+            .flatten()
+            .map(|&(_, sig, _, _)| sig)
+            .collect();
         self.ensure_signals_loaded(&needed_refs);
 
-        let start_idx_opt = self.time_table_idx_at_or_before(req.start_time_ps);
-        let mut track_inputs = Vec::with_capacity(resolved.len());
-
-        for (i, (orig_path, entry)) in resolved.into_iter().enumerate() {
-            let Some((sig_idx, sig_ref, slice, width)) = entry else {
-                track_inputs.push(SignalTrackTransitions {
-                    handle_id: u32::try_from(i).unwrap_or(0),
-                    path: orig_path,
-                    width: 1,
-                    initial_value: None,
-                    transitions: Vec::new(),
-                });
-                continue;
-            };
-            let meta = &self.signals[sig_idx];
-            let Some(signal) = self.loaded_signals.get(&sig_ref) else {
-                track_inputs.push(SignalTrackTransitions {
-                    handle_id: meta.handle_id,
-                    path: orig_path,
-                    width,
-                    initial_value: None,
-                    transitions: Vec::new(),
-                });
-                continue;
-            };
-
-            let initial_value = start_idx_opt.and_then(|t_idx| {
-                let offset = signal.get_offset(t_idx)?;
-                let val = signal.get_value_at(&offset, offset.elements.saturating_sub(1));
-                Self::format_value(val, meta, slice, width, req.format)
-            });
-
-            // Collect transitions strictly inside `(start_fs, end_fs]` using exact femtosecond binary
-            // search on `time_indices()` so huge traces skip straight to the window in O(log N) and
-            // sub-ps timescales never misclassify future ticks. Include ALL delta-cycle elements at
-            // each timestamp so intermediate `0 -> X -> 1` glitches are preserved in LOD buckets.
-            let start_fs = ps_to_fs(req.start_time_ps);
-            let end_fs = ps_to_fs(req.end_time_ps);
-            let time_indices = signal.time_indices();
-            let first_pos = time_indices.partition_point(|&ti| {
-                self.time_table
-                    .get(ti as usize)
-                    .map(|&raw| raw_to_fs(raw, self.timescale_fs) <= start_fs)
-                    .unwrap_or(false)
-            });
-
-            let mut transitions = Vec::new();
-            for &ti in &time_indices[first_pos..] {
-                let Some(&raw_t) = self.time_table.get(ti as usize) else {
-                    break;
-                };
-                let t_fs = raw_to_fs(raw_t, self.timescale_fs);
-                if t_fs > end_fs {
-                    break;
-                }
-                let mut t_ps = raw_to_ps(raw_t, self.timescale_fs);
-                // Preserve sub-ps transitions occurring strictly after `start_fs` inside bucket 0.
-                if t_fs > start_fs
-                    && t_ps == req.start_time_ps
-                    && req.end_time_ps > req.start_time_ps
-                {
-                    t_ps = req.start_time_ps.saturating_add(1);
-                }
-                if let Some(offset) = signal.get_offset(ti) {
-                    let count = offset.elements.max(1);
-                    for elem in 0..count {
-                        let val = signal.get_value_at(&offset, elem);
-                        if let Some(value) = Self::format_value(val, meta, slice, width, req.format)
-                        {
-                            transitions.push((t_ps, value));
-                        }
-                    }
-                }
-            }
-
-            track_inputs.push(SignalTrackTransitions {
-                handle_id: meta.handle_id,
-                path: orig_path,
-                width,
-                initial_value,
-                transitions,
-            });
-        }
-
-        build_and_encode_bounded_lod_frame(
-            &track_inputs,
+        let start_idx = self.time_table_idx_at_or_before(req.start_time_ps);
+        let start_fs = ps_to_fs(req.start_time_ps);
+        let end_fs = ps_to_fs(req.end_time_ps);
+        let span = req.end_time_ps.saturating_sub(req.start_time_ps);
+        let first_bucket_count = req.pixel_width.clamp(1, 4096) as usize;
+        let mut sparse_tracks = vec![None; resolved.len()];
+        encode_bounded_lod_frame(
+            resolved.len(),
             req.start_time_ps,
             req.end_time_ps,
             req.pixel_width,
+            |bucket_count, include_labels| {
+                let no_data = |handle_id, bit_width| LodTrack {
+                    handle_id,
+                    bit_width,
+                    runs: vec![LodRun {
+                        kind: LodBucketKind::NoData,
+                        len: u16::try_from(bucket_count).unwrap_or(u16::MAX),
+                    }],
+                    labels: Vec::new(),
+                };
+                resolved
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &entry)| {
+                        let Some((sig_idx, sig_ref, slice, width)) = entry else {
+                            return no_data(u32::try_from(i).unwrap_or(0), 1);
+                        };
+                        let meta = &self.signals[sig_idx];
+                        let Some(signal) = self.loaded_signals.get(&sig_ref) else {
+                            return no_data(meta.handle_id, width);
+                        };
+                        let build_sparse = |input: &SignalTrackTransitions| {
+                            build_lod_track(
+                                input,
+                                req.start_time_ps,
+                                req.end_time_ps,
+                                bucket_count,
+                                include_labels,
+                            )
+                        };
+                        let cache = &mut sparse_tracks[i];
+                        if let Some(input) = cache.as_ref() {
+                            return build_sparse(input);
+                        }
+                        let format =
+                            |value| Self::format_value(value, meta, slice, width, req.format);
+                        let initial = start_idx.and_then(|idx| {
+                            let offset = signal.get_offset(idx)?;
+                            format(signal.get_value_at(&offset, offset.elements.saturating_sub(1)))
+                        });
+                        let indices = signal.time_indices();
+                        let before_or_at = |idx, bound_fs| {
+                            self.time_table
+                                .get(idx as usize)
+                                .is_some_and(|&raw| raw_to_fs(raw, self.timescale_fs) <= bound_fs)
+                        };
+                        let first = indices.partition_point(|&idx| before_or_at(idx, start_fs));
+                        let remaining = &indices[first..];
+                        let inside = remaining.partition_point(|&idx| before_or_at(idx, end_fs));
+                        let transitions = remaining[..inside].iter().flat_map(|&idx| {
+                            let time_fs =
+                                raw_to_fs(self.time_table[idx as usize], self.timescale_fs);
+                            let mut time_ps = u64::try_from(time_fs / 1_000).unwrap_or(u64::MAX);
+                            // A change after the start that floors to the start still belongs to the window.
+                            if time_fs > start_fs && time_ps == req.start_time_ps && span > 0 {
+                                time_ps = req.start_time_ps.saturating_add(1);
+                            }
+                            signal.get_offset(idx).into_iter().flat_map(move |offset| {
+                                (0..offset.elements.max(1))
+                                    .map(move |elem| (time_ps, signal.get_value_at(&offset, elem)))
+                            })
+                        });
+                        // If visible indices are sparse, keep formatted values for re-bucketing.
+                        if inside <= first_bucket_count {
+                            let track = cache.insert(SignalTrackTransitions {
+                                handle_id: meta.handle_id,
+                                path: req.paths[i].clone(),
+                                width,
+                                initial_value: initial,
+                                transitions: transitions
+                                    .filter_map(|(t, v)| format(v).map(|s| (t, s)))
+                                    .collect(),
+                            });
+                            return build_sparse(track);
+                        }
+                        let mut summaries: Vec<_> =
+                            (0..bucket_count).map(|_| LodBucket::default()).collect();
+                        for (time_ps, value) in transitions {
+                            let bucket =
+                                bucket_index(time_ps, req.start_time_ps, span, summaries.len());
+                            // A nonempty whole 2-state value contains no X/Z in any format.
+                            // Use the formatter for other values, including slice validation.
+                            if matches!(value, SignalValue::Binary(_, bits) if bits > 0)
+                                && slice.is_none()
+                            {
+                                summaries[bucket].push(value, false);
+                            } else if let Some(text) = format(value) {
+                                summaries[bucket].push(value, value_contains_xz(&text));
+                            }
+                        }
+                        let formatted: Vec<_> =
+                            summaries.into_iter().map(|b| b.map(format)).collect();
+                        finish_lod_track(
+                            meta.handle_id,
+                            width,
+                            initial.as_deref(),
+                            &formatted,
+                            include_labels,
+                        )
+                    })
+                    .collect()
+            },
         )
     }
 }

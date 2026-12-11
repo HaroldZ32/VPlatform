@@ -5,7 +5,8 @@ use tempfile::tempdir;
 use vp_protocol::ExecEnvMode;
 use vp_wave::{
     BackendProcessEnv, ExternalBackendSpec, LodBucketKind, MAX_LOD_FRAME_BYTES, ScopePrefixMap,
-    ValueFormat, ViewportLodRequest, WaveSessionManager, decode_lod_frame,
+    SignalTrackTransitions, ValueFormat, ViewportLodRequest, WaveSessionManager,
+    build_and_encode_bounded_lod_frame, decode_lod_frame,
 };
 
 const SAMPLE_VCD: &str = r#"$date
@@ -549,4 +550,88 @@ x!
             .any(|r| r.kind == LodBucketKind::MultiToggleWithXZ),
         "delta-cycle 0 -> X -> 1 glitch at #10 must be flagged as MultiToggleWithXZ"
     );
+}
+
+#[test]
+fn wellen_viewport_matches_formatted_lod_for_slices_and_duplicate_paths() {
+    let dir = tempdir().unwrap();
+    let trace = dir.path().join("sliced.vcd");
+    fs::write(
+        &trace,
+        "$timescale 100fs $end\n$scope module tb $end\n$var wire 8 ! bus [7:0] $end\n$upscope $end\n$enddefinitions $end\n#0\nb01010000 !\n#5\nb0101x001 !\nb01010001 !\n#20\nb01010011 !\n#40\nb01011111 !\n#41\nb11111111 !\n",
+    )
+    .unwrap();
+    let mut mgr = WaveSessionManager::new();
+    let summary = mgr
+        .open_with_env(&trace, None, |_| BackendProcessEnv::default())
+        .unwrap();
+    let paths = ["tb.bus[3:0]", "tb.bus", "tb.bus[3:0]", "tb.missing"];
+
+    for (format, slice_values, bus_values) in [
+        (
+            ValueFormat::Hex,
+            ["0x0", "0xX", "0x1", "0x3", "0xF"],
+            ["0x50", "0x5X", "0x51", "0x53", "0x5F"],
+        ),
+        (
+            ValueFormat::Unsigned,
+            ["0", "0xX", "1", "3", "15"],
+            ["80", "0x5X", "81", "83", "95"],
+        ),
+    ] {
+        for (start, end, pixels) in [(0, 4, 8), (0, 4, 1), (2, 4, 8), (4, 4, 8)] {
+            let expected_track = |path: &str, width, values: [&str; 5]| SignalTrackTransitions {
+                handle_id: 1,
+                path: path.into(),
+                width,
+                initial_value: Some(
+                    values[match start {
+                        0 => 0,
+                        2 => 3,
+                        _ => 4,
+                    }]
+                    .into(),
+                ),
+                transitions: [1, 1, 2, 4]
+                    .into_iter()
+                    .zip(values.into_iter().skip(1))
+                    .filter(|(time, _)| *time > start)
+                    .map(|(time, value)| (time, value.into()))
+                    .collect(),
+            };
+            let slice = expected_track(paths[0], 4, slice_values);
+            let expected = build_and_encode_bounded_lod_frame(
+                &[
+                    slice.clone(),
+                    expected_track(paths[1], 8, bus_values),
+                    slice,
+                    SignalTrackTransitions {
+                        handle_id: 3,
+                        path: paths[3].into(),
+                        width: 1,
+                        initial_value: None,
+                        transitions: Vec::new(),
+                    },
+                ],
+                start,
+                end,
+                pixels,
+            )
+            .unwrap();
+            let actual = mgr
+                .query_viewport_lod(
+                    &summary.session_id,
+                    &ViewportLodRequest {
+                        paths: paths.map(String::from).to_vec(),
+                        start_time_ps: start,
+                        end_time_ps: end,
+                        pixel_width: pixels,
+                        scope_map: None,
+                        format,
+                    },
+                )
+                .unwrap();
+            assert_eq!(actual, expected, "{format:?} at {start}..={end} ps");
+        }
+    }
 }
