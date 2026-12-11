@@ -9,10 +9,13 @@
 
 #![deny(unsafe_code)]
 
+mod daemon_rpc;
 pub mod discovery;
 pub mod env_isolation;
+mod processes;
 pub mod pty;
 pub mod server;
+mod streams;
 pub mod supervisor;
 pub mod sys_unix;
 pub mod tasks;

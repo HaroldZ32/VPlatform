@@ -1,33 +1,30 @@
-//! Engine-neutral Unix Domain Socket & stdio multiplexed daemon supervisor.
-//!
-//! Guarantees:
-//! - 0 TCP ports opened (only `0700` user-private Unix sockets or anonymous stdio pipes).
-//! - Isolated child process groups (`process_group(0)`) cleaned up via `killpg`.
-//! - Single persistent multiplexed connection per daemon forwarding both responses and
-//!   server-pushed notifications without panicking on `EPIPE` or child crashes.
+//! Engine-neutral zero-port daemon supervisor for Unix sockets and stdio pipes.
 
+use crate::daemon_rpc::Framing;
 use crate::discovery::DiscoveredPlugin;
 use crate::env_isolation::HostEnvSnapshot;
-use crate::sys_unix::{ensure_private_socket_dir, terminate_process_group};
+use crate::processes::{Group, ProcessGroups};
+use crate::sys_unix::ensure_private_socket_dir;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::fs;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
-use vp_protocol::{
-    DaemonFramingKind, DaemonTransportKind, ExecEnvMode, read_jsonrpc_frame, write_jsonrpc_frame,
-};
+use vp_protocol::{DaemonFramingKind, DaemonTransportKind, ExecEnvMode};
 
-/// Callback type for forwarding outbound JSON-RPC notifications from managed daemons.
 pub type NotifySink = Arc<dyn Fn(Value) + Send + Sync>;
+type RpcResult<T> = Result<T, (i32, String)>;
+type DaemonIo = (Box<dyn Read + Send>, Box<dyn Write + Send>);
+
+const RESTART_LIMIT: u8 = 3;
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -35,6 +32,14 @@ pub enum DaemonStatus {
     Stopped,
     Running,
     Degraded,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DaemonRestartPolicy {
+    #[default]
+    Never,
+    OnCrash,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -54,392 +59,289 @@ pub struct DynamicDaemonSpec {
     pub transport: DaemonTransportKind,
     #[serde(default)]
     pub framing: DaemonFramingKind,
+    #[serde(default)]
+    pub restart_policy: DaemonRestartPolicy,
 }
 
-type PendingResponse = Result<Value, (i32, String)>;
-type PendingMap = Arc<Mutex<BTreeMap<u64, mpsc::Sender<PendingResponse>>>>;
-
 struct ManagedDaemon {
-    daemon_id: String,
-    pid: u32,
-    child: Mutex<Child>,
-    writer: Mutex<BufWriter<Box<dyn Write + Send>>>,
-    pending: PendingMap,
-    next_id: AtomicU64,
-    status: Arc<Mutex<DaemonStatus>>,
-    stopping: Arc<AtomicBool>,
+    group: Arc<Group>,
+    generation: u64,
     socket_path: Option<PathBuf>,
+    framing: Framing,
+    writer: Mutex<BufWriter<Box<dyn Write + Send>>>,
+    state: Mutex<RpcState>,
+    next_request: AtomicU64,
+    disconnected: AtomicBool,
+}
+
+struct RpcState {
+    status: DaemonStatus,
+    pending: BTreeMap<u64, mpsc::Sender<RpcResult<Value>>>,
 }
 
 impl ManagedDaemon {
     fn status(&self) -> DaemonStatus {
-        *self.status.lock().unwrap_or_else(|e| e.into_inner())
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).status
     }
 
-    fn mark_degraded(&self) {
-        if let Ok(mut s) = self.status.lock()
-            && !self.stopping.load(Ordering::SeqCst)
-        {
-            *s = DaemonStatus::Degraded;
+    fn close(&self, status: DaemonStatus) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.status = status;
+        for tx in std::mem::take(&mut state.pending).into_values() {
+            // The caller may have already timed out.
+            drop(tx.send(Err((-32013, "daemon connection closed".to_string()))));
         }
     }
 
-    fn send_request(&self, method: &str, params: Value, timeout: Duration) -> PendingResponse {
-        if self.status() != DaemonStatus::Running {
-            return Err((
-                -32010,
-                format!("daemon '{}' is not running", self.daemon_id),
-            ));
-        }
-        let req_id = self.next_id.fetch_add(1, Ordering::SeqCst);
+    fn request(&self, method: &str, params: Value) -> RpcResult<Value> {
+        let id = self.next_request.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
         {
-            let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            guard.insert(req_id, tx);
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.status != DaemonStatus::Running || self.disconnected.load(Ordering::Acquire) {
+                return Err((-32010, "daemon is not running".to_string()));
+            }
+            state.pending.insert(id, tx);
         }
-
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "method": method,
-            "params": params,
+        let payload = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        let result = self.write(&payload).and_then(|()| {
+            rx.recv_timeout(Duration::from_secs(30))
+                .map_err(|error| match error {
+                    mpsc::RecvTimeoutError::Timeout => {
+                        (-32012, format!("daemon request '{method}' timed out"))
+                    }
+                    mpsc::RecvTimeoutError::Disconnected => {
+                        (-32013, "daemon connection closed".to_string())
+                    }
+                })?
         });
-
-        let write_res = {
-            let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-            write_jsonrpc_frame(&mut *w, &payload)
-        };
-        if let Err(err) = write_res {
-            let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            guard.remove(&req_id);
-            self.mark_degraded();
-            return Err((
-                -32011,
-                format!("daemon '{}' write error: {err}", self.daemon_id),
-            ));
-        }
-
-        match rx.recv_timeout(timeout) {
-            Ok(res) => res,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-                guard.remove(&req_id);
-                Err((
-                    -32012,
-                    format!("daemon '{}' request '{}' timed out", self.daemon_id, method),
-                ))
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                self.mark_degraded();
-                Err((-32013, format!("daemon '{}' disconnected", self.daemon_id)))
-            }
-        }
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending
+            .remove(&id);
+        result
     }
 
-    fn send_notify(&self, method: &str, params: Value) -> Result<(), (i32, String)> {
-        if self.status() != DaemonStatus::Running {
-            return Err((
-                -32010,
-                format!("daemon '{}' is not running", self.daemon_id),
-            ));
+    fn notify(&self, method: &str, params: Value) -> RpcResult<()> {
+        if self.status() != DaemonStatus::Running || self.disconnected.load(Ordering::Acquire) {
+            return Err((-32010, "daemon is not running".to_string()));
         }
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": params,
-        });
-        let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(err) = write_jsonrpc_frame(&mut *w, &payload) {
-            self.mark_degraded();
-            return Err((
-                -32011,
-                format!("daemon '{}' notify write error: {err}", self.daemon_id),
-            ));
-        }
-        Ok(())
+        self.write(&json!({ "jsonrpc": "2.0", "method": method, "params": params }))
     }
 
-    fn stop(&self) {
-        self.stopping.store(true, Ordering::SeqCst);
-        if let Ok(mut s) = self.status.lock() {
-            *s = DaemonStatus::Stopped;
-        }
-        terminate_process_group(self.pid, Duration::from_millis(400));
-        if let Ok(mut child) = self.child.lock() {
-            let _ = child.wait();
-        }
-        if let Some(sock) = &self.socket_path {
-            let _ = fs::remove_file(sock);
-        }
-        if let Ok(mut pending) = self.pending.lock() {
-            for (_, tx) in pending.drain_filter_compat() {
-                let _ = tx.send(Err((-32014, "daemon stopped".to_string())));
+    fn write(&self, payload: &Value) -> RpcResult<()> {
+        let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        self.framing.write(&mut *writer, payload).map_err(|error| {
+            if error.kind() != io::ErrorKind::InvalidInput {
+                self.disconnected.store(true, Ordering::Release);
             }
-        }
+            (-32011, format!("daemon write failed: {error}"))
+        })
+    }
+
+    fn info(&self, daemon_id: &str) -> Value {
+        json!({
+            "daemon_id": daemon_id,
+            "pid": self.group.pid,
+            "generation": self.generation,
+            "status": self.status(),
+            "socket_path": self.socket_path,
+        })
     }
 }
 
-trait DrainAll<K, V> {
-    fn drain_filter_compat(&mut self) -> Vec<(K, V)>;
+struct DaemonSlot {
+    spec: DynamicDaemonSpec,
+    plugin_root: Option<PathBuf>,
+    framing: Framing,
+    state: Mutex<SlotState>,
 }
 
-impl<K: Ord, V> DrainAll<K, V> for BTreeMap<K, V> {
-    fn drain_filter_compat(&mut self) -> Vec<(K, V)> {
-        let taken = std::mem::take(self);
-        taken.into_iter().collect()
-    }
+#[derive(Default)]
+struct SlotState {
+    current: Option<Arc<ManagedDaemon>>,
+    restart_count: u8,
+    stopped: bool,
 }
 
-/// Supervises plugin-declared and dynamically registered zero-port daemons.
-pub struct DaemonSupervisor {
+struct SupervisorState {
     env_snap: HostEnvSnapshot,
     notify_sink: NotifySink,
-    daemons: Mutex<BTreeMap<String, Arc<ManagedDaemon>>>,
+    processes: Arc<ProcessGroups>,
+    slots: Mutex<BTreeMap<String, Arc<DaemonSlot>>>,
 }
+
+pub struct DaemonSupervisor(Arc<SupervisorState>);
 
 impl DaemonSupervisor {
     #[must_use]
     pub fn new(env_snap: HostEnvSnapshot, notify_sink: NotifySink) -> Self {
-        Self {
-            env_snap,
-            notify_sink,
-            daemons: Mutex::new(BTreeMap::new()),
-        }
+        Self::with_processes(env_snap, notify_sink, Arc::default())
     }
 
-    /// Starts a daemon by looking up `<plugin_id>:<daemon_id>` in discovered manifests or using an explicit spec.
+    pub(crate) fn with_processes(
+        env_snap: HostEnvSnapshot,
+        notify_sink: NotifySink,
+        processes: Arc<ProcessGroups>,
+    ) -> Self {
+        Self(Arc::new(SupervisorState {
+            env_snap,
+            notify_sink,
+            processes,
+            slots: Mutex::default(),
+        }))
+    }
+
     pub fn ensure_started(
         &self,
         spec: &DynamicDaemonSpec,
         plugins: &[DiscoveredPlugin],
-    ) -> Result<Value, (i32, String)> {
-        {
-            let guard = self.daemons.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = guard.get(&spec.daemon_id)
-                && existing.status() == DaemonStatus::Running
-            {
-                return Ok(json!({
-                    "daemon_id": existing.daemon_id,
-                    "pid": existing.pid,
-                    "status": existing.status(),
-                    "socket_path": existing.socket_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
-                }));
+    ) -> RpcResult<Value> {
+        let framing = match spec.framing {
+            DaemonFramingKind::JsonrpcContentLength => Framing::ContentLength,
+            DaemonFramingKind::Ndjson => Framing::Ndjson,
+            DaemonFramingKind::RawBinary => {
+                return Err((
+                    -32602,
+                    "raw-binary framing is unsupported for daemon JSON-RPC".to_string(),
+                ));
             }
-        }
-
-        let plugin_root = spec.plugin_id.as_deref().and_then(|pid| {
-            plugins
-                .iter()
-                .find(|p| p.id == pid)
-                .map(|p| p.root_dir.clone())
-        });
-
-        let program_path = resolve_daemon_command(&spec.command, plugin_root.as_deref());
-        let extra_lib_dir = plugin_root
-            .as_deref()
-            .map(|r| r.join("lib"))
-            .filter(|d| d.is_dir());
-
-        let (socket_path, resolved_args) = match spec.transport {
-            DaemonTransportKind::UnixSocket => {
-                let sock_dir = ensure_private_socket_dir()
-                    .map_err(|e| (-32000, format!("failed to prepare 0700 socket dir: {e}")))?;
-                let safe_name: String = spec
-                    .daemon_id
-                    .chars()
-                    .map(|c| {
-                        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                            c
-                        } else {
-                            '_'
-                        }
-                    })
-                    .collect();
-                let sock = sock_dir.join(format!("{safe_name}-{}.sock", std::process::id()));
-                if sock.exists() {
-                    let _ = fs::remove_file(&sock);
-                }
-                let sock_str = sock.to_string_lossy().into_owned();
-                let args: Vec<String> = spec
-                    .args
-                    .iter()
-                    .map(|a| a.replace("${VP_SOCKET}", &sock_str))
-                    .collect();
-                (Some(sock), args)
-            }
-            DaemonTransportKind::Stdio => (None, spec.args.clone()),
         };
-
-        let mut cmd = self.env_snap.build_command(
-            &program_path,
-            &resolved_args,
-            spec.env_mode,
-            extra_lib_dir.as_deref(),
-            &spec.extra_env,
+        let slot = Arc::clone(
+            self.0
+                .slots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(spec.daemon_id.clone())
+                .or_insert_with(|| {
+                    Arc::new(DaemonSlot {
+                        spec: spec.clone(),
+                        plugin_root: plugins
+                            .iter()
+                            .find(|p| Some(p.id.as_str()) == spec.plugin_id.as_deref())
+                            .map(|p| p.root_dir.clone()),
+                        framing,
+                        state: Mutex::default(),
+                    })
+                }),
         );
-        if let Some(cwd) = &spec.cwd {
-            cmd.current_dir(cwd);
-        } else if let Some(root) = &plugin_root {
-            cmd.current_dir(root);
+        let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.stopped {
+            return Err((-32010, "daemon was stopped".to_string()));
         }
-        cmd.process_group(0);
-        cmd.stderr(Stdio::inherit());
-
-        match spec.transport {
-            DaemonTransportKind::UnixSocket => {
-                cmd.stdin(Stdio::null());
-                cmd.stdout(Stdio::null());
-            }
-            DaemonTransportKind::Stdio => {
-                cmd.stdin(Stdio::piped());
-                cmd.stdout(Stdio::piped());
-            }
-        }
-
-        let mut child = cmd.spawn().map_err(|e| {
-            (
-                -32002,
-                format!(
-                    "failed to spawn daemon '{}' ({}): {e}",
-                    spec.daemon_id,
-                    program_path.display()
-                ),
-            )
-        })?;
-        let pid = child.id();
-
-        let (reader_box, writer_box): (Box<dyn Read + Send>, Box<dyn Write + Send>) =
-            match spec.transport {
-                DaemonTransportKind::UnixSocket => {
-                    let sock = socket_path.as_ref().expect("socket path set");
-                    let stream = wait_for_unix_socket(sock, &mut child, Duration::from_secs(5))
-                        .map_err(|e| {
-                            terminate_process_group(pid, Duration::from_millis(200));
-                            let _ = child.wait();
-                            let _ = fs::remove_file(sock);
-                            (
-                                -32003,
-                                format!("daemon '{}' socket connect failed: {e}", spec.daemon_id),
-                            )
-                        })?;
-                    let reader_stream = stream.try_clone().map_err(|e| {
-                        terminate_process_group(pid, Duration::from_millis(200));
-                        let _ = child.wait();
-                        let _ = fs::remove_file(sock);
-                        (-32003, format!("failed to clone unix stream: {e}"))
-                    })?;
-                    (Box::new(reader_stream), Box::new(stream))
-                }
-                DaemonTransportKind::Stdio => {
-                    let child_in = child
-                        .stdin
-                        .take()
-                        .ok_or_else(|| (-32003, "missing child stdin".to_string()))?;
-                    let child_out = child
-                        .stdout
-                        .take()
-                        .ok_or_else(|| (-32003, "missing child stdout".to_string()))?;
-                    (Box::new(child_out), Box::new(child_in))
-                }
-            };
-
-        let pending: PendingMap = Arc::new(Mutex::new(BTreeMap::new()));
-        let status = Arc::new(Mutex::new(DaemonStatus::Running));
-        let stopping = Arc::new(AtomicBool::new(false));
-
-        spawn_reader_thread(
-            spec.daemon_id.clone(),
-            reader_box,
-            Arc::clone(&pending),
-            Arc::clone(&status),
-            Arc::clone(&stopping),
-            Arc::clone(&self.notify_sink),
-        );
-
-        let managed = Arc::new(ManagedDaemon {
-            daemon_id: spec.daemon_id.clone(),
-            pid,
-            child: Mutex::new(child),
-            writer: Mutex::new(BufWriter::new(writer_box)),
-            pending,
-            next_id: AtomicU64::new(1),
-            status,
-            stopping,
-            socket_path: socket_path.clone(),
-        });
-
+        if let Some(existing) = &state.current
+            && existing.status() == DaemonStatus::Running
         {
-            let mut guard = self.daemons.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(old) = guard.insert(spec.daemon_id.clone(), Arc::clone(&managed)) {
-                old.stop();
-            }
+            return Ok(existing.info(&spec.daemon_id));
         }
-
-        Ok(json!({
-            "daemon_id": spec.daemon_id,
-            "pid": pid,
-            "status": DaemonStatus::Running,
-            "socket_path": socket_path.map(|p| p.to_string_lossy().into_owned()),
-        }))
+        if state.restart_count >= RESTART_LIMIT {
+            return Err((
+                -32010,
+                format!(
+                    "daemon '{}' exhausted its restart budget; stop it before starting again",
+                    spec.daemon_id
+                ),
+            ));
+        }
+        let daemon = self.0.launch(&slot).inspect_err(|_| {
+            if state.current.is_none() {
+                state.stopped = true;
+                self.0
+                    .slots
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&spec.daemon_id);
+            }
+        })?;
+        let info = daemon.info(&spec.daemon_id);
+        state.current = Some(daemon);
+        Ok(info)
     }
 
-    pub fn request(&self, daemon_id: &str, method: &str, params: Value) -> PendingResponse {
-        let daemon = {
-            let guard = self.daemons.lock().unwrap_or_else(|e| e.into_inner());
-            guard.get(daemon_id).cloned()
-        }
-        .ok_or_else(|| (-32004, format!("unknown daemon '{daemon_id}'")))?;
-        daemon.send_request(method, params, Duration::from_secs(30))
+    pub fn request(
+        &self,
+        daemon_id: &str,
+        generation: Option<u64>,
+        method: &str,
+        params: Value,
+    ) -> RpcResult<Value> {
+        self.daemon(daemon_id, generation)?.request(method, params)
     }
 
     pub fn notify(
         &self,
         daemon_id: &str,
+        generation: Option<u64>,
         method: &str,
         params: Value,
-    ) -> Result<(), (i32, String)> {
-        let daemon = {
-            let guard = self.daemons.lock().unwrap_or_else(|e| e.into_inner());
-            guard.get(daemon_id).cloned()
-        }
-        .ok_or_else(|| (-32004, format!("unknown daemon '{daemon_id}'")))?;
-        daemon.send_notify(method, params)
+    ) -> RpcResult<()> {
+        self.daemon(daemon_id, generation)?.notify(method, params)
     }
 
-    #[must_use]
     pub fn status(&self, daemon_id: &str) -> DaemonStatus {
-        let guard = self.daemons.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .get(daemon_id)
+        self.daemon(daemon_id, None)
             .map_or(DaemonStatus::Stopped, |d| d.status())
     }
 
-    pub fn stop(&self, daemon_id: &str) -> bool {
-        let removed = {
-            let mut guard = self.daemons.lock().unwrap_or_else(|e| e.into_inner());
-            guard.remove(daemon_id)
+    pub fn stop(&self, daemon_id: &str, generation: Option<u64>) -> bool {
+        let Some(slot) = self.slot(daemon_id) else {
+            return false;
         };
-        if let Some(d) = removed {
-            d.stop();
-            true
-        } else {
-            false
+        let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.stopped
+            || generation.is_some_and(|expected| {
+                !state
+                    .current
+                    .as_ref()
+                    .is_some_and(|d| d.generation == expected)
+            })
+        {
+            return false;
         }
+        state.stopped = true;
+        if let Some(daemon) = state.current.take() {
+            daemon.close(DaemonStatus::Stopped);
+            self.0.cleanup(&daemon.group);
+            self.0
+                .emit_status(daemon_id, daemon.generation, DaemonStatus::Stopped);
+        }
+        self.0
+            .slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(daemon_id);
+        true
     }
 
-    /// Cascade-terminates every supervised daemon and cleans up all socket files.
     pub fn shutdown_all(&self) {
-        let all: Vec<Arc<ManagedDaemon>> = {
-            let mut guard = self.daemons.lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .drain_filter_compat()
-                .into_iter()
-                .map(|(_, v)| v)
-                .collect()
-        };
-        for d in all {
-            d.stop();
+        self.0.processes.shutdown();
+    }
+
+    fn slot(&self, id: &str) -> Option<Arc<DaemonSlot>> {
+        self.0
+            .slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .cloned()
+    }
+
+    fn daemon(&self, id: &str, generation: Option<u64>) -> RpcResult<Arc<ManagedDaemon>> {
+        let daemon = self
+            .slot(id)
+            .and_then(|slot| {
+                slot.state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .current
+                    .clone()
+            })
+            .ok_or_else(|| (-32004, format!("unknown daemon '{id}'")))?;
+        if generation.is_some_and(|expected| daemon.generation != expected) {
+            return Err((-32015, format!("daemon '{id}' generation changed")));
         }
+        Ok(daemon)
     }
 }
 
@@ -449,114 +351,306 @@ impl Drop for DaemonSupervisor {
     }
 }
 
-fn resolve_daemon_command(command: &str, plugin_root: Option<&Path>) -> PathBuf {
+impl SupervisorState {
+    fn launch(self: &Arc<Self>, slot: &Arc<DaemonSlot>) -> RpcResult<Arc<ManagedDaemon>> {
+        let spec = &slot.spec;
+        let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+        let socket_path = match spec.transport {
+            DaemonTransportKind::Stdio => None,
+            DaemonTransportKind::UnixSocket => {
+                let dir = ensure_private_socket_dir().map_err(|e| {
+                    (
+                        -32000,
+                        format!("failed to prepare daemon socket directory: {e}"),
+                    )
+                })?;
+                Some(dir.join(format!("host-{}-{generation}.sock", std::process::id())))
+            }
+        };
+        let args = match &socket_path {
+            Some(path) => spec
+                .args
+                .iter()
+                .map(|arg| arg.replace("${VP_SOCKET}", &path.to_string_lossy()))
+                .collect(),
+            None => spec.args.clone(),
+        };
+        let program = resolve_command(&spec.command, slot.plugin_root.as_deref());
+        let cwd = spec
+            .cwd
+            .as_deref()
+            .map(Path::new)
+            .or(slot.plugin_root.as_deref());
+        let lib_dir = slot
+            .plugin_root
+            .as_deref()
+            .map(|root| root.join("lib"))
+            .filter(|dir| dir.is_dir());
+        let mut cmd = self.env_snap.build_command_in(
+            &program,
+            &args,
+            spec.env_mode,
+            lib_dir.as_deref(),
+            &spec.extra_env,
+            cwd,
+        );
+        let stdio = socket_path.is_none();
+        cmd.process_group(0)
+            .stderr(Stdio::inherit())
+            .stdin(if stdio { Stdio::piped() } else { Stdio::null() })
+            .stdout(if stdio { Stdio::piped() } else { Stdio::null() });
+        let group = self
+            .processes
+            .spawn(&mut cmd, socket_path.clone())
+            .map_err(|e| {
+                (
+                    -32002,
+                    format!(
+                        "failed to spawn daemon '{}' ({}): {e}",
+                        spec.daemon_id,
+                        program.display()
+                    ),
+                )
+            })?;
+        let result = self.connect_and_monitor(slot, &group, generation, socket_path);
+        if result.is_err() {
+            self.cleanup(&group);
+        }
+        result
+    }
+
+    fn connect_and_monitor(
+        self: &Arc<Self>,
+        slot: &Arc<DaemonSlot>,
+        group: &Arc<Group>,
+        generation: u64,
+        socket_path: Option<PathBuf>,
+    ) -> RpcResult<Arc<ManagedDaemon>> {
+        let (reader, writer) = self.connect(group, socket_path.as_deref()).map_err(|e| {
+            (
+                -32003,
+                format!("failed to connect to daemon '{}': {e}", slot.spec.daemon_id),
+            )
+        })?;
+        let daemon = Arc::new(ManagedDaemon {
+            group: Arc::clone(group),
+            generation,
+            socket_path,
+            framing: slot.framing,
+            writer: Mutex::new(BufWriter::new(writer)),
+            state: Mutex::new(RpcState {
+                status: DaemonStatus::Running,
+                pending: BTreeMap::new(),
+            }),
+            next_request: AtomicU64::new(1),
+            disconnected: AtomicBool::new(false),
+        });
+        let reader_daemon = Arc::clone(&daemon);
+        let reader_notify = Arc::clone(&self.notify_sink);
+        let daemon_id = slot.spec.daemon_id.clone();
+        thread::Builder::new()
+            .name("vp-daemon-rx".to_string())
+            .spawn(move || {
+                read_daemon(&reader_daemon, &daemon_id, reader, &reader_notify);
+            })
+            .map_err(thread_error)?;
+        let monitor_daemon = Arc::clone(&daemon);
+        let supervisor = Arc::downgrade(self);
+        let slot = Arc::downgrade(slot);
+        thread::Builder::new()
+            .name("vp-daemon-wait".to_string())
+            .spawn(move || {
+                while let Some(supervisor) = supervisor.upgrade() {
+                    if supervisor.processes.is_closed() {
+                        monitor_daemon.close(DaemonStatus::Stopped);
+                        return;
+                    }
+                    if monitor_daemon.status() == DaemonStatus::Stopped {
+                        return;
+                    }
+                    let disconnected = monitor_daemon.disconnected.load(Ordering::Acquire);
+                    if disconnected {
+                        thread::sleep(Duration::from_millis(40));
+                    }
+                    let status = monitor_daemon
+                        .group
+                        .child
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .try_wait();
+                    let crashed = match status {
+                        Ok(Some(status)) => !status.success(),
+                        Ok(None) if !disconnected => {
+                            thread::sleep(Duration::from_millis(20));
+                            continue;
+                        }
+                        Ok(None) | Err(_) => true,
+                    };
+                    if let Some(slot) = slot.upgrade() {
+                        supervisor.on_exit(&slot, &monitor_daemon, crashed);
+                    }
+                    return;
+                }
+            })
+            .map_err(thread_error)?;
+        Ok(daemon)
+    }
+
+    fn connect(&self, group: &Group, socket: Option<&Path>) -> io::Result<DaemonIo> {
+        let Some(path) = socket else {
+            let mut child = group.child.lock().unwrap_or_else(|e| e.into_inner());
+            let input = child
+                .stdin
+                .take()
+                .ok_or_else(|| io::Error::other("missing child stdin"))?;
+            let output = child
+                .stdout
+                .take()
+                .ok_or_else(|| io::Error::other("missing child stdout"))?;
+            return Ok((Box::new(output), Box::new(input)));
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !self.processes.is_closed() && Instant::now() < deadline {
+            if let Ok(stream) = UnixStream::connect(path) {
+                stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+                return Ok((Box::new(stream.try_clone()?), Box::new(stream)));
+            }
+            if let Some(status) = group
+                .child
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .try_wait()?
+            {
+                return Err(io::Error::other(format!(
+                    "daemon exited before binding its socket ({status})"
+                )));
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "daemon socket never became ready",
+        ))
+    }
+
+    fn on_exit(
+        self: &Arc<Self>,
+        slot: &Arc<DaemonSlot>,
+        daemon: &Arc<ManagedDaemon>,
+        crashed: bool,
+    ) {
+        let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.stopped
+            || !state
+                .current
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, daemon))
+        {
+            return;
+        }
+        daemon.close(DaemonStatus::Degraded);
+        self.cleanup(&daemon.group);
+        let id = &slot.spec.daemon_id;
+        self.emit_status(id, daemon.generation, DaemonStatus::Degraded);
+        if crashed && matches!(slot.spec.restart_policy, DaemonRestartPolicy::OnCrash) {
+            while state.restart_count < RESTART_LIMIT && !self.processes.is_closed() {
+                state.restart_count += 1;
+                thread::sleep(Duration::from_millis(100 * u64::from(state.restart_count)));
+                match self.launch(slot) {
+                    Ok(next) => {
+                        let generation = next.generation;
+                        state.current = Some(next);
+                        self.emit_status(id, generation, DaemonStatus::Running);
+                        return;
+                    }
+                    Err((_, error)) => eprintln!("daemon '{id}' restart failed: {error}"),
+                }
+            }
+        }
+    }
+
+    fn cleanup(&self, group: &Group) {
+        group.terminate(Duration::from_millis(150));
+        group.reap_until(Instant::now() + Duration::from_millis(80));
+        self.processes.release(group);
+    }
+
+    fn emit_status(&self, daemon_id: &str, generation: u64, status: DaemonStatus) {
+        (self.notify_sink)(json!({
+            "jsonrpc": "2.0",
+            "method": "host/daemon.statusChanged",
+            "params": { "daemon_id": daemon_id, "generation": generation, "status": status },
+        }));
+    }
+}
+
+fn thread_error(error: io::Error) -> (i32, String) {
+    (-32003, format!("failed to start daemon monitor: {error}"))
+}
+
+fn resolve_command(command: &str, plugin_root: Option<&Path>) -> PathBuf {
     if let Some(bare) = command.strip_prefix("PATH:") {
         return PathBuf::from(bare);
     }
-    let p = Path::new(command);
-    if p.is_absolute() {
-        return p.to_path_buf();
-    }
+    let program = Path::new(command);
     if let Some(root) = plugin_root {
-        let candidate = root.join(p);
-        if candidate.exists() {
+        let candidate = root.join(program);
+        if candidate.is_file() {
             return candidate;
         }
     }
-    p.to_path_buf()
+    program.to_path_buf()
 }
 
-fn wait_for_unix_socket(
-    sock_path: &Path,
-    child: &mut Child,
-    timeout: Duration,
-) -> io::Result<UnixStream> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Ok(stream) = UnixStream::connect(sock_path) {
-            return Ok(stream);
-        }
-        if let Some(exit) = child.try_wait()? {
-            return Err(io::Error::other(format!(
-                "daemon exited before binding socket (status: {exit})"
-            )));
-        }
-        if Instant::now() >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("timed out waiting for socket {}", sock_path.display()),
-            ));
-        }
-        thread::sleep(Duration::from_millis(15));
-    }
-}
-
-fn spawn_reader_thread(
-    daemon_id: String,
+fn read_daemon(
+    daemon: &ManagedDaemon,
+    daemon_id: &str,
     reader: Box<dyn Read + Send>,
-    pending: PendingMap,
-    status: Arc<Mutex<DaemonStatus>>,
-    stopping: Arc<AtomicBool>,
-    notify_sink: NotifySink,
+    notify: &NotifySink,
 ) {
-    let _ = thread::Builder::new()
-        .name(format!("vp-daemon-rx-{daemon_id}"))
-        .spawn(move || {
-            let mut buf_reader = BufReader::new(reader);
-            while let Ok(Some(msg)) = read_jsonrpc_frame(&mut buf_reader) {
-                if let Some(id_val) = msg.get("id").and_then(Value::as_u64)
-                    && msg.get("method").is_none()
-                {
-                    let waiter = {
-                        let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.remove(&id_val)
-                    };
-                    if let Some(tx) = waiter {
-                        if let Some(err) = msg.get("error") {
-                            let code =
-                                err.get("code").and_then(Value::as_i64).unwrap_or(-32000) as i32;
-                            let text = err
-                                .get("message")
-                                .and_then(Value::as_str)
-                                .unwrap_or("daemon error")
-                                .to_string();
-                            let _ = tx.send(Err((code, text)));
-                        } else {
-                            let res = msg.get("result").cloned().unwrap_or(Value::Null);
-                            let _ = tx.send(Ok(res));
-                        }
-                    }
-                } else if let Some(method) = msg.get("method").and_then(Value::as_str) {
-                    let params = msg.get("params").cloned().unwrap_or(Value::Null);
-                    (notify_sink)(json!({
-                        "jsonrpc": "2.0",
-                        "method": "host/daemon.notification",
-                        "params": {
-                            "daemon_id": daemon_id,
-                            "method": method,
-                            "params": params,
-                        }
-                    }));
-                }
+    let mut reader = BufReader::new(reader);
+    while let Ok(Some(message)) = daemon.framing.read(&mut reader) {
+        if daemon.status() != DaemonStatus::Running {
+            return;
+        }
+        if let Some(id) = message.get("id").and_then(Value::as_u64)
+            && message.get("method").is_none()
+        {
+            let sender = daemon
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pending
+                .remove(&id);
+            if let Some(sender) = sender {
+                let result = match message.get("error") {
+                    Some(error) => Err((
+                        error
+                            .get("code")
+                            .and_then(Value::as_i64)
+                            .and_then(|code| i32::try_from(code).ok())
+                            .unwrap_or(-32000),
+                        error
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("daemon error")
+                            .to_string(),
+                    )),
+                    None => message
+                        .get("result")
+                        .cloned()
+                        .ok_or_else(|| (-32013, "daemon response is missing result".to_string())),
+                };
+                // The caller may have timed out after the response was removed from the pending map.
+                drop(sender.send(result));
             }
-
-            if !stopping.load(Ordering::SeqCst) {
-                if let Ok(mut s) = status.lock() {
-                    *s = DaemonStatus::Degraded;
-                }
-                (notify_sink)(json!({
-                    "jsonrpc": "2.0",
-                    "method": "host/daemon.statusChanged",
-                    "params": {
-                        "daemon_id": daemon_id,
-                        "status": DaemonStatus::Degraded,
-                    }
-                }));
-            }
-            if let Ok(mut guard) = pending.lock() {
-                for (_, tx) in guard.drain_filter_compat() {
-                    let _ = tx.send(Err((-32013, "daemon closed connection".to_string())));
-                }
-            }
-        });
+        } else if let Some(method) = message.get("method").and_then(Value::as_str) {
+            notify(json!({
+                "jsonrpc": "2.0",
+                "method": "host/daemon.notification",
+                "params": { "daemon_id": daemon_id, "generation": daemon.generation, "method": method, "params": message.get("params") },
+            }));
+        }
+    }
+    daemon.disconnected.store(true, Ordering::Release);
 }

@@ -100,18 +100,40 @@ fn host_search_vcs_pty_host_clean_and_fim_e2e() {
     assert_eq!(search_res["result"]["total"], 1);
     assert_eq!(search_res["result"]["hits"][0]["byte_start_col"], 22);
 
+    let replace = json!({
+        "root": proj.to_string_lossy(),
+        "query": "target_sig",
+        "replacement": "renamed_sig",
+    });
+    let mut apply = replace.clone();
+    apply["dry_run"] = json!(false);
+    apply["expected_total_matches"] = json!(1);
+    let unpreviewed = send_req(
+        &mut writer,
+        &mut reader,
+        901,
+        "host/search.replace",
+        apply.clone(),
+        &mut notifs,
+    );
+    assert!(unpreviewed.get("error").is_some());
+    let preview = send_req(
+        &mut writer,
+        &mut reader,
+        902,
+        "host/search.replace",
+        replace,
+        &mut notifs,
+    );
+    assert_eq!(preview["result"]["files_modified"], 0);
+    assert_eq!(preview["result"]["total_replacements"], 1);
+    apply["preview_id"] = preview["result"]["preview_id"].clone();
     let rep_res = send_req(
         &mut writer,
         &mut reader,
         2,
         "host/search.replace",
-        json!({
-            "root": proj.to_string_lossy(),
-            "query": "target_sig",
-            "replacement": "renamed_sig",
-            "dry_run": false,
-            "expected_total_matches": 1,
-        }),
+        apply,
         &mut notifs,
     );
     assert_eq!(rep_res["result"]["files_modified"], 1);
@@ -303,6 +325,7 @@ fn host_search_vcs_pty_host_clean_and_fim_e2e() {
             );
             let _ = stream.write_all(resp.as_bytes());
         }
+        listener
     });
 
     let fim_cfg = send_req(
@@ -343,6 +366,16 @@ fn host_search_vcs_pty_host_clean_and_fim_e2e() {
         &mut writer,
         &json!({
             "jsonrpc": "2.0",
+            "id": 20,
+            "method": "host/fim.configure",
+            "params": { "enabled": false, "protocol": "invalid", "api_key": null },
+        }),
+    )
+    .expect("write invalid FIM configure");
+    write_jsonrpc_frame(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
             "id": 15,
             "method": "host/ping",
             "params": {},
@@ -350,6 +383,7 @@ fn host_search_vcs_pty_host_clean_and_fim_e2e() {
     )
     .expect("write concurrent ping");
 
+    let mut rejected_config = None;
     let mut first_resp: Option<Value> = None;
     let mut second_resp: Option<Value> = None;
     let mut ping_elapsed = Duration::MAX;
@@ -358,7 +392,9 @@ fn host_search_vcs_pty_host_clean_and_fim_e2e() {
             .expect("read concurrent rpc")
             .expect("eof waiting for fim + ping");
         let msg_id = msg.get("id").and_then(Value::as_u64);
-        if msg_id == Some(15) {
+        if msg_id == Some(20) {
+            rejected_config = Some(msg);
+        } else if msg_id == Some(15) {
             ping_elapsed = t0.elapsed();
             if first_resp.is_none() {
                 first_resp = Some(msg);
@@ -390,7 +426,74 @@ fn host_search_vcs_pty_host_clean_and_fim_e2e() {
     assert_eq!(second["id"], 14);
     assert_eq!(second["result"]["ok"], true);
     assert_eq!(second["result"]["completion"], " <= a ^ b;");
-    server_thread.join().expect("mock fim thread");
+    let listener = server_thread.join().expect("mock fim thread");
+    assert_eq!(
+        rejected_config.expect("FIM configure reply")["error"]["code"],
+        -32602
+    );
+    for (id, invalid) in [
+        (21, json!({ "model": "changed", "max_tokens": "bad" })),
+        (
+            22,
+            json!({ "model": "changed", "api_key": ["vp-test-private-value"] }),
+        ),
+    ] {
+        let reply = send_req(
+            &mut writer,
+            &mut reader,
+            id,
+            "host/fim.configure",
+            invalid,
+            &mut notifs,
+        );
+        assert_eq!(reply["error"]["code"], -32602);
+        assert!(!reply.to_string().contains("vp-test-private-value"));
+    }
+    let fim_after = send_req(
+        &mut writer,
+        &mut reader,
+        23,
+        "host/fim.status",
+        json!({}),
+        &mut notifs,
+    );
+    assert_eq!(fim_after["result"], fim_cfg["result"]);
+
+    write_jsonrpc_frame(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 24,
+            "method": "host/fim.complete",
+            "params": { "prefix": "assign y", "suffix": "\nendmodule" },
+        }),
+    )
+    .expect("write completion to supersede");
+    let (mut backend, _) = listener.accept().expect("accept in-flight completion");
+    let changed = send_req(
+        &mut writer,
+        &mut reader,
+        25,
+        "host/fim.configure",
+        json!({ "enabled": false, "api_key": null }),
+        &mut notifs,
+    );
+    assert_eq!(changed["result"]["enabled"], false);
+    assert_eq!(changed["result"]["api_key_configured"], false);
+    assert_eq!(changed["result"]["model"], fim_cfg["result"]["model"]);
+
+    let body = r#"{"choices":[{"text":"old"}]}"#;
+    write!(
+        backend,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len(),
+    )
+    .expect("respond to superseded request");
+    let cancelled = read_jsonrpc_frame(&mut reader)
+        .expect("read superseded completion")
+        .expect("expected superseded completion");
+    assert_eq!(cancelled["id"], 24);
+    assert_eq!(cancelled["result"]["cancelled"], true);
 
     // 5. Confirm vplatform-host STILL has 0 TCP listening sockets!
     let ping = send_req(

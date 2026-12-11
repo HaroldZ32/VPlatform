@@ -206,6 +206,80 @@ fn wellen_backend_indexes_vcd_queries_values_slices_and_emits_bounded_lod() {
 }
 
 #[test]
+fn wellen_validates_declared_slice_indices_for_values_and_lod() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("declared-indices.vcd");
+    fs::write(
+        &path,
+        r#"$timescale 1ps $end
+$scope module tb $end
+$var wire 4 ! desc [11:8] $end
+$var wire 4 # asc [-2:1] $end
+$var wire 1 $ bit [9] $end
+$var real 1 % real_value $end
+$upscope $end
+$enddefinitions $end
+#0
+b1010 !
+b1010 #
+1$
+r2.5 %
+#1
+b0101 !
+b0110 #
+#2
+"#,
+    )
+    .unwrap();
+    let mut mgr = WaveSessionManager::new();
+    let summary = mgr
+        .open_with_env(&path, None, |_| BackendProcessEnv::default())
+        .unwrap();
+    let paths = [
+        "tb.desc[11:10]",
+        "tb.asc[-2:-1]",
+        "tb.bit[9]",
+        "tb.desc[0]",
+        "tb.asc[-3]",
+        "tb.bit[0]",
+        "tb.real_value[0]",
+        "tb.desc[9223372036854775807:-9223372036854775808]",
+    ]
+    .map(String::from);
+    let values = mgr
+        .query_values_at_time(&summary.session_id, &paths, 0, None, ValueFormat::Bin)
+        .unwrap();
+    assert_eq!(values.get(&paths[0]).map(String::as_str), Some("0b10"));
+    assert_eq!(values.get(&paths[1]).map(String::as_str), Some("0b10"));
+    assert_eq!(values.get(&paths[2]).map(String::as_str), Some("1"));
+    assert!(paths[3..].iter().all(|p| !values.contains_key(p)));
+    let (lod, bytes) = mgr
+        .query_viewport_lod(
+            &summary.session_id,
+            &ViewportLodRequest {
+                paths: paths.into_iter().collect(),
+                start_time_ps: 0,
+                end_time_ps: 2,
+                pixel_width: 2,
+                scope_map: None,
+                format: ValueFormat::Bin,
+            },
+        )
+        .unwrap();
+    assert_eq!(decode_lod_frame(&bytes).unwrap(), lod);
+    assert_eq!(lod.tracks[0].bit_width, 2);
+    assert_eq!(lod.tracks[1].bit_width, 2);
+    assert_eq!(lod.tracks[2].bit_width, 1);
+    assert!(lod.tracks[3..].iter().all(|track| {
+        track.labels.is_empty()
+            && track
+                .runs
+                .iter()
+                .all(|run| run.kind == LodBucketKind::NoData)
+    }));
+}
+
+#[test]
 fn external_subprocess_backend_plugs_in_losslessly_for_proprietary_fsdb_extension() {
     let dir = tempdir().unwrap();
     let mock_fsdb_file = dir.path().join("sim_dump.fsdb");
@@ -246,6 +320,8 @@ while True:
     m = req.get("method")
     p = req.get("params") or {}
     if m == "wave/open":
+        write_frame({"jsonrpc": "2.0", "method": "wave/progress", "params": {"percent": 50}})
+        write_frame({"jsonrpc": "2.0", "id": rid + 100, "result": {"format": "wrong"}})
         write_frame({"jsonrpc": "2.0", "id": rid, "result": {
             "format": "fsdb",
             "timescale": "1ps",

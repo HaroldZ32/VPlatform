@@ -11,6 +11,8 @@
 use crate::sys_unix::is_elf_file;
 use std::collections::BTreeMap;
 use std::env;
+use std::ffi::OsStr;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use vp_protocol::ExecEnvMode;
@@ -82,19 +84,40 @@ impl HostEnvSnapshot {
         extra_lib_dir: Option<&Path>,
         extra_env: &BTreeMap<String, String>,
     ) -> Command {
-        match mode {
+        self.build_command_in(program, args, mode, extra_lib_dir, extra_env, None)
+    }
+
+    #[must_use]
+    pub(crate) fn build_command_in(
+        &self,
+        program: &Path,
+        args: &[String],
+        mode: ExecEnvMode,
+        extra_lib_dir: Option<&Path>,
+        extra_env: &BTreeMap<String, String>,
+        cwd: Option<&Path>,
+    ) -> Command {
+        let mut cmd = match mode {
             ExecEnvMode::PlatformBundled => {
                 let mut cmd = if let Some(rt) = &self.runtime_root {
                     let loader = rt.join("ld-linux-x86-64.so.2");
                     let rt_lib = rt.join("lib");
-                    if loader.is_file() && is_elf_file(program) {
+                    let path = extra_env
+                        .get("PATH")
+                        .map(OsStr::new)
+                        .map(OsStr::to_os_string)
+                        .or_else(|| env::var_os("PATH"));
+                    if let Some(executable) = resolve_executable(program, cwd, path.as_deref())
+                        && loader.is_file()
+                        && is_elf_file(&executable)
+                    {
                         let mut lib_path = rt_lib.to_string_lossy().into_owned();
                         if let Some(extra) = extra_lib_dir {
                             lib_path.push(':');
                             lib_path.push_str(&extra.to_string_lossy());
                         }
                         let mut c = Command::new(&loader);
-                        c.arg("--library-path").arg(lib_path).arg(program);
+                        c.arg("--library-path").arg(lib_path).arg(executable);
                         c.args(args);
                         c
                     } else {
@@ -138,8 +161,32 @@ impl HostEnvSnapshot {
                 }
                 cmd
             }
+        };
+        if let Some(cwd) = cwd {
+            cmd.current_dir(cwd);
         }
+        cmd
     }
+}
+
+fn resolve_executable(program: &Path, cwd: Option<&Path>, path: Option<&OsStr>) -> Option<PathBuf> {
+    let cwd = match cwd {
+        Some(path) if path.is_absolute() => path.to_path_buf(),
+        Some(path) => env::current_dir().ok()?.join(path),
+        None => env::current_dir().ok()?,
+    };
+    let executable = |candidate: &PathBuf| {
+        candidate
+            .metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    };
+    if program.as_os_str().as_encoded_bytes().contains(&b'/') {
+        let candidate = cwd.join(program);
+        return executable(&candidate).then_some(candidate);
+    }
+    env::split_paths(path.unwrap_or(OsStr::new("/bin:/usr/bin")))
+        .map(|dir| cwd.join(dir).join(program))
+        .find(executable)
 }
 
 #[cfg(test)]
@@ -177,6 +224,64 @@ mod tests {
         assert!(!stdout.contains("VP_EXEC_LOADER="));
         assert!(!stdout.contains("VP_EXEC_LIBPATH="));
         assert!(!stdout.contains("VP_EXEC_ELECTRON="));
+    }
+
+    #[test]
+    fn bundled_loader_launches_elfs_through_the_effective_cwd_and_path() {
+        use crate::sys_unix::inspect_self_loader_maps;
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let scratch = tempfile::tempdir().expect("temporary workspace");
+        let cwd = scratch.path().join("workspace");
+        let runtime = scratch.path().join("runtime");
+        fs::create_dir_all(cwd.join("bin")).expect("workspace bin");
+        fs::create_dir(cwd.join("first")).expect("first PATH entry");
+        fs::write(cwd.join("first/probe"), "readme").expect("non-executable PATH candidate");
+        fs::create_dir_all(runtime.join("lib")).expect("runtime library directory");
+        let executable = cwd.join("bin/probe");
+        symlink(env::current_exe().expect("Rust test ELF"), &executable).expect("link test ELF");
+        let (system_loader, _) = inspect_self_loader_maps();
+        let loader = runtime.join("ld-linux-x86-64.so.2");
+        symlink(
+            system_loader.expect("test process uses an ELF loader"),
+            &loader,
+        )
+        .expect("link system ELF loader");
+        let snap = HostEnvSnapshot {
+            runtime_root: Some(runtime),
+            orig_vars: BTreeMap::new(),
+        };
+        let env = BTreeMap::from([("PATH".to_string(), "first:bin".to_string())]);
+
+        for program in [
+            Path::new("probe"),
+            Path::new("./bin/probe"),
+            executable.as_path(),
+        ] {
+            let mut command = snap.build_command_in(
+                program,
+                &["--list".to_string()],
+                ExecEnvMode::PlatformBundled,
+                None,
+                &env,
+                Some(&cwd),
+            );
+            assert_eq!(command.get_program(), loader);
+            let output = command
+                .output()
+                .expect("run ELF through private loader path");
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains(
+                    "bundled_loader_launches_elfs_through_the_effective_cwd_and_path: test"
+                )
+            );
+        }
     }
 
     #[test]

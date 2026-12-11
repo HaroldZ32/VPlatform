@@ -141,6 +141,8 @@ export interface TargetSnapshot {
   readonly sourceFiles: string[];      // 展开并去重保序的绝对路径列表
   readonly externalFiles: string[];    // 来自 .f 但位于 rootDir 之外的公共 IP（UI 归入 From filelist (N)）
   readonly includeDirs: string[];      // -I / +incdir+
+  readonly libDirs?: readonly string[]; // -y
+  readonly librarySourceFiles?: readonly string[]; // -y / +libext+
   readonly defines: string[];          // -D / +define+（NAME 或 NAME=VALUE）
   readonly libdbPaths: string[];       // 可选 .lib / .libdb 路径
   readonly constraintPaths: string[];  // 可选 SGDC / SDC / UPF 约束文件路径

@@ -207,11 +207,12 @@ pub fn build_lod_track(
     // RLE compress consecutive identical bucket kinds.
     let mut runs: Vec<LodRun> = Vec::new();
     for kind in &kinds {
-        if let Some(last) = runs.last_mut() {
-            if last.kind == *kind && last.len < u16::MAX {
-                last.len += 1;
-                continue;
-            }
+        if let Some(last) = runs.last_mut()
+            && last.kind == *kind
+            && last.len < u16::MAX
+        {
+            last.len += 1;
+            continue;
         }
         runs.push(LodRun {
             kind: *kind,

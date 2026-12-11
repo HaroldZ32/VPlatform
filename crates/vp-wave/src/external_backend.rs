@@ -15,8 +15,10 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufReader, BufWriter};
 use std::path::Path;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::time::Instant;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
+use std::thread;
+use std::time::{Duration, Instant};
 use vp_protocol::{read_jsonrpc_frame, write_jsonrpc_frame};
 
 /// Optional process environment override supplied by the host supervisor (`HostCleanEnv` or
@@ -27,12 +29,30 @@ pub struct BackendProcessEnv {
     pub vars: BTreeMap<String, String>,
 }
 
+const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+
+enum RpcReplyError {
+    Protocol(String),
+    Remote(String),
+}
+
+struct RpcCall {
+    request: Value,
+    id: u64,
+    reply: SyncSender<Result<Value, RpcReplyError>>,
+}
+
+#[derive(serde::Deserialize)]
+struct ValueQueryResult {
+    values: BTreeMap<String, String>,
+}
+
 pub struct SubprocessWaveBackend {
     backend_id: String,
     summary: WaveSummary,
     child: Child,
-    stdin: BufWriter<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
+    calls: Option<SyncSender<RpcCall>>,
+    rpc_timeout: Duration,
     next_id: u64,
 }
 
@@ -63,9 +83,24 @@ impl SubprocessWaveBackend {
         session_id: String,
         backend_id: &str,
         path: &Path,
+        cmd: Command,
+    ) -> Result<Self, WaveError> {
+        Self::open_with_timeout(session_id, backend_id, path, cmd, RPC_TIMEOUT)
+    }
+
+    fn open_with_timeout(
+        session_id: String,
+        backend_id: &str,
+        path: &Path,
         mut cmd: Command,
+        rpc_timeout: Duration,
     ) -> Result<Self, WaveError> {
         let start = Instant::now();
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -74,20 +109,34 @@ impl SubprocessWaveBackend {
             backend: backend_id.to_string(),
             message: format!("failed to spawn external waveform backend: {e}"),
         })?;
-        let child_stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| WaveError::ExternalBackend {
+        let (Some(child_stdin), Some(child_stdout)) = (child.stdin.take(), child.stdout.take())
+        else {
+            terminate(&mut child);
+            return Err(WaveError::ExternalBackend {
                 backend: backend_id.to_string(),
-                message: "child stdin unavailable".to_string(),
-            })?;
-        let child_stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| WaveError::ExternalBackend {
+                message: "child stdio unavailable".to_string(),
+            });
+        };
+        let (calls, pending) = mpsc::sync_channel::<RpcCall>(1);
+        if let Err(err) = thread::Builder::new()
+            .name("wave-backend-rpc".into())
+            .spawn(move || {
+                let mut stdin = BufWriter::new(child_stdin);
+                let mut stdout = BufReader::new(child_stdout);
+                for call in pending {
+                    let result = exchange(&mut stdin, &mut stdout, &call);
+                    if call.reply.send(result).is_err() {
+                        break;
+                    }
+                }
+            })
+        {
+            terminate(&mut child);
+            return Err(WaveError::ExternalBackend {
                 backend: backend_id.to_string(),
-                message: "child stdout unavailable".to_string(),
-            })?;
+                message: format!("cannot start RPC worker: {err}"),
+            });
+        }
 
         let placeholder_summary = WaveSummary {
             session_id: session_id.clone(),
@@ -108,8 +157,8 @@ impl SubprocessWaveBackend {
             backend_id: backend_id.to_string(),
             summary: placeholder_summary,
             child,
-            stdin: BufWriter::new(child_stdin),
-            stdout: BufReader::new(child_stdout),
+            calls: Some(calls),
+            rpc_timeout,
             next_id: 1,
         };
 
@@ -157,40 +206,139 @@ impl SubprocessWaveBackend {
     }
 
     fn rpc(&mut self, method: &str, params: Value) -> Result<Value, WaveError> {
+        let (reply, response) = mpsc::sync_channel(1);
+        let call = self.prepare_call(method, params, reply);
+        let backend = self.backend_id.clone();
+        let failure = |message| WaveError::ExternalBackend {
+            backend: backend.clone(),
+            message,
+        };
+        let calls = self
+            .calls
+            .as_ref()
+            .ok_or_else(|| failure("external waveform backend is disconnected".into()))?;
+        if let Err(error) = calls.try_send(call) {
+            self.disconnect();
+            return Err(failure(format!("send '{method}' failed: {error}")));
+        }
+
+        let problem = match response.recv_timeout(self.rpc_timeout) {
+            Ok(Ok(value)) => return Ok(value),
+            Ok(Err(RpcReplyError::Remote(message))) => {
+                return Err(failure(format!("'{method}': {message}")));
+            }
+            Ok(Err(RpcReplyError::Protocol(message))) => format!("'{method}': {message}"),
+            Err(RecvTimeoutError::Timeout) => {
+                format!("'{method}' timed out after {:?}", self.rpc_timeout)
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                format!("RPC worker disconnected during '{method}'")
+            }
+        };
+        self.disconnect();
+        Err(failure(problem))
+    }
+
+    fn disconnect(&mut self) {
+        if self.calls.take().is_some() {
+            terminate(&mut self.child);
+        }
+    }
+
+    fn prepare_call(
+        &mut self,
+        method: &str,
+        params: Value,
+        reply: SyncSender<Result<Value, RpcReplyError>>,
+    ) -> RpcCall {
         let id = self.next_id;
         self.next_id += 1;
-        let req = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        });
-        write_jsonrpc_frame(&mut self.stdin, &req).map_err(|e| WaveError::ExternalBackend {
-            backend: self.backend_id.clone(),
-            message: format!("write '{method}' failed: {e}"),
-        })?;
-        let resp = read_jsonrpc_frame(&mut self.stdout)
-            .map_err(|e| WaveError::ExternalBackend {
-                backend: self.backend_id.clone(),
-                message: format!("read '{method}' response failed: {e}"),
-            })?
-            .ok_or_else(|| WaveError::ExternalBackend {
-                backend: self.backend_id.clone(),
-                message: format!("EOF waiting for '{method}' response"),
-            })?;
-
-        if let Some(err) = resp.get("error") {
-            let msg = err
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("external backend error");
-            return Err(WaveError::ExternalBackend {
-                backend: self.backend_id.clone(),
-                message: msg.to_string(),
-            });
+        RpcCall {
+            request: json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
+            id,
+            reply,
         }
-        Ok(resp.get("result").cloned().unwrap_or(Value::Null))
     }
+}
+
+fn exchange(
+    stdin: &mut impl std::io::Write,
+    stdout: &mut impl std::io::BufRead,
+    call: &RpcCall,
+) -> Result<Value, RpcReplyError> {
+    let protocol = RpcReplyError::Protocol;
+    write_jsonrpc_frame(stdin, &call.request)
+        .map_err(|err| protocol(format!("write failed: {err}")))?;
+    loop {
+        let response = read_jsonrpc_frame(stdout)
+            .map_err(|err| protocol(format!("read response failed: {err}")))?
+            .ok_or_else(|| protocol("EOF waiting for response".into()))?;
+        if response.get("method").is_some()
+            || response.get("id").and_then(Value::as_u64) != Some(call.id)
+        {
+            continue;
+        }
+        if response.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+            return Err(protocol("response must specify jsonrpc 2.0".into()));
+        }
+        return match (response.get("result"), response.get("error")) {
+            (Some(result), None) if result.is_object() => Ok(result.clone()),
+            (None, Some(error)) => Err(error.get("message").and_then(Value::as_str).map_or_else(
+                || protocol("invalid JSON-RPC error response".into()),
+                |message| RpcReplyError::Remote(message.to_owned()),
+            )),
+            _ => Err(protocol(
+                "response must contain either a result object or an error".into(),
+            )),
+        };
+    }
+}
+
+fn terminate(child: &mut Child) {
+    // Keep the group leader unreaped until after signaling its group, so the ID cannot be reused.
+    signal_backend(child);
+    if let Err(error) = child.wait() {
+        eprintln!("could not reap waveform backend process: {error}");
+    }
+}
+
+fn signal_backend(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        use rustix::io::Errno;
+        use rustix::process::{Pid, Signal, kill_process_group};
+
+        let pid = Pid::from_child(child);
+        if !pid.is_init() {
+            match kill_process_group(pid, Signal::KILL) {
+                Ok(()) => return,
+                Err(Errno::SRCH) => {}
+                Err(error) => {
+                    eprintln!("could not signal waveform backend process group {pid}: {error}")
+                }
+            }
+        }
+    }
+    if let Err(error) = child.kill() {
+        eprintln!("could not stop waveform backend process: {error}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn child_has_exited(child: &Child) -> bool {
+    use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+
+    // Observe leader exit without reaping it. Descendants may still hold its IPC pipes.
+    waitid(
+        WaitId::Pid(Pid::from_child(child)),
+        WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+    )
+    .is_ok_and(|status| status.is_some())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn child_has_exited(_: &Child) -> bool {
+    false
 }
 
 impl WaveBackend for SubprocessWaveBackend {
@@ -277,12 +425,16 @@ impl WaveBackend for SubprocessWaveBackend {
                 "format": format,
             }),
         )?;
-        let raw_map: BTreeMap<String, String> =
-            serde_json::from_value(res.get("values").cloned().unwrap_or_else(|| json!({})))
-                .map_err(|e| WaveError::ExternalBackend {
+        let raw_map = match serde_json::from_value::<ValueQueryResult>(res) {
+            Ok(parsed) => parsed.values,
+            Err(error) => {
+                self.disconnect();
+                return Err(WaveError::ExternalBackend {
                     backend: self.backend_id.clone(),
-                    message: format!("invalid wave/queryValuesAtTime response: {e}"),
-                })?;
+                    message: format!("invalid wave/queryValuesAtTime values: {error}"),
+                });
+            }
+        };
 
         let mut out = BTreeMap::new();
         for (orig, mapped) in mapped_pairs {
@@ -333,26 +485,159 @@ impl WaveBackend for SubprocessWaveBackend {
 
 impl Drop for SubprocessWaveBackend {
     fn drop(&mut self) {
-        // Send a non-blocking shutdown request without blocking on stdout so a hung sidecar
-        // cannot freeze teardown; poll briefly for clean exit before force-killing.
-        let close_req = json!({
-            "jsonrpc": "2.0",
-            "id": self.next_id,
-            "method": "wave/close",
-            "params": {},
-        });
-        let _ = write_jsonrpc_frame(&mut self.stdin, &close_req);
-        let deadline = Instant::now() + std::time::Duration::from_millis(50);
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-                _ => break,
+        let Some(calls) = self.calls.take() else {
+            return;
+        };
+        let (reply, _response) = mpsc::sync_channel(1);
+        if calls
+            .try_send(self.prepare_call("wave/close", json!({}), reply))
+            .is_err()
+        {
+            terminate(&mut self.child);
+            return;
+        }
+        drop(calls);
+        let deadline = Instant::now() + Duration::from_millis(50);
+        while Instant::now() < deadline && !child_has_exited(&self.child) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        terminate(&mut self.child);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stalled_handshake_times_out_and_reaps_child() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "exec sleep 60"]);
+        let started = Instant::now();
+        let result = SubprocessWaveBackend::open_with_timeout(
+            "test".into(),
+            "stalled",
+            Path::new("sample.fsdb"),
+            cmd,
+            Duration::from_millis(50),
+        );
+        assert!(
+            matches!(result, Err(WaveError::ExternalBackend { message, .. }) if message.contains("timed out"))
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn timeout_protocol_errors_and_close_stop_backend_descendants() {
+        for (reply, expected) in [
+            ("", Some("timed out")),
+            (r#"{"jsonrpc":"2.0","id":1}"#, Some("result object")),
+            (r#"{"jsonrpc":"2.0","id":1,"result":{}}"#, None),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let pid_file = dir.path().join("descendant.pid");
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                r#"sleep 60 & echo $! > "$1"; if [ -n "$2" ]; then printf 'Content-Length: %s\r\n\r\n%s' "${#2}" "$2"; fi; if [ "$3" = 'wait' ]; then wait; fi"#,
+                "wave-test",
+            ])
+            .arg(&pid_file)
+            .arg(reply)
+            .arg(if expected.is_some() { "wait" } else { "exit" });
+            let result = SubprocessWaveBackend::open_with_timeout(
+                "test".into(),
+                "group",
+                Path::new("sample.fsdb"),
+                cmd,
+                Duration::from_millis(250),
+            );
+            if let Some(expected) = expected {
+                assert!(
+                    matches!(result, Err(WaveError::ExternalBackend { message, .. }) if message.contains(expected))
+                );
+            } else {
+                drop(result.expect("open before closing a backend that has exited"));
+            }
+            let pid = std::fs::read_to_string(&pid_file).expect("descendant pid");
+            let stat = format!("/proc/{}/stat", pid.trim());
+            let is_running = || {
+                std::fs::read_to_string(&stat).is_ok_and(|line| {
+                    line.rsplit_once(") ")
+                        .is_some_and(|(_, state)| !state.starts_with(['Z', 'X']))
+                })
+            };
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while is_running() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            if is_running() {
+                Command::new("kill")
+                    .args(["-KILL", pid.trim()])
+                    .status()
+                    .expect("clean up leaked test process");
+                panic!(
+                    "descendant still running after {}",
+                    expected.unwrap_or("close")
+                );
             }
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+    }
+
+    #[test]
+    fn value_query_rejects_missing_values_but_accepts_explicit_empty_map() {
+        for (payload, valid) in [
+            ("{}", false),
+            (r#"{"values":5}"#, false),
+            (r#"{"values":{}}"#, true),
+        ] {
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                r#"open='{"jsonrpc":"2.0","id":1,"result":{}}'; query="{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":$1}"; printf 'Content-Length: %s\r\n\r\n%s' "${#open}" "$open"; printf 'Content-Length: %s\r\n\r\n%s' "${#query}" "$query"; while IFS= read -r line; do :; done"#,
+                "wave-test", payload,
+            ]);
+            let mut backend = SubprocessWaveBackend::open_with_timeout(
+                "test".into(),
+                "payload",
+                Path::new("sample.fsdb"),
+                cmd,
+                Duration::from_secs(1),
+            )
+            .expect("open test backend");
+            let result =
+                backend.query_values_at_time(&["tb.signal".into()], 0, None, ValueFormat::Bin);
+            if valid {
+                assert!(result.expect("empty result map").is_empty());
+            } else {
+                assert!(
+                    matches!(result, Err(WaveError::ExternalBackend { message, .. }) if message.contains("values")),
+                    "invalid payload: {payload}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn matching_reply_requires_one_result_or_error() {
+        for rejected in [
+            json!({"jsonrpc": "2.0", "id": 1}),
+            json!({"jsonrpc": "2.0", "id": 1, "result": null}),
+            json!({"jsonrpc": "2.0", "id": 1, "result": {}, "error": {"message": "ambiguous"}}),
+        ] {
+            let mut response = Vec::new();
+            write_jsonrpc_frame(&mut response, &rejected).unwrap();
+            let (reply, _rx) = mpsc::sync_channel(1);
+            let call = RpcCall {
+                request: json!({}),
+                id: 1,
+                reply,
+            };
+            let result = exchange(&mut Vec::new(), &mut response.as_slice(), &call);
+            assert!(
+                matches!(result, Err(RpcReplyError::Protocol(message)) if message.contains("result object or an error"))
+            );
+        }
     }
 }

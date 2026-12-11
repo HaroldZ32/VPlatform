@@ -2,8 +2,9 @@
 //! `killpg` cancellation, timeouts, and binary stream output forwarding.
 
 use crate::env_isolation::HostEnvSnapshot;
+use crate::processes::{Group, ProcessGroups};
+use crate::streams::StreamIds;
 use crate::supervisor::NotifySink;
-use crate::sys_unix::terminate_process_group;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -64,6 +65,7 @@ struct ActiveTask {
     info: ActiveTaskInfo,
     cancelled: Arc<AtomicBool>,
     kill_process_group: bool,
+    group: Arc<Group>,
 }
 
 pub struct TaskRunner {
@@ -73,6 +75,8 @@ pub struct TaskRunner {
     next_task_seq: AtomicU64,
     next_stream_id: AtomicU32,
     active: Arc<Mutex<BTreeMap<String, ActiveTask>>>,
+    processes: Arc<ProcessGroups>,
+    streams: Arc<StreamIds>,
 }
 
 impl TaskRunner {
@@ -82,6 +86,22 @@ impl TaskRunner {
         notify_sink: NotifySink,
         binary_sink: Option<BinarySink>,
     ) -> Self {
+        Self::with_resources(
+            env_snap,
+            notify_sink,
+            binary_sink,
+            Arc::default(),
+            Arc::default(),
+        )
+    }
+
+    pub(crate) fn with_resources(
+        env_snap: HostEnvSnapshot,
+        notify_sink: NotifySink,
+        binary_sink: Option<BinarySink>,
+        processes: Arc<ProcessGroups>,
+        streams: Arc<StreamIds>,
+    ) -> Self {
         Self {
             env_snap,
             notify_sink,
@@ -89,33 +109,47 @@ impl TaskRunner {
             next_task_seq: AtomicU64::new(1),
             next_stream_id: AtomicU32::new(100),
             active: Arc::new(Mutex::new(BTreeMap::new())),
+            processes,
+            streams,
         }
     }
 
     pub fn spawn(&self, req: TaskSpawnRequest) -> Result<Value, (i32, String)> {
-        let task_id = req.task_id.unwrap_or_else(|| {
-            format!("task-{}", self.next_task_seq.fetch_add(1, Ordering::SeqCst))
-        });
-        let stream_id = req
-            .stream_id
-            .unwrap_or_else(|| self.next_stream_id.fetch_add(1, Ordering::SeqCst));
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let task_id = match req.task_id {
+            Some(id) if active.contains_key(&id) => {
+                return Err((-32602, format!("task_id '{id}' is already active")));
+            }
+            Some(id) => id,
+            None => loop {
+                let id = format!(
+                    "task-{}",
+                    self.next_task_seq.fetch_add(1, Ordering::Relaxed)
+                );
+                if !active.contains_key(&id) {
+                    break id;
+                }
+            },
+        };
+        let stream = self
+            .streams
+            .reserve(req.stream_id, &self.next_stream_id, 1)?;
+        let stream_id = stream.id;
 
-        let mut cmd = self.env_snap.build_command(
+        let mut cmd = self.env_snap.build_command_in(
             Path::new(&req.command),
             &req.args,
             req.env_mode,
             None,
             &req.extra_env,
+            req.cwd.as_deref().map(Path::new),
         );
-        if let Some(cwd) = &req.cwd {
-            cmd.current_dir(cwd);
-        }
         cmd.process_group(0);
         cmd.stdin(Stdio::null());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
 
-        let mut child = cmd.spawn().map_err(|e| {
+        let group = self.processes.spawn(&mut cmd, None).map_err(|e| {
             (
                 -32020,
                 format!(
@@ -124,9 +158,11 @@ impl TaskRunner {
                 ),
             )
         })?;
-        let pid = child.id();
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
+        let pid = group.pid;
+        let (stdout, stderr) = {
+            let mut child = group.child.lock().unwrap_or_else(|e| e.into_inner());
+            (child.stdout.take(), child.stderr.take())
+        };
         let cancelled = Arc::new(AtomicBool::new(false));
 
         let info = ActiveTaskInfo {
@@ -136,26 +172,27 @@ impl TaskRunner {
             pid,
             stream_id,
         };
-        {
-            let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-            guard.insert(
-                task_id.clone(),
-                ActiveTask {
-                    info: info.clone(),
-                    cancelled: Arc::clone(&cancelled),
-                    kill_process_group: req.kill_process_group,
-                },
-            );
-        }
+        active.insert(
+            task_id.clone(),
+            ActiveTask {
+                info: info.clone(),
+                cancelled: Arc::clone(&cancelled),
+                kill_process_group: req.kill_process_group,
+                group: Arc::clone(&group),
+            },
+        );
+        drop(active);
 
         let active_map = Arc::clone(&self.active);
+        let task_group = Arc::clone(&group);
+        let processes = Arc::clone(&self.processes);
         let notify_sink = Arc::clone(&self.notify_sink);
         let binary_sink = self.binary_sink.clone();
         let timeout_sec = req.timeout_sec;
         let kill_pg = req.kill_process_group;
         let tid_thread = task_id.clone();
 
-        let _ = thread::Builder::new()
+        let reaper = thread::Builder::new()
             .name(format!("vp-task-{tid_thread}"))
             .spawn(move || {
                 let start = Instant::now();
@@ -229,28 +266,37 @@ impl TaskRunner {
 
                 let mut timed_out = false;
                 let exit_status = loop {
-                    match child.try_wait() {
+                    let status = task_group
+                        .child
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .try_wait();
+                    match status {
                         Ok(Some(st)) => break Some(st),
                         Ok(None) => {
-                            if let Some(limit) = timeout_sec
-                                && start.elapsed() >= Duration::from_secs(limit)
+                            if !timed_out
+                                && timeout_sec.is_some_and(|limit| {
+                                    start.elapsed() >= Duration::from_secs(limit)
+                                })
                             {
                                 timed_out = true;
-                                if kill_pg {
-                                    terminate_process_group(pid, Duration::from_millis(250));
-                                } else {
-                                    let _ = child.kill();
-                                }
-                                break child.wait().ok();
+                                signal_task(&task_group, kill_pg);
                             }
                             thread::sleep(Duration::from_millis(20));
                         }
-                        Err(_) => break None,
+                        Err(err) => {
+                            eprintln!("failed to reap task {tid_thread}: {err}");
+                            break None;
+                        }
                     }
                 };
-
+                // Descendants can inherit the output pipes even after the group leader exits.
+                if kill_pg {
+                    task_group.terminate(Duration::from_millis(50));
+                }
                 let _ = t_out.join();
                 let _ = t_err.join();
+                processes.release(&task_group);
 
                 if let Some(bs) = &binary_sink
                     && let Ok(eos) = BinaryFrame::new(stream_id, FLAG_END_OF_STREAM, Vec::new())
@@ -268,10 +314,7 @@ impl TaskRunner {
                     "failed"
                 };
 
-                if let Ok(mut guard) = active_map.lock() {
-                    guard.remove(&tid_thread);
-                }
-
+                let mut active = active_map.lock().unwrap_or_else(|e| e.into_inner());
                 notify_sink(json!({
                     "jsonrpc": "2.0",
                     "method": "host/task.finished",
@@ -284,29 +327,46 @@ impl TaskRunner {
                         "output_truncated": false,
                     }
                 }));
+                if active
+                    .get(&tid_thread)
+                    .is_some_and(|task| Arc::ptr_eq(&task.group, &task_group))
+                {
+                    active.remove(&tid_thread);
+                }
+                drop(stream);
             });
+        if let Err(error) = reaper {
+            group.terminate(Duration::ZERO);
+            group.reap_until(Instant::now() + Duration::from_millis(100));
+            self.processes.release(&group);
+            self.active
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&task_id);
+            return Err((-32020, format!("failed to start task monitor: {error}")));
+        }
 
         Ok(json!({
             "task_id": info.task_id,
             "pid": info.pid,
             "stream_id": info.stream_id,
+            "output_channel": if self.binary_sink.is_some() { "binary" } else { "jsonrpc" },
         }))
     }
 
-    pub fn cancel(&self, task_id: &str) -> bool {
+    pub fn cancel(&self, task_id: &str, stream_id: Option<u32>) -> bool {
         let target = {
             let guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-            guard.get(task_id).map(|t| {
-                t.cancelled.store(true, Ordering::SeqCst);
-                (t.info.pid, t.kill_process_group)
-            })
+            guard
+                .get(task_id)
+                .filter(|task| stream_id.is_none_or(|id| id == task.info.stream_id))
+                .map(|task| {
+                    task.cancelled.store(true, Ordering::SeqCst);
+                    (Arc::clone(&task.group), task.kill_process_group)
+                })
         };
-        if let Some((pid, kill_pg)) = target {
-            if kill_pg {
-                terminate_process_group(pid, Duration::from_millis(300));
-            } else {
-                terminate_process_group(pid, Duration::from_millis(100));
-            }
+        if let Some((group, kill_pg)) = target {
+            signal_task(&group, kill_pg);
             true
         } else {
             false
@@ -320,18 +380,25 @@ impl TaskRunner {
     }
 
     pub fn shutdown_all(&self) {
-        let pids: Vec<u32> = {
-            let guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .values()
-                .map(|t| {
-                    t.cancelled.store(true, Ordering::SeqCst);
-                    t.info.pid
-                })
-                .collect()
-        };
-        for pid in pids {
-            terminate_process_group(pid, Duration::from_millis(300));
+        {
+            let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            for task in active.values() {
+                task.cancelled.store(true, Ordering::SeqCst);
+            }
+        }
+        self.processes.shutdown();
+    }
+}
+
+fn signal_task(group: &Group, kill_group: bool) {
+    if kill_group {
+        group.terminate(Duration::from_millis(250));
+    } else {
+        let mut child = group.child.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(error) = child.kill()
+            && error.kind() != std::io::ErrorKind::InvalidInput
+        {
+            eprintln!("failed to stop task process {}: {error}", group.pid);
         }
     }
 }

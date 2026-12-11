@@ -12,10 +12,12 @@
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use thiserror::Error;
+
+mod replace;
+pub use replace::{ReplaceRequest, ReplaceSession};
 
 /// Largest file a tree scan reads by default (8 MiB).
 pub const DEFAULT_TREE_MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
@@ -52,13 +54,15 @@ pub enum SearchError {
     UnreadableRoot(PathBuf),
     #[error("invalid search query: {0}")]
     InvalidQuery(String),
-    #[error("pre-write replace validation mismatch: expected {expected} match(es), found {actual}")]
-    ValidationMismatch { expected: usize, actual: usize },
+    #[error("replace requires the current preview for this workspace and these search parameters")]
+    PreviewRequired,
+    #[error("replace preview is stale: {0}; preview again before applying")]
+    StalePreview(String),
     #[error("atomic replace failed for '{path}': {detail}")]
     ReplaceIo { path: PathBuf, detail: String },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TreeOptions {
     #[serde(default)]
     pub case_sensitive: bool,
@@ -174,12 +178,32 @@ pub struct ReplaceFilePreview {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplaceOutcome {
     pub dry_run: bool,
+    pub preview_id: Option<String>,
+    pub retry_preview_id: Option<String>,
     pub files_modified: usize,
     pub total_replacements: usize,
     pub previews: Vec<ReplaceFilePreview>,
+    pub results: Vec<ReplaceFileResult>,
     pub skipped_unreadable: u32,
     pub skipped_binary: u32,
     pub skipped_too_large: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ReplaceFileResult {
+    Modified {
+        path: PathBuf,
+        replacements: usize,
+    },
+    Unchanged {
+        path: PathBuf,
+    },
+    Failed {
+        path: PathBuf,
+        error: String,
+        retryable: bool,
+    },
 }
 
 struct TreeScanner<'a> {
@@ -464,166 +488,6 @@ pub fn search_tree(
     })
 }
 
-/// Pre-write verified search-and-replace across `root` UNION `options.files`.
-///
-/// - When `dry_run == true`, returns exact replacement counts & before/after line samples with zero disk writes.
-/// - When `expected_total_matches` is supplied and differs from the verified match count, returns
-///   `Err(SearchError::ValidationMismatch)` BEFORE mutating any file on disk.
-/// - Atomic per-file replacement writes to a sibling temp file (`0o600` initial mode on Unix),
-///   preserves original file permissions, and commits via `rename`.
-pub fn replace_in_files(
-    root: &Path,
-    needle: &str,
-    replacement: &str,
-    options: &TreeOptions,
-    dry_run: bool,
-    expected_total_matches: Option<usize>,
-) -> Result<ReplaceOutcome, SearchError> {
-    if !root.is_dir() {
-        return Err(SearchError::MissingRoot(root.to_path_buf()));
-    }
-    if needle.is_empty() {
-        return Err(SearchError::InvalidQuery(
-            "replace query must not be empty".to_string(),
-        ));
-    }
-    let matcher = compile_matcher(needle, options)?;
-    let extensions = normalise_extensions(&options.extensions);
-
-    // Phase 1: discover candidate files deterministically (walk UNION explicit files).
-    // Refuse partial replacement if the discovery scan hits max_results or max_duration_ms.
-    let mut all_opts = options.clone();
-    all_opts.all_matches = false;
-    let scan = search_tree(root, needle, &all_opts)?;
-    if scan.summary.truncated || scan.summary.timed_out {
-        return Err(SearchError::InvalidQuery(
-            "replace aborted: candidate scan exceeded max_results or max_duration_ms; narrow scope before replacing"
-                .to_string(),
-        ));
-    }
-
-    let mut unique_paths: Vec<PathBuf> = Vec::new();
-    let mut seen: HashSet<PathBuf> = HashSet::new();
-    for hit in &scan.hits {
-        if seen.insert(hit.path.clone()) {
-            unique_paths.push(hit.path.clone());
-        }
-    }
-
-    // Phase 2: prepare & validate every file's new content in memory BEFORE touching disk.
-    let mut planned: Vec<(PathBuf, ReplaceFilePreview, String)> = Vec::new();
-    let mut total_replacements = 0usize;
-    let mut skipped_unreadable = scan.summary.skipped_unreadable;
-    let mut skipped_binary = scan.summary.skipped_binary;
-    let mut skipped_too_large = scan.summary.skipped_too_large;
-
-    for path in unique_paths {
-        if !extensions.is_empty() && !has_extension(&path, &extensions) {
-            continue;
-        }
-        let Ok(meta) = std::fs::metadata(&path) else {
-            skipped_unreadable += 1;
-            continue;
-        };
-        if meta.len() > options.max_file_bytes {
-            skipped_too_large += 1;
-            continue;
-        }
-        let Ok(bytes) = std::fs::read(&path) else {
-            skipped_unreadable += 1;
-            continue;
-        };
-        if bytes.contains(&0) {
-            skipped_binary += 1;
-            continue;
-        }
-        let Ok(text) = std::str::from_utf8(&bytes) else {
-            skipped_binary += 1;
-            continue;
-        };
-
-        let mut match_count = 0usize;
-        let mut sample_before = String::new();
-        let mut sample_after = String::new();
-        let mut new_text = String::with_capacity(text.len());
-
-        for segment in text.split_inclusive('\n') {
-            let (body, ending) = if let Some(b) = segment.strip_suffix("\r\n") {
-                (b, "\r\n")
-            } else if let Some(b) = segment.strip_suffix('\n') {
-                (b, "\n")
-            } else {
-                (segment, "")
-            };
-
-            let (replaced_line, line_matches) =
-                replace_non_empty_matches(&matcher, body, replacement, options.regex);
-            if line_matches > 0 {
-                if sample_before.is_empty() {
-                    sample_before = snippet_of(body);
-                    sample_after = snippet_of(&replaced_line);
-                }
-                match_count += line_matches;
-                new_text.push_str(&replaced_line);
-                new_text.push_str(ending);
-            } else {
-                new_text.push_str(segment);
-            }
-        }
-
-        if match_count > 0 {
-            total_replacements += match_count;
-            let relative_path = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
-            planned.push((
-                path,
-                ReplaceFilePreview {
-                    path: PathBuf::new(), // populated below
-                    relative_path,
-                    match_count,
-                    sample_before,
-                    sample_after,
-                },
-                new_text,
-            ));
-        }
-    }
-
-    if let Some(expected) = expected_total_matches
-        && expected != total_replacements
-    {
-        return Err(SearchError::ValidationMismatch {
-            expected,
-            actual: total_replacements,
-        });
-    }
-
-    let mut previews = Vec::with_capacity(planned.len());
-    let mut files_modified = 0usize;
-    for (path, mut preview, new_text) in planned {
-        preview.path = path.clone();
-        if !dry_run {
-            atomic_write_preserving_perms(&path, new_text.as_bytes()).map_err(|err| {
-                SearchError::ReplaceIo {
-                    path: path.clone(),
-                    detail: err.to_string(),
-                }
-            })?;
-            files_modified += 1;
-        }
-        previews.push(preview);
-    }
-
-    Ok(ReplaceOutcome {
-        dry_run,
-        files_modified,
-        total_replacements,
-        previews,
-        skipped_unreadable,
-        skipped_binary,
-        skipped_too_large,
-    })
-}
-
 /// Replaces strictly non-empty regex matches in a single pass so replacement counts and
 /// resulting text always stay in exact lockstep (even for patterns like `foo|$`).
 fn replace_non_empty_matches(
@@ -664,52 +528,6 @@ fn replace_non_empty_matches(
     }
     out.push_str(&body[last_end..]);
     (out, count)
-}
-
-fn atomic_write_preserving_perms(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let existing_perms = std::fs::metadata(path).ok().map(|m| m.permissions());
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("search");
-    let tmp_path = parent.join(format!(
-        ".{file_name}.vp-replace-tmp-{}",
-        std::process::id()
-    ));
-
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp_path)?;
-        f.write_all(bytes)?;
-        f.flush()?;
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(&tmp_path, bytes)?;
-    }
-
-    if let Some(perms) = existing_perms
-        && let Err(err) = std::fs::set_permissions(&tmp_path, perms)
-    {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    if let Err(err) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -756,7 +574,7 @@ mod tests {
     }
 
     #[test]
-    fn replace_validates_expected_count_and_preserves_unix_mode() {
+    fn replace_requires_preview_and_preserves_unix_mode() {
         let dir = TempDir::new().expect("tempdir");
         let script = dir.path().join("run.sh");
         std::fs::write(&script, "#!/bin/sh\necho old_val\necho old_val\n").expect("write");
@@ -767,56 +585,25 @@ mod tests {
                 .expect("chmod");
         }
 
-        // Dry run previews without mutating disk.
-        let dry = replace_in_files(
-            dir.path(),
-            "old_val",
-            "new_val",
-            &TreeOptions::default(),
-            true,
-            None,
-        )
-        .expect("dry run");
-        assert_eq!(dry.total_replacements, 2);
-        assert_eq!(dry.files_modified, 0);
-        assert!(
-            std::fs::read_to_string(&script)
-                .expect("read")
-                .contains("old_val")
-        );
-
-        // Mismatched expected count refuses BEFORE touching disk.
-        let mismatch = replace_in_files(
-            dir.path(),
-            "old_val",
-            "new_val",
-            &TreeOptions::default(),
-            false,
-            Some(99),
-        );
+        let request = replace_request(dir.path(), "old_val", "new_val", TreeOptions::default());
+        let mut session = ReplaceSession::default();
         assert!(matches!(
-            mismatch,
-            Err(SearchError::ValidationMismatch {
-                expected: 99,
-                actual: 2
-            })
+            session.apply(&request, "missing"),
+            Err(SearchError::PreviewRequired)
         ));
+        let dry = session.preview(request.clone()).expect("preview");
+        let preview_id = dry.preview_id.as_deref().expect("preview ID");
+        assert_eq!(dry.files_modified, 0);
+        assert_eq!(dry.total_replacements, 2);
+        assert_eq!(dry.previews.len(), 1);
+        assert!(dry.previews[0].sample_before.contains("old_val"));
+        assert!(dry.previews[0].sample_after.contains("new_val"));
         assert!(
             std::fs::read_to_string(&script)
                 .expect("read")
                 .contains("old_val")
         );
-
-        // Verified atomic replace updates content and preserves 0o750 mode.
-        let applied = replace_in_files(
-            dir.path(),
-            "old_val",
-            "new_val",
-            &TreeOptions::default(),
-            false,
-            Some(2),
-        )
-        .expect("apply");
+        let applied = session.apply(&request, preview_id).expect("apply");
         assert_eq!(applied.files_modified, 1);
         assert_eq!(applied.total_replacements, 2);
         assert_eq!(
@@ -845,8 +632,7 @@ mod tests {
             regex: true,
             ..TreeOptions::default()
         };
-        let res = replace_in_files(dir.path(), "foo|$", "X", &opts, false, Some(1))
-            .expect("replace foo|$");
+        let res = preview_and_apply(replace_request(dir.path(), "foo|$", "X", opts.clone()));
         assert_eq!(res.total_replacements, 1);
         assert_eq!(res.files_modified, 1);
         assert_eq!(
@@ -856,15 +642,12 @@ mod tests {
         );
 
         // Regex capture-group expansion still works in the unified single-pass replacer.
-        let cap_res = replace_in_files(
+        let cap_res = preview_and_apply(replace_request(
             dir.path(),
             r"(sig)_(\d+)",
             "${1}_v${2}",
-            &opts,
-            false,
-            Some(2),
-        )
-        .expect("replace captures");
+            opts,
+        ));
         assert_eq!(cap_res.total_replacements, 2);
         assert_eq!(
             std::fs::read_to_string(&sv).expect("read after capture replace"),
@@ -872,19 +655,136 @@ mod tests {
         );
 
         // Literal (non-regex) replace must NOT expand `$1` tokens.
-        let lit_res = replace_in_files(
+        let lit_res = preview_and_apply(replace_request(
             dir.path(),
             "sig_v1",
             "$1_literal",
-            &TreeOptions::default(),
-            false,
-            Some(1),
-        )
-        .expect("literal replace");
+            TreeOptions::default(),
+        ));
         assert_eq!(lit_res.total_replacements, 1);
         assert_eq!(
             std::fs::read_to_string(&sv).expect("read after literal replace"),
             "X bar\nwire $1_literal, sig_v2;\n"
         );
+    }
+
+    fn replace_request(
+        root: &Path,
+        query: &str,
+        replacement: &str,
+        options: TreeOptions,
+    ) -> ReplaceRequest {
+        ReplaceRequest {
+            root: root.canonicalize().expect("canonical root"),
+            workspace: Some("workspace-1".to_owned()),
+            query: query.to_owned(),
+            replacement: replacement.to_owned(),
+            options,
+        }
+    }
+
+    fn preview_and_apply(request: ReplaceRequest) -> ReplaceOutcome {
+        let mut session = ReplaceSession::default();
+        let preview = session.preview(request.clone()).expect("preview");
+        session
+            .apply(&request, preview.preview_id.as_deref().expect("preview ID"))
+            .expect("apply")
+    }
+
+    #[test]
+    fn replace_refuses_same_count_when_match_moves_or_file_changes() {
+        let dir = TempDir::new().expect("tempdir");
+        let first = dir.path().join("first.sv");
+        let second = dir.path().join("second.sv");
+        std::fs::write(&first, "old value\n").expect("write");
+        std::fs::write(&second, "other value\n").expect("write");
+        let request = replace_request(dir.path(), "old", "new", TreeOptions::default());
+        let mut session = ReplaceSession::default();
+        let preview = session.preview(request.clone()).expect("preview");
+        let id = preview.preview_id.as_deref().expect("preview ID");
+        let wrong_workspace = ReplaceRequest {
+            workspace: Some("workspace-2".into()),
+            ..request.clone()
+        };
+        assert!(matches!(
+            session.apply(&wrong_workspace, id),
+            Err(SearchError::PreviewRequired)
+        ));
+        let wrong_replacement = ReplaceRequest {
+            replacement: "different".into(),
+            ..request.clone()
+        };
+        assert!(matches!(
+            session.apply(&wrong_replacement, id),
+            Err(SearchError::PreviewRequired)
+        ));
+        std::fs::write(&first, "old edited\n").expect("write");
+        assert!(matches!(
+            session.apply(&request, id),
+            Err(SearchError::StalePreview(_))
+        ));
+        std::fs::write(&first, "other value\n").expect("write");
+        std::fs::write(&second, "old value\n").expect("write");
+        assert!(matches!(
+            session.apply(&request, id),
+            Err(SearchError::StalePreview(_))
+        ));
+        assert_eq!(
+            std::fs::read_to_string(second).expect("read"),
+            "old value\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replace_reports_partial_results_and_retries_only_failed_targets() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().expect("tempdir");
+        let first = dir.path().join("first.sv");
+        let second = dir.path().join("second.sv");
+        std::fs::write(&first, "old\n").expect("write");
+        std::fs::write(&second, "old\n").expect("write");
+        std::fs::set_permissions(&second, std::fs::Permissions::from_mode(0o444))
+            .expect("make read-only");
+        let request = replace_request(dir.path(), "old", "old_again", TreeOptions::default());
+        let mut session = ReplaceSession::default();
+        let preview = session.preview(request.clone()).expect("preview");
+        let id = preview.preview_id.as_deref().expect("preview ID");
+        let applied = session.apply(&request, id).expect("partial results");
+        assert_eq!(applied.files_modified, 1);
+        assert!(matches!(
+            &applied.results[..],
+            [
+                ReplaceFileResult::Modified { .. },
+                ReplaceFileResult::Failed {
+                    retryable: true,
+                    ..
+                }
+            ]
+        ));
+        assert_eq!(std::fs::read_to_string(&second).expect("read"), "old\n");
+        assert!(matches!(
+            session.apply(&request, id),
+            Err(SearchError::PreviewRequired)
+        ));
+        std::fs::set_permissions(&second, std::fs::Permissions::from_mode(0o644))
+            .expect("enable write");
+        let retry = session
+            .apply(
+                &request,
+                applied.retry_preview_id.as_deref().expect("retry ID"),
+            )
+            .expect("retry");
+        assert_eq!(retry.files_modified, 1);
+        assert!(retry.retry_preview_id.is_none());
+        assert_eq!(
+            std::fs::read_to_string(&first).expect("read"),
+            "old_again\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&second).expect("read"),
+            "old_again\n"
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).expect("list").count(), 2);
     }
 }

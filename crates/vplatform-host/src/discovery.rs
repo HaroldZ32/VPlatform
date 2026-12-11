@@ -169,6 +169,57 @@ vplatform = "{req}"
     }
 
     #[test]
+    fn published_manifest_examples_are_discovered_on_release_versions() {
+        let root = tempdir().expect("plugin root");
+        let spec = include_str!("../../../docs/architecture/02-plugin-extension-spec.md");
+        let mut ids = Vec::new();
+        for example in spec.split("```toml\n").skip(1) {
+            let (manifest, _) = example.split_once("\n```").expect("closed TOML block");
+            let parsed = PluginManifest::parse_and_validate(manifest, &Version::new(0, 1, 0))
+                .expect("documented plugin manifest");
+            let plugin_dir = root.path().join(&parsed.plugin.id);
+            fs::create_dir(&plugin_dir).expect("plugin directory");
+            fs::write(plugin_dir.join("plugin.toml"), manifest).expect("documented manifest");
+            ids.push(parsed.plugin.id);
+        }
+        assert!(
+            !ids.is_empty(),
+            "the spec must contain discoverable TOML examples"
+        );
+
+        let roots = [(DiscoveryTier::SharedPath, root.path().to_path_buf())];
+        for host in ["0.1.0-rc.1", "0.1.1", "0.2.0"] {
+            let report = discover_plugins(&roots, &Version::parse(host).expect("host version"));
+            assert!(report.skipped.is_empty(), "{host}: {:?}", report.skipped);
+            assert_eq!(report.active.len(), ids.len(), "{host}");
+            assert!(
+                ids.iter()
+                    .all(|id| report.active.iter().any(|plugin| plugin.id == *id))
+            );
+        }
+        for host in ["0.1.0-beta.1", "1.0.0-rc.1", "1.0.0"] {
+            let report = discover_plugins(&roots, &Version::parse(host).expect("host version"));
+            assert!(report.active.is_empty(), "{host}");
+            assert_eq!(report.skipped.len(), ids.len(), "{host}");
+        }
+    }
+
+    #[test]
+    fn explicit_prerelease_requirement_remains_strict() {
+        let root = tempdir().expect("plugin root");
+        write_manifest(root.path(), "vp-ext-rc", "0.1.0", ">=0.2.0-rc.2, <0.3.0");
+        let roots = [(DiscoveryTier::SharedPath, root.path().to_path_buf())];
+        for (host, matches) in [
+            ("0.2.0-rc.1", false),
+            ("0.2.0-rc.2", true),
+            ("0.2.1-rc.1", false),
+        ] {
+            let report = discover_plugins(&roots, &Version::parse(host).expect("host version"));
+            assert_eq!(!report.active.is_empty(), matches, "{host}");
+        }
+    }
+
+    #[test]
     fn higher_tier_overrides_lower_tier_and_bad_manifest_is_skipped() {
         let bundled = tempdir().expect("bundled");
         let shared = tempdir().expect("shared");

@@ -8,7 +8,8 @@
 
 use serde_json::{Value, json};
 use std::fs;
-use std::io::{BufReader, BufWriter, Cursor};
+use std::io::{BufReader, BufWriter, Cursor, Write};
+use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
 use tempfile::tempdir;
 use vp_protocol::{FLAG_END_OF_STREAM, read_binary_frame, read_jsonrpc_frame, write_jsonrpc_frame};
@@ -324,8 +325,12 @@ fn host_wave_lod_streams_vpw1_binary_frame_over_binary_pipe() {
         }
     }
 
+    let (mut client, host_input) = UnixStream::pair().expect("control pipe");
+    client
+        .write_all(&req_buf)
+        .expect("send requests without closing the control channel");
     serve_host_loop(
-        BufReader::new(Cursor::new(req_buf)),
+        BufReader::new(host_input),
         SharedWriter(std::sync::Arc::clone(&control_out)),
         None::<Cursor<Vec<u8>>>,
         Some(SharedWriter(std::sync::Arc::clone(&binary_out))),
