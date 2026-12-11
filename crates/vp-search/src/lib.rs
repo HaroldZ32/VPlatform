@@ -12,6 +12,7 @@
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use thiserror::Error;
@@ -212,6 +213,7 @@ struct TreeScanner<'a> {
     extensions: &'a [String],
     options: &'a TreeOptions,
     started: Instant,
+    page: Range<usize>,
     hits: Vec<TreeHit>,
     summary: TreeSummary,
     visited: HashSet<PathBuf>,
@@ -351,26 +353,29 @@ impl TreeScanner<'_> {
                     }
                     continue;
                 }
-                if self.summary.hit_count as usize >= self.options.max_results {
+                let hit_index = self.summary.hit_count as usize;
+                if hit_index >= self.options.max_results {
                     self.summary.truncated = true;
                     return;
                 }
-                let start_char = raw[..found.start()].chars().count();
-                let end_char = raw[..found.end()].chars().count();
-                let byte_start_col = u32::try_from(found.start() + 1).unwrap_or(u32::MAX);
-                let byte_end_col =
-                    u32::try_from(found.end().max(found.start() + 1)).unwrap_or(u32::MAX);
-                self.hits.push(TreeHit {
-                    path: canonical_key.clone(),
-                    relative_path: relative.clone(),
-                    line: u32::try_from(index + 1).unwrap_or(u32::MAX),
-                    column: u32::try_from(start_char + 1).unwrap_or(u32::MAX),
-                    end_column: u32::try_from(end_char + 1).unwrap_or(u32::MAX),
-                    match_length: u32::try_from(end_char - start_char).unwrap_or(u32::MAX),
-                    byte_start_col,
-                    byte_end_col,
-                    text: snippet_of(raw),
-                });
+                if self.page.contains(&hit_index) {
+                    let start_char = raw[..found.start()].chars().count();
+                    let end_char = raw[..found.end()].chars().count();
+                    let byte_start_col = u32::try_from(found.start() + 1).unwrap_or(u32::MAX);
+                    let byte_end_col =
+                        u32::try_from(found.end().max(found.start() + 1)).unwrap_or(u32::MAX);
+                    self.hits.push(TreeHit {
+                        path: canonical_key.clone(),
+                        relative_path: relative.clone(),
+                        line: u32::try_from(index + 1).unwrap_or(u32::MAX),
+                        column: u32::try_from(start_char + 1).unwrap_or(u32::MAX),
+                        end_column: u32::try_from(end_char + 1).unwrap_or(u32::MAX),
+                        match_length: u32::try_from(end_char - start_char).unwrap_or(u32::MAX),
+                        byte_start_col,
+                        byte_end_col,
+                        text: snippet_of(raw),
+                    });
+                }
                 self.summary.hit_count += 1;
                 matched_this_file = true;
                 if !self.options.all_matches {
@@ -451,6 +456,17 @@ pub fn search_tree(
     needle: &str,
     options: &TreeOptions,
 ) -> Result<TreeOutcome, SearchError> {
+    search_tree_page(root, needle, options, 0..usize::MAX)
+}
+
+/// Runs the same capped scan while retaining hit details for the given zero-based range.
+/// `summary.hit_count` includes every hit found by the scan.
+pub fn search_tree_page(
+    root: &Path,
+    needle: &str,
+    options: &TreeOptions,
+    page: Range<usize>,
+) -> Result<TreeOutcome, SearchError> {
     let started = Instant::now();
     if !root.is_dir() {
         return Err(SearchError::MissingRoot(root.to_path_buf()));
@@ -475,6 +491,7 @@ pub fn search_tree(
         extensions: &extensions,
         options,
         started,
+        page,
         hits: Vec::new(),
         summary: TreeSummary::default(),
         visited: HashSet::new(),
@@ -571,6 +588,23 @@ mod tests {
         assert_eq!(alu_hit.column, 14);
         assert_eq!(alu_hit.byte_start_col, 22);
         assert_eq!(alu_hit.byte_end_col, 26);
+
+        for range in [0..1, 1..2, 2..3] {
+            let page = search_tree_page(&proj, "sig_a", &opts, range.clone()).expect("page");
+            assert_eq!(page.hits, out.hits.get(range).unwrap_or_default());
+            assert_eq!(page.summary.hit_count, 2);
+            assert_eq!(page.summary.files_scanned, 2);
+            assert_eq!(page.summary.skipped_binary, 1);
+        }
+
+        let capped = TreeOptions {
+            max_results: 1,
+            ..opts
+        };
+        let page = search_tree_page(&proj, "sig_a", &capped, 1..2).expect("capped page");
+        assert!(page.hits.is_empty());
+        assert!(page.summary.truncated);
+        assert_eq!(page.summary.hit_count, 1);
     }
 
     #[test]

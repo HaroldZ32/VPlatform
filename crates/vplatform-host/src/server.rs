@@ -28,7 +28,7 @@ use vp_protocol::{
     read_jsonrpc_frame, read_mux_frame, write_binary_frame, write_jsonrpc_frame, write_mux_binary,
     write_mux_control,
 };
-use vp_search::{ReplaceRequest, ReplaceSession, TreeOptions, search_tree};
+use vp_search::{ReplaceRequest, ReplaceSession, TreeOptions, search_tree_page};
 use vp_vcs::runner::{CommandOutput, CommandRunner, ensure_read_only};
 use vp_vcs::write::{
     WriteError, WriteInvocation, WriteOp, WriteRequest, WriteRunner, ensure_write_allowed,
@@ -1297,13 +1297,12 @@ impl HostServer {
             .unwrap_or(200)
             .clamp(1, 5000);
         let opts = self.build_tree_options(params);
-        let outcome = search_tree(&root, query, &opts).map_err(|e| (-32060, e.to_string()))?;
-        let total = outcome.hits.len();
-        let page_hits: Vec<_> = outcome.hits.into_iter().skip(offset).take(limit).collect();
+        let outcome = search_tree_page(&root, query, &opts, offset..offset.saturating_add(limit))
+            .map_err(|e| (-32060, e.to_string()))?;
         Ok(json!({
-            "total": total,
+            "total": outcome.summary.hit_count,
             "offset": offset,
-            "hits": page_hits,
+            "hits": outcome.hits,
             "summary": outcome.summary,
         }))
     }
