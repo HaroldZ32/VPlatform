@@ -12,20 +12,28 @@ import type {
 import {
   PROVIDER_ID,
   buildConfigureParams,
+  diagnosticIdentityKey,
   mapConeSubgraph,
   mapEvaluatedFinding,
+  mapFormalReportToTraceSpecs,
   mapHierarchyNodes,
   mapRootCauseClusters,
+  resolveDiagnosticHierPath,
+  type RawFormalJobSnapshot,
   type RawVeriCoreEvaluatedFinding,
+  type RawVeriCoreRootCauseCluster,
 } from './adapter.js';
 
 export {
   PROVIDER_ID,
   buildConfigureParams,
+  diagnosticIdentityKey,
   mapConeSubgraph,
   mapEvaluatedFinding,
+  mapFormalReportToTraceSpecs,
   mapHierarchyNodes,
   mapRootCauseClusters,
+  resolveDiagnosticHierPath,
 } from './adapter.js';
 
 export const name = PROVIDER_ID;
@@ -48,6 +56,30 @@ export interface VeriCorePluginConfig {
   readonly daemonId?: string;
   /** Optional large-file didChange debounce override in ms (defaults to 50ms). */
   readonly largeFileDebounceMs?: number;
+}
+
+export interface VeriCoreRunFormalOptions {
+  readonly module?: string;
+  readonly wait?: boolean;
+  readonly maxDepth?: number;
+  readonly timeoutSec?: number;
+  readonly maxMemMb?: number;
+  readonly artifactDir?: string;
+  readonly refuteCombLoops?: boolean;
+  readonly autoOpenWaveform?: boolean;
+  /** Optional polling interval in ms when awaiting async formal jobs (defaults to 250ms). */
+  readonly pollIntervalMs?: number;
+}
+
+export interface VeriCoreRunFormalResult {
+  readonly ok: boolean;
+  readonly jobId?: string;
+  readonly moduleName?: string;
+  readonly state: string;
+  readonly report?: RawFormalJobSnapshot['report'];
+  readonly traceSpecs: ReturnType<typeof mapFormalReportToTraceSpecs>;
+  readonly waveformOpened: boolean;
+  readonly reason?: string;
 }
 
 interface ToolResolveResponse {
@@ -79,11 +111,27 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
   const lspNotifSubscribers = new Map<string, Set<(params: unknown) => void>>();
   let daemonDiagUnsub: Dispose | undefined;
 
+  // Revision-scoped caches bridging CI-VeriCore 0.1.0 finding indices, clusters, and cone anchors.
+  let cachedClusterRev = -1;
+  let cachedRawClusters: RawVeriCoreRootCauseCluster[] = [];
+  let cachedIndexToDiagId = new Map<number, string>();
+  let cachedKeyToMeta = new Map<string, Array<{ diagId: string; clusterId?: string }>>();
+  const diagIdToHierPath = new Map<string, string>();
+
+  const clearAnalysisCaches = (): void => {
+    cachedClusterRev = -1;
+    cachedRawClusters = [];
+    cachedIndexToDiagId = new Map();
+    cachedKeyToMeta = new Map();
+    diagIdToHierPath.clear();
+  };
+
   ctx.effect(() => () => {
     disposed = true;
     daemonDiagUnsub?.();
     daemonDiagUnsub = undefined;
     lspNotifSubscribers.clear();
+    clearAnalysisCaches();
     if (handle) {
       const toStop = handle;
       handle = undefined;
@@ -179,8 +227,125 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
     return startPromise;
   };
 
+  const DIAGNOSTIC_INDEX_PAGE_SIZE = 2_000;
+
+  const fetchAllDiagnostics = async (
+    d: DaemonHandle,
+  ): Promise<{ revision?: number; items: RawVeriCoreEvaluatedFinding[] }> => {
+    const allItems: RawVeriCoreEvaluatedFinding[] = [];
+    let offset = 0;
+    let total: number | undefined;
+    let revision: number | undefined;
+
+    while (!disposed) {
+      const page = await d.request<
+        Record<string, unknown>,
+        { total?: number; revision?: number; items?: RawVeriCoreEvaluatedFinding[] }
+      >('vericore/analysis/getDiagnostics', {
+        include_waived: true,
+        offset,
+        limit: DIAGNOSTIC_INDEX_PAGE_SIZE,
+      });
+      if (typeof page.revision === 'number') {
+        revision = page.revision;
+      }
+      const batch = page.items ?? [];
+      if (batch.length === 0) {
+        break;
+      }
+      allItems.push(...batch);
+      offset += batch.length;
+      if (typeof page.total === 'number') {
+        total = page.total;
+        if (offset >= total) {
+          break;
+        }
+      } else if (batch.length < DIAGNOSTIC_INDEX_PAGE_SIZE) {
+        break;
+      }
+    }
+
+    return { revision, items: allItems };
+  };
+
+  const ensureClusterIndex = async (
+    d: DaemonHandle,
+    targetRevision?: number,
+  ): Promise<void> => {
+    if (targetRevision !== undefined && cachedClusterRev === targetRevision) {
+      return;
+    }
+    const res = await d.request<
+      Record<string, never>,
+      { clusters?: RawVeriCoreRootCauseCluster[] }
+    >('vericore/analysis/getRootCauseClusters', {});
+    const rawClusters = res.clusters ?? [];
+    cachedRawClusters = rawClusters;
+    cachedIndexToDiagId = new Map();
+    cachedKeyToMeta = new Map();
+    diagIdToHierPath.clear();
+
+    const needsIndexCorrelation =
+      rawClusters.length > 0 &&
+      rawClusters.some(
+        (c) =>
+          typeof c.root_finding_index === 'number' ||
+          (Array.isArray(c.derived_finding_indices) && c.derived_finding_indices.length > 0),
+      );
+
+    if (needsIndexCorrelation) {
+      const idxToCluster = new Map<number, string>();
+      for (const c of rawClusters) {
+        if (typeof c.root_finding_index === 'number') {
+          idxToCluster.set(c.root_finding_index, c.cluster_id);
+        }
+        for (const derivedIdx of c.derived_finding_indices ?? []) {
+          idxToCluster.set(derivedIdx, c.cluster_id);
+        }
+      }
+
+      const full = await fetchAllDiagnostics(d);
+      if (typeof full.revision === 'number') {
+        lastRevision = full.revision;
+      }
+      const allItems = full.items;
+      for (let i = 0; i < allItems.length; i += 1) {
+        const raw = allItems[i];
+        if (!raw) continue;
+        const clusterId = raw.cluster_id ?? idxToCluster.get(i);
+        const mapped = mapEvaluatedFinding(raw, i, { clusterId });
+        cachedIndexToDiagId.set(i, mapped.id);
+        diagIdToHierPath.set(
+          mapped.id,
+          resolveDiagnosticHierPath(raw.finding.hier_path, raw.finding.signal),
+        );
+        const key = diagnosticIdentityKey(raw.finding);
+        const list = cachedKeyToMeta.get(key);
+        if (list) {
+          list.push({ diagId: mapped.id, clusterId });
+        } else {
+          cachedKeyToMeta.set(key, [{ diagId: mapped.id, clusterId }]);
+        }
+      }
+    }
+
+    for (const c of rawClusters) {
+      const rootId =
+        c.root_diagnostic_id ??
+        (typeof c.root_finding_index === 'number'
+          ? cachedIndexToDiagId.get(c.root_finding_index)
+          : undefined);
+      if (rootId && c.root_hier_path && !diagIdToHierPath.has(rootId)) {
+        diagIdToHierPath.set(rootId, resolveDiagnosticHierPath(c.root_hier_path));
+      }
+    }
+
+    cachedClusterRev = targetRevision ?? lastRevision;
+  };
+
   const emitRevisionChanged = async (affectedUris: string[] = []): Promise<void> => {
     if (disposed || !handle) return;
+    clearAnalysisCaches();
     try {
       const audit = await handle.request<
         Record<string, never>,
@@ -203,6 +368,7 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
   const syncWorkspaceSnapshot = async (snapshot: TargetSnapshot): Promise<void> => {
     if (disposed) return;
     lastSnapshotId = snapshot.snapshotId;
+    clearAnalysisCaches();
     const d = await ensureDaemon();
     if (!d || disposed) return;
     try {
@@ -258,10 +424,10 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
     return items;
   });
 
-  // 2. Multi-LSP server registration (`systemverilog` & `verilog`).
+  // 2. Multi-LSP server registration (`systemverilog`, `verilog`, and `vhdl`).
   ctx.lsp.registerLanguageServer({
     id: 'vericore-sv',
-    languageIds: ['systemverilog', 'verilog'],
+    languageIds: ['systemverilog', 'verilog', 'vhdl'],
     priority: 100,
     largeFileDebounceMs: config.largeFileDebounceMs ?? 50,
     triggerCharacters: ['.', ':'],
@@ -349,9 +515,29 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
         limit: query.limit,
       });
       lastRevision = res.revision ?? lastRevision;
-      const items: EvaluatedDiagnostic[] = (res.items ?? []).map((raw, idx) =>
-        mapEvaluatedFinding(raw, query.offset + idx),
-      );
+      if (
+        extensions.has('vericore/analysis/getRootCauseClusters') &&
+        cachedClusterRev !== lastRevision
+      ) {
+        await ensureClusterIndex(d, lastRevision).catch(() => {});
+      }
+
+      const keyUsage = new Map<string, number>();
+      const items: EvaluatedDiagnostic[] = (res.items ?? []).map((raw, idx) => {
+        const key = diagnosticIdentityKey(raw.finding);
+        const occ = keyUsage.get(key) ?? 0;
+        keyUsage.set(key, occ + 1);
+        const cached = cachedKeyToMeta.get(key)?.[occ];
+        const mapped = mapEvaluatedFinding(raw, query.offset + idx, {
+          clusterId: cached?.clusterId,
+          id: cached?.diagId,
+        });
+        const coneHier = resolveDiagnosticHierPath(raw.finding.hier_path, raw.finding.signal);
+        if (coneHier) {
+          diagIdToHierPath.set(mapped.id, coneHier);
+        }
+        return mapped;
+      });
       return {
         total: res.total ?? items.length,
         revision: lastRevision,
@@ -361,19 +547,8 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
     getRootCauseClusters: async () => {
       const d = await ensureDaemon();
       if (!d) return [];
-      const res = await d.request<
-        Record<string, never>,
-        {
-          clusters?: Array<{
-            cluster_id: string;
-            root_diagnostic_id?: string;
-            summary?: string;
-            derived_count?: number;
-            affected_hier_paths?: string[];
-          }>;
-        }
-      >('vericore/analysis/getRootCauseClusters', {});
-      return mapRootCauseClusters(res.clusters ?? []);
+      await ensureClusterIndex(d);
+      return mapRootCauseClusters(cachedRawClusters, cachedIndexToDiagId);
     },
     exportSarif: async (outputPath?: string) => {
       const d = await ensureDaemon();
@@ -485,9 +660,26 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
           edges: [],
         };
       }
+      let targetHier = diagIdToHierPath.get(diagnosticId);
+      if (!targetHier && diagnosticId.startsWith(`${PROVIDER_ID}:`)) {
+        // Hydrate diagnostic-id -> hier_path index across all pages if caller jumped directly by ID.
+        const full = await fetchAllDiagnostics(d).catch(() => ({
+          items: [] as RawVeriCoreEvaluatedFinding[],
+        }));
+        for (let i = 0; i < full.items.length; i += 1) {
+          const raw = full.items[i];
+          if (!raw) continue;
+          const mapped = mapEvaluatedFinding(raw, i);
+          const coneHier = resolveDiagnosticHierPath(raw.finding.hier_path, raw.finding.signal);
+          if (coneHier) {
+            diagIdToHierPath.set(mapped.id, coneHier);
+          }
+        }
+        targetHier = diagIdToHierPath.get(diagnosticId);
+      }
       const cone = await d.request<Record<string, unknown>, Record<string, unknown>>(
         'vericore/analysis/getConeOfInfluence',
-        { hier_path: diagnosticId, direction: 'both', max_depth: 4, max_nodes: 80 },
+        { hier_path: targetHier ?? diagnosticId, direction: 'both', max_depth: 4, max_nodes: 80 },
       );
       return mapConeSubgraph(cone as never, lastRevision, diagnosticId);
     },
@@ -546,7 +738,7 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
   ctx.ai.registerPatchSandboxVerifier({
     id: PROVIDER_ID,
     displayName: 'CI-VeriCore Sandbox',
-    languageIds: ['systemverilog', 'verilog'],
+    languageIds: ['systemverilog', 'verilog', 'vhdl'],
     verifyPatch: async ({ uri, proposedText, targetRuleIds }) => {
       const d = await ensureDaemon();
       if (!d) {
@@ -626,6 +818,131 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
       };
     },
   });
+
+  // 8. Optional Tier-3 Auto-Formal command (`vericore/analysis/runFormal` -> WCP counterexample jump).
+  const commandSvc = ctx.get('command');
+  if (commandSvc) {
+    const disposeFormalCmd = commandSvc.registerCommand({
+      id: 'vericore.runFormal',
+      title: 'Run CI-VeriCore Auto-Formal',
+      category: 'VeriCore',
+      handler: async (rawArg?: unknown): Promise<VeriCoreRunFormalResult> => {
+        const opts: VeriCoreRunFormalOptions =
+          typeof rawArg === 'string'
+            ? { module: rawArg }
+            : typeof rawArg === 'object' && rawArg !== null
+              ? (rawArg as VeriCoreRunFormalOptions)
+              : {};
+        const d = await ensureDaemon();
+        if (!d) {
+          return {
+            ok: false,
+            state: 'unavailable',
+            traceSpecs: [],
+            waveformOpened: false,
+            reason: 'vericore-cli daemon is not available',
+          };
+        }
+        if (extensions.size > 0 && !extensions.has('vericore/analysis/runFormal')) {
+          return {
+            ok: false,
+            state: 'unsupported',
+            traceSpecs: [],
+            waveformOpened: false,
+            reason: 'vericore-cli daemon does not advertise vericore/analysis/runFormal',
+          };
+        }
+
+        const moduleName =
+          opts.module ??
+          ctx.hierarchy.getActiveInstance()?.moduleName ??
+          ctx.workspace.getActiveSnapshot()?.topModule;
+        if (!moduleName) {
+          return {
+            ok: false,
+            state: 'invalid_request',
+            traceSpecs: [],
+            waveformOpened: false,
+            reason: 'No target module specified or active in workspace/hierarchy',
+          };
+        }
+
+        // Always submit with `wait: false` so long-running formal runs neither block the
+        // vericore-cli LSP thread nor trip DaemonSupervisor's 30s single-RPC timeout; when
+        // caller wants completion (`wait !== false`), poll `{ job_id }` until terminal state.
+        const shouldWait = opts.wait !== false;
+        const rpcParams: Record<string, unknown> = {
+          module: moduleName,
+          wait: false,
+        };
+        if (typeof opts.maxDepth === 'number') rpcParams.max_depth = opts.maxDepth;
+        if (typeof opts.timeoutSec === 'number') rpcParams.timeout_sec = opts.timeoutSec;
+        if (typeof opts.maxMemMb === 'number') rpcParams.max_mem_mb = opts.maxMemMb;
+        if (opts.artifactDir) rpcParams.artifact_dir = opts.artifactDir;
+        if (typeof opts.refuteCombLoops === 'boolean') {
+          rpcParams.refute_comb_loops = opts.refuteCombLoops;
+        }
+
+        let snap = await d.request<Record<string, unknown>, RawFormalJobSnapshot>(
+          'vericore/analysis/runFormal',
+          rpcParams,
+        );
+
+        if (shouldWait && snap.job_id) {
+          const pollMs = Math.max(10, opts.pollIntervalMs ?? 250);
+          // Formal runs run two subprocess phases (frontend + solver), so allow 2x timeout + grace.
+          const configuredTimeoutSec = Math.max(1, opts.timeoutSec ?? 30);
+          const deadlineMs = Date.now() + (configuredTimeoutSec * 2 + 15) * 1000;
+          while (
+            !disposed &&
+            (snap.state === 'queued' || snap.state === 'running') &&
+            Date.now() < deadlineMs
+          ) {
+            await new Promise((resolve) => setTimeout(resolve, pollMs));
+            if (disposed) break;
+            snap = await d.request<{ job_id: string }, RawFormalJobSnapshot>(
+              'vericore/analysis/runFormal',
+              { job_id: snap.job_id },
+            );
+          }
+        }
+
+        if (shouldWait && (snap.state === 'queued' || snap.state === 'running')) {
+          return {
+            ok: false,
+            jobId: snap.job_id,
+            moduleName: snap.module_name,
+            state: 'timed_out',
+            report: snap.report,
+            traceSpecs: [],
+            waveformOpened: false,
+            reason: `Formal job '${snap.job_id}' did not reach a terminal state before polling deadline`,
+          };
+        }
+
+        const traceSpecs = mapFormalReportToTraceSpecs(snap);
+        let waveformOpened = false;
+        const firstTrace = traceSpecs[0];
+        if (opts.autoOpenWaveform !== false && firstTrace) {
+          const waveformSvc = ctx.get('waveform');
+          if (waveformSvc?.getProvider()) {
+            await waveformSvc.openCounterexampleOrFailureTrace(firstTrace);
+            waveformOpened = true;
+          }
+        }
+        return {
+          ok: snap.state !== 'failed',
+          jobId: snap.job_id,
+          moduleName: snap.module_name,
+          state: snap.state,
+          report: snap.report,
+          traceSpecs,
+          waveformOpened,
+        };
+      },
+    });
+    ctx.effect(() => disposeFormalCmd);
+  }
 
   // Subscribe to workspace changes AND sync any already-open workspace snapshot immediately.
   ctx.on('workspace/snapshotChanged', (snapshot: TargetSnapshot) => {

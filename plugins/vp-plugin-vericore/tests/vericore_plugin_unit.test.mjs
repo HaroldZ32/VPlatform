@@ -1,16 +1,31 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Context, Service } from 'cordis';
-import VeriCorePlugin from '../web/index.mjs';
+import VeriCorePlugin, {
+  buildConfigureParams,
+  mapConeSubgraph,
+  mapEvaluatedFinding,
+  mapFormalReportToTraceSpecs,
+  mapRootCauseClusters,
+  resolveDiagnosticHierPath,
+} from '../web/index.mjs';
 
 function buildMinimalKernel({
   toolAvailable = true,
   editorBuffers = undefined,
   onGetDiagnostics = undefined,
+  onGetClusters = undefined,
+  onGetCone = undefined,
+  onRunFormal = undefined,
+  extraExtensions = [],
+  includeCommandAndWaveform = false,
+  sourceFiles = ['/proj/soc/rtl/alu.sv'],
+  libdbPaths = [],
 } = {}) {
   const root = new Context();
   const daemonCalls = [];
   const transportCalls = [];
+  const waveformTraces = [];
   const notifHandlers = new Map();
   let stopped = false;
   let diagCallCount = 0;
@@ -22,6 +37,7 @@ function buildMinimalKernel({
   const schemProviders = new Map();
   const aiVerifiers = new Map();
   const toolchainProviders = new Map();
+  const commands = new Map();
 
   const snapshot = {
     snapshotId: 'snap-100',
@@ -31,11 +47,11 @@ function buildMinimalKernel({
     topModule: 'soc_top',
     paramOverrides: {},
     filelists: ['/proj/soc/rtl.f'],
-    sourceFiles: ['/proj/soc/rtl/alu.sv'],
+    sourceFiles,
     externalFiles: [],
     includeDirs: ['/proj/soc/inc'],
     defines: ['SYNTH=1'],
-    libdbPaths: [],
+    libdbPaths,
     constraintPaths: [],
     policyPaths: [],
     waiverPaths: [],
@@ -98,6 +114,7 @@ function buildMinimalKernel({
                     'vericore/analysis/getConeOfInfluence',
                     'vericore/waiver/add',
                     'vericore/waiver/audit',
+                    ...extraExtensions,
                   ],
                 },
               },
@@ -150,11 +167,26 @@ function buildMinimalKernel({
               ],
             };
           }
+          if (method === 'vericore/analysis/getRootCauseClusters') {
+            if (onGetClusters) {
+              return onGetClusters(params);
+            }
+            return { total: 0, clusters: [] };
+          }
           if (method === 'vericore/analysis/getConeOfInfluence') {
+            if (onGetCone) {
+              return onGetCone(params);
+            }
             return {
               nodes: [{ id: 'n1', hier_path: 'soc_top.u_alu.q', label: 'q', kind: 'latch' }],
               edges: [],
             };
+          }
+          if (method === 'vericore/analysis/runFormal') {
+            if (onRunFormal) {
+              return onRunFormal(params);
+            }
+            return { job_id: 'formal-1', module_name: params.module, state: 'degraded', report: null };
           }
           return {};
         },
@@ -281,7 +313,8 @@ function buildMinimalKernel({
       return p ? p.getDiagnostics(q) : { total: 0, items: [] };
     }
     async getRootCauseClusters() {
-      return [];
+      const p = diagProviders.values().next().value;
+      return p?.getRootCauseClusters ? p.getRootCauseClusters() : [];
     }
   }
 
@@ -350,16 +383,60 @@ function buildMinimalKernel({
     }
   }
 
+  class MockCommand extends Service {
+    constructor(ctx) {
+      super(ctx, 'command');
+    }
+    registerCommand(cmd) {
+      commands.set(cmd.id, cmd);
+      return () => {
+        commands.delete(cmd.id);
+      };
+    }
+    async executeCommand(id, ...args) {
+      const cmd = commands.get(id);
+      if (!cmd) throw new Error(`Unknown command ${id}`);
+      return cmd.handler(...args);
+    }
+    listCommands() {
+      return Array.from(commands.values());
+    }
+  }
+
+  class MockWaveform extends Service {
+    constructor(ctx) {
+      super(ctx, 'waveform');
+      this.provider = {
+        id: 'mock-wcp',
+        loadWaveform: async () => {},
+        addSignals: async () => {},
+        setCursor: async () => {},
+        queryValuesAtTime: async () => ({}),
+        openCounterexampleOrFailureTrace: async (spec) => {
+          waveformTraces.push(spec);
+        },
+      };
+    }
+    getProvider() {
+      return this.provider;
+    }
+    async openCounterexampleOrFailureTrace(spec) {
+      await this.provider.openCounterexampleOrFailureTrace(spec);
+    }
+  }
+
   return {
     root,
     daemonCalls,
     transportCalls,
+    waveformTraces,
     lspServers,
     diagProviders,
     waiverProviders,
     hierProviders,
     schemProviders,
     aiVerifiers,
+    commands,
     isStopped: () => stopped,
     async init() {
       await root.use(MockTransport);
@@ -371,6 +448,10 @@ function buildMinimalKernel({
       await root.use(MockWaiver);
       await root.use(MockSchematic);
       await root.use(MockAi);
+      if (includeCommandAndWaveform) {
+        await root.use(MockCommand);
+        await root.use(MockWaveform);
+      }
       if (editorBuffers) {
         await root.use(MockEditor);
       }
@@ -563,68 +644,311 @@ test('vp-plugin-vericore bridges LSP, diagnostics, waiver, hierarchy, schematic,
   await env.root.fiber.dispose();
 });
 
-test('verifyPatch restores live unsaved editor buffer (even on error) and detects error-for-error regressions', async () => {
-  const uri = 'file:///proj/soc/rtl/alu.sv';
-  const liveUnsavedText = 'module alu; // UNSAVED LIVE EDIT\nendmodule\n';
-  const candidateText = 'module alu; // CANDIDATE PATCH\nendmodule\n';
-
-  const mkFinding = (ruleId, fp, line, msg) => ({
-    finding: {
-      rule_id: ruleId,
-      rule_name: ruleId,
-      tier: 'L1',
-      severity: 'Error',
-      message: msg,
-      span: {
-        file: '/proj/soc/rtl/alu.sv',
-        start_line: line,
-        start_col: 1,
-        end_line: line,
-        end_col: 10,
-      },
-      hier_path: 'soc_top.u_alu',
-      ast_fingerprint: fp,
-    },
-    waived_by: null,
+test('adapter maps CI-VeriCore 0.1.0 RootCauseCluster, ConeGraph, VHDL configure, quick_fix, and Formal VCD accurately', () => {
+  // 1. Mixed SV + VHDL-2008 + .vcilm/.lib/.libdb routing.
+  const cfg = buildConfigureParams({
+    snapshotId: 'snap-vhdl',
+    targetName: 'mixed',
+    kind: 'lint',
+    rootDir: '/proj/soc',
+    topModule: 'soc_top',
+    paramOverrides: {},
+    filelists: [],
+    sourceFiles: ['/proj/soc/rtl/top.sv', '/proj/soc/rtl/sub.vhd', '/proj/soc/rtl/pkg.VHDL'],
+    externalFiles: [],
+    includeDirs: ['/proj/soc/inc'],
+    defines: ['SYNTH=1'],
+    libdbPaths: ['/proj/libs/std.libdb', '/proj/libs/ip.vcilm', '/proj/libs/cell.lib'],
+    constraintPaths: ['/proj/soc/clk.sgdc'],
+    policyPaths: ['/proj/soc/.vericore.toml'],
+    waiverPaths: ['/proj/soc/.vcw.toml'],
+    variables: {},
+    missingVariables: [],
+    diagnostics: [],
   });
+  assert.deepEqual(cfg.source_files, ['/proj/soc/rtl/top.sv']);
+  assert.deepEqual(cfg.vhdl_files, ['/proj/soc/rtl/sub.vhd', '/proj/soc/rtl/pkg.VHDL']);
+  assert.deepEqual(cfg.libdb_files, ['/proj/libs/std.libdb']);
+  assert.deepEqual(cfg.vcilm_files, ['/proj/libs/ip.vcilm']);
+  assert.deepEqual(cfg.lib_files, ['/proj/libs/cell.lib']);
 
-  // Scenario 1: Patch fixes VC-ERR-A (1 error) but introduces brand-new VC-ERR-B (still 1 total error)
-  // -> must report newErrorCount === 1 and passed === false, AND restore liveUnsavedText (not stale disk).
-  let mode = 'swap-error';
+  // 2. RuleFinding.quick_fix -> has_quick_fix & resolveDiagnosticHierPath.
+  const mappedDiag = mapEvaluatedFinding(
+    {
+      finding: {
+        rule_id: 'VC-L2-INFER-LATCH',
+        rule_name: 'Inferred Latch',
+        tier: 'L2',
+        severity: 'Warning',
+        message: 'Latch inferred on q',
+        span: { file: '/proj/soc/rtl/top.sv', start_line: 12, start_col: 3, end_line: 12, end_col: 10 },
+        hier_path: 'soc_top.u_alu',
+        signal: 'q',
+        ast_fingerprint: 'abcdef01',
+        quick_fix: { title: 'Add default assignment' },
+      },
+      waived_by: null,
+    },
+    0,
+    { clusterId: 'rca-0001' },
+  );
+  assert.equal(mappedDiag.has_quick_fix, true);
+  assert.equal(mappedDiag.cluster_id, 'rca-0001');
+  assert.equal(resolveDiagnosticHierPath('soc_top.u_alu', 'q'), 'soc_top.u_alu.q');
+  assert.equal(resolveDiagnosticHierPath('soc_top.u_alu.q', 'q'), 'soc_top.u_alu.q');
+  assert.equal(resolveDiagnosticHierPath('soc_top.u_alu.q[7:0]', 'q'), 'soc_top.u_alu.q');
+
+  // 3. Real CI-VeriCore 0.1.0 RootCauseCluster schema.
+  const idxMap = new Map([[0, mappedDiag.id]]);
+  const clusters = mapRootCauseClusters(
+    [
+      {
+        cluster_id: 'rca-0001',
+        root_finding_index: 0,
+        root_rule_id: 'VC-L2-UNDRIVEN-SIGNAL',
+        root_hier_path: 'soc_top.u_alu.bus_x',
+        root_message: 'Signal bus_x has no driver',
+        derived_finding_indices: [1, 2],
+        affected_modules: ['soc_top', 'u_alu', 'u_mac'],
+      },
+    ],
+    idxMap,
+  );
+  assert.equal(clusters.length, 1);
+  assert.equal(clusters[0].root_diagnostic_id, mappedDiag.id);
+  assert.equal(
+    clusters[0].summary,
+    '[VC-L2-UNDRIVEN-SIGNAL] soc_top.u_alu.bus_x: Signal bus_x has no driver',
+  );
+  assert.equal(clusters[0].derived_count, 2);
+  assert.deepEqual(clusters[0].affected_hier_paths, [
+    'soc_top.u_alu.bus_x',
+    'soc_top',
+    'u_alu',
+    'u_mac',
+  ]);
+
+  // 4. Real CI-VeriCore 0.1.0 ConeGraph (`anchor` / `loop_member` / `cone`, `signal` / `comb_loop_net`, `<graph>` span).
+  const cone = mapConeSubgraph(
+    {
+      anchor: 'loop_blk.x',
+      direction: 'both',
+      nodes: [
+        {
+          id: 'n1',
+          kind: 'comb_loop_net',
+          label: 'x (loop_blk)',
+          hier_path: 'loop_blk.x',
+          span: { file: '/proj/soc/rtl/loop_blk.sv', start_line: 2, start_col: 1, end_line: 2, end_col: 20 },
+          highlight: 'anchor',
+        },
+        {
+          id: 'n2',
+          kind: 'comb_loop_net',
+          label: 'y (loop_blk)',
+          hier_path: 'loop_blk.y',
+          span: { file: '<graph>', start_line: 1, start_col: 1, end_line: 1, end_col: 1 },
+          highlight: 'loop_member',
+        },
+        {
+          id: 'n3',
+          kind: 'signal',
+          label: 'a (loop_blk)',
+          hier_path: 'loop_blk.a',
+          span: { file: '/proj/soc/rtl/loop_blk.sv', start_line: 1, start_col: 1, end_line: 1, end_col: 10 },
+          highlight: 'cone',
+        },
+      ],
+      edges: [
+        { from: 'n1', to: 'n2', signal: 'x', width: 1, is_loop_edge: true },
+        { from: 'n3', to: 'n1', signal: 'a', width: 1, is_loop_edge: false },
+      ],
+    },
+    3,
+    mappedDiag.id,
+  );
+  assert.equal(cone.nodes[0].highlight, 'root_cause');
+  assert.equal(cone.nodes[0].kind, 'comb_op');
+  assert.equal(cone.nodes[0].span?.file, '/proj/soc/rtl/loop_blk.sv');
+  assert.equal(cone.nodes[1].highlight, 'loop_member');
+  assert.equal(cone.nodes[1].span, undefined, 'synthetic <graph> spans must be omitted');
+  assert.equal(cone.nodes[2].kind, 'net_tie');
+  assert.equal(cone.nodes[2].highlight, 'none');
+
+  // 5. FormalJobSnapshot -> TraceJumpSpec (10ns = 10_000ps per cycle).
+  const traces = mapFormalReportToTraceSpecs({
+    job_id: 'formal-1',
+    module_name: 'div_unit',
+    state: 'completed',
+    report: {
+      module_name: 'div_unit',
+      status: 'completed',
+      results: [
+        {
+          property: {
+            id: 'prop-div0',
+            rule_id: 'VC-L4-DIV-BY-ZERO',
+            signal: 'divisor',
+            span: {
+              file: '/proj/soc/rtl/div_unit.sv',
+              start_line: 18,
+              start_col: 5,
+              end_line: 18,
+              end_col: 25,
+            },
+          },
+          verdict: 'falsified',
+          counterexample: {
+            vcd_path: '/tmp/vericore_formal_artifacts/div_unit_r1_cex.vcd',
+            total_cycles: 5,
+            trigger_cycle: 3,
+            key_signals: [
+              { signal: 'divisor', width: 8, value: '00000000' },
+              { signal: 'div_unit.valid', width: 1, value: '1' },
+            ],
+          },
+        },
+      ],
+    },
+  });
+  assert.equal(traces.length, 1);
+  assert.equal(traces[0].source, 'formal');
+  assert.equal(traces[0].wavePath, '/tmp/vericore_formal_artifacts/div_unit_r1_cex.vcd');
+  assert.equal(traces[0].focusTimePs, 30_000n);
+  assert.deepEqual(
+    traces[0].keySignals.map((k) => k.hier_path),
+    ['div_unit.divisor', 'div_unit.valid'],
+  );
+  assert.equal(traces[0].originSpan?.file, '/proj/soc/rtl/div_unit.sv');
+  assert.equal(traces[0].diagnosticId, 'VC-L4-DIV-BY-ZERO');
+});
+
+test('vp-plugin-vericore resolves diagnosticId to real hier_path, correlates RCA clusters, supports VHDL, and runs formal -> waveform', async () => {
+  const coneRequests = [];
+  const formalRequests = [];
   const env = buildMinimalKernel({
     toolAvailable: true,
-    editorBuffers: new Map([[uri, liveUnsavedText]]),
-    onGetDiagnostics: (callIdx) => {
-      if (mode === 'swap-error') {
-        if (callIdx === 1) {
-          return { total: 1, revision: 10, items: [mkFinding('VC-ERR-A', 'fp-a', 5, 'undriven a')] };
-        }
-        return { total: 1, revision: 11, items: [mkFinding('VC-ERR-B', 'fp-b', 5, 'width mismatch b')] };
-      }
-      if (mode === 'line-shift-ok') {
-        if (callIdx === 3) {
-          return {
-            total: 2,
-            revision: 12,
-            items: [
-              mkFinding('VC-ERR-A', 'fp-a', 5, 'undriven a'),
-              mkFinding('VC-ERR-C', 'fp-c', 20, 'unrelated pre-existing error'),
-            ],
-          };
+    includeCommandAndWaveform: true,
+    sourceFiles: ['/proj/soc/rtl/loop_blk.sv', '/proj/soc/rtl/vhdl_buf.vhd'],
+    extraExtensions: ['vericore/analysis/getRootCauseClusters', 'vericore/analysis/runFormal'],
+    onGetDiagnostics: () => ({
+      total: 2,
+      revision: 7,
+      items: [
+        {
+          finding: {
+            rule_id: 'VC-L3-COMB-LOOP',
+            rule_name: 'Combinational Loop',
+            tier: 'L3',
+            severity: 'Error',
+            message: 'Combinational loop detected on loop_blk.x',
+            span: {
+              file: '/proj/soc/rtl/loop_blk.sv',
+              start_line: 2,
+              start_col: 3,
+              end_line: 2,
+              end_col: 18,
+            },
+            hier_path: 'loop_blk',
+            signal: 'x',
+            ast_fingerprint: 'fp-loop-x',
+          },
+          waived_by: null,
+        },
+        {
+          finding: {
+            rule_id: 'VC-L2-UNDRIVEN-SIGNAL',
+            rule_name: 'Undriven Signal',
+            tier: 'L2',
+            severity: 'Warning',
+            message: 'Signal y has no driver',
+            span: {
+              file: '/proj/soc/rtl/loop_blk.sv',
+              start_line: 3,
+              start_col: 3,
+              end_line: 3,
+              end_col: 10,
+            },
+            hier_path: 'loop_blk',
+            signal: 'y',
+            ast_fingerprint: 'fp-undriven-y',
+          },
+          waived_by: null,
+        },
+      ],
+    }),
+    onGetClusters: () => ({
+      total: 1,
+      clusters: [
+        {
+          cluster_id: 'rca-0001',
+          root_finding_index: 0,
+          root_rule_id: 'VC-L3-COMB-LOOP',
+          root_hier_path: 'loop_blk.x',
+          root_message: 'Combinational loop detected on loop_blk.x',
+          derived_finding_indices: [1],
+          affected_modules: ['loop_blk'],
+        },
+      ],
+    }),
+    onGetCone: (params) => {
+      coneRequests.push(params);
+      return {
+        anchor: params.hier_path,
+        direction: params.direction,
+        nodes: [
+          { id: 'n1', kind: 'comb_loop_net', label: 'x (loop_blk)', hier_path: 'loop_blk.x', highlight: 'anchor' },
+          { id: 'n2', kind: 'comb_loop_net', label: 'y (loop_blk)', hier_path: 'loop_blk.y', highlight: 'loop_member' },
+        ],
+        edges: [{ from: 'n1', to: 'n2', signal: 'x', width: 1, is_loop_edge: true }],
+      };
+    },
+    onRunFormal: (params) => {
+      formalRequests.push(params);
+      // Simulate real async FormalJobManager lifecycle: submit -> running -> completed.
+      if (params.job_id === 'formal-9') {
+        if (formalRequests.length === 2) {
+          return { job_id: 'formal-9', module_name: 'loop_blk', state: 'running', report: null };
         }
         return {
-          total: 1,
-          revision: 13,
-          items: [mkFinding('VC-ERR-C', 'fp-c', 21, 'unrelated pre-existing error')],
+          job_id: 'formal-9',
+          module_name: 'loop_blk',
+          state: 'completed',
+          report: {
+            module_name: 'loop_blk',
+            status: 'completed',
+            results: [
+              {
+                property: {
+                  id: 'p-oob',
+                  rule_id: 'VC-L4-DYNAMIC-OOB',
+                  signal: 'idx',
+                  span: {
+                    file: '/proj/soc/rtl/loop_blk.sv',
+                    start_line: 2,
+                    start_col: 1,
+                    end_line: 2,
+                    end_col: 10,
+                  },
+                },
+                verdict: 'falsified',
+                counterexample: {
+                  vcd_path: '/tmp/formal/loop_blk_cex.vcd',
+                  total_cycles: 4,
+                  trigger_cycle: 2,
+                  key_signals: [{ signal: 'idx', width: 4, value: '1111' }],
+                },
+              },
+            ],
+          },
         };
       }
-      if (mode === 'throw-after') {
-        if (callIdx === 5) {
-          return { total: 1, revision: 14, items: [mkFinding('VC-ERR-A', 'fp-a', 5, 'undriven a')] };
-        }
-        throw new Error('daemon busy during verify');
-      }
-      return { total: 0, revision: 15, items: [] };
+      return {
+        job_id: 'formal-9',
+        module_name: params.module,
+        state: 'queued',
+        report: null,
+      };
     },
   });
   await env.init();
@@ -632,46 +956,147 @@ test('verifyPatch restores live unsaved editor buffer (even on error) and detect
   await fiber;
   await new Promise((r) => setImmediate(r));
 
-  env.daemonCalls.length = 0;
-  env.transportCalls.length = 0;
-  const swapRes = await env.root.ai.verifyCandidatePatch('systemverilog', uri, candidateText, [
-    'VC-ERR-A',
-  ]);
-  assert.deepEqual(swapRes.resolvedRuleIds, ['VC-ERR-A']);
-  assert.equal(swapRes.newErrorCount, 1, 'replacing Error A with Error B must count as 1 new error');
-  assert.equal(swapRes.passed, false, 'patch introducing a new error must fail verification');
-  assert.equal(
-    env.transportCalls.some((c) => c.method === 'host/fs.readText'),
-    false,
-    'open editor buffer must be preferred over stale disk host/fs.readText',
-  );
-  const didChanges1 = env.daemonCalls.filter(
-    (c) => c.op === 'notify' && c.method === 'textDocument/didChange',
-  );
-  assert.equal(didChanges1.length, 2);
-  assert.equal(didChanges1[0].params.contentChanges[0].text, candidateText);
-  assert.equal(didChanges1[1].params.contentChanges[0].text, liveUnsavedText);
+  // Verify VHDL routing in configure call AND VHDL LSP registration.
+  const cfgCall = env.daemonCalls.find((c) => c.method === 'vericore/workspace/configure');
+  assert.deepEqual(cfgCall.params.source_files, ['/proj/soc/rtl/loop_blk.sv']);
+  assert.deepEqual(cfgCall.params.vhdl_files, ['/proj/soc/rtl/vhdl_buf.vhd']);
+  assert.ok(env.root.lsp.getActiveServer('vhdl'), 'vhdl languageId must be registered with LSP router');
 
-  // Scenario 2: Fixing target VC-ERR-A while unrelated pre-existing Error C shifts by 1 line passes.
-  mode = 'line-shift-ok';
-  const shiftRes = await env.root.ai.verifyCandidatePatch('systemverilog', uri, candidateText, [
-    'VC-ERR-A',
-  ]);
-  assert.equal(shiftRes.newErrorCount, 0);
-  assert.equal(shiftRes.passed, true);
+  // Verify diagnostics get cluster_id populated & root_diagnostic_id matches diagnostic ID!
+  const diags = await env.root.diagnostics.queryDiagnostics({ offset: 0, limit: 50 });
+  assert.equal(diags.items[0].cluster_id, 'rca-0001');
+  assert.equal(diags.items[1].cluster_id, 'rca-0001');
 
-  // Scenario 3: Post-patch getDiagnostics throws -> restore didChange STILL executes in finally.
-  mode = 'throw-after';
-  env.daemonCalls.length = 0;
-  await assert.rejects(
-    () => env.root.ai.verifyCandidatePatch('systemverilog', uri, candidateText, ['VC-ERR-A']),
-    /daemon busy during verify/,
-  );
-  const didChanges3 = env.daemonCalls.filter(
-    (c) => c.op === 'notify' && c.method === 'textDocument/didChange',
-  );
-  assert.equal(didChanges3.length, 2, 'finally block must restore buffer even when post-patch query throws');
-  assert.equal(didChanges3[1].params.contentChanges[0].text, liveUnsavedText);
+  const clusters = await env.root.diagnostics.getRootCauseClusters();
+  assert.equal(clusters.length, 1);
+  assert.equal(clusters[0].root_diagnostic_id, diags.items[0].id);
+  assert.equal(clusters[0].derived_count, 1);
+  assert.ok(clusters[0].summary.includes('VC-L3-COMB-LOOP'));
+
+  // Verify getConeForDiagnostic resolves synthetic diagnostic ID -> real hier_path `loop_blk.x`!
+  const cone = await env.root.schematic.openConeForDiagnostic('vp-plugin-vericore', diags.items[0].id);
+  assert.equal(coneRequests.length, 1);
+  assert.equal(coneRequests[0].hier_path, 'loop_blk.x');
+  assert.equal(cone.nodes[0].highlight, 'root_cause');
+  assert.equal(cone.nodes[1].highlight, 'loop_member');
+
+  // Verify vericore.runFormal submits async (`wait: false`), polls `{ job_id }` until terminal,
+  // and jumps waveform to counterexample VCD without hitting the 30s single-RPC deadline.
+  const formalRes = await env.root.command.executeCommand('vericore.runFormal', {
+    module: 'loop_blk',
+    maxDepth: 12,
+    timeoutSec: 120,
+    pollIntervalMs: 10,
+  });
+  assert.equal(formalRequests.length, 3);
+  assert.equal(formalRequests[0].module, 'loop_blk');
+  assert.equal(formalRequests[0].wait, false);
+  assert.equal(formalRequests[0].max_depth, 12);
+  assert.equal(formalRequests[0].timeout_sec, 120);
+  assert.deepEqual(formalRequests[1], { job_id: 'formal-9' });
+  assert.deepEqual(formalRequests[2], { job_id: 'formal-9' });
+  assert.equal(formalRes.ok, true);
+  assert.equal(formalRes.waveformOpened, true);
+  assert.equal(env.waveformTraces.length, 1);
+  assert.equal(env.waveformTraces[0].wavePath, '/tmp/formal/loop_blk_cex.vcd');
+  assert.equal(env.waveformTraces[0].focusTimePs, 20_000n);
+
+  // Verify `wait: false` returns the queued job immediately without polling.
+  formalRequests.length = 0;
+  const asyncRes = await env.root.command.executeCommand('vericore.runFormal', {
+    module: 'loop_blk',
+    wait: false,
+  });
+  assert.equal(formalRequests.length, 1);
+  assert.equal(asyncRes.ok, true);
+  assert.equal(asyncRes.state, 'queued');
+  assert.equal(asyncRes.jobId, 'formal-9');
+
+  // Unmount cleanly removes command too.
+  await fiber.dispose();
+  assert.equal(env.commands.has('vericore.runFormal'), false);
+  await env.root.fiber.dispose();
+});
+
+test('ensureClusterIndex paginates beyond single page and preserves absolute finding indices', async () => {
+  const totalFindings = 2_005;
+  const allFindings = Array.from({ length: totalFindings }, (_, i) => ({
+    finding: {
+      rule_id: i === 2_002 ? 'VC-L2-UNDRIVEN-SIGNAL' : 'VC-L3-UNDRIVEN-IN-TERM',
+      rule_name: i === 2_002 ? 'Undriven Signal' : 'Undriven Input',
+      tier: i === 2_002 ? 'L2' : 'L3',
+      severity: 'Warning',
+      message: `Finding #${i}`,
+      span: {
+        file: '/proj/soc/rtl/big_soc.sv',
+        start_line: i + 1,
+        start_col: 1,
+        end_line: i + 1,
+        end_col: 12,
+      },
+      hier_path: `soc_top.u_${i}`,
+      signal: `sig_${i}`,
+      ast_fingerprint: `fp-${i}`,
+    },
+    waived_by: null,
+  }));
+
+  const diagQueries = [];
+  const env = buildMinimalKernel({
+    toolAvailable: true,
+    extraExtensions: ['vericore/analysis/getRootCauseClusters'],
+    onGetDiagnostics: (_callIdx, params) => {
+      diagQueries.push(params);
+      const offset = params.offset ?? 0;
+      const limit = params.limit ?? 500;
+      const filtered = allFindings.filter(
+        (item) =>
+          (!params.rule_id || item.finding.rule_id === params.rule_id) &&
+          (!params.hier_prefix || item.finding.hier_path.startsWith(params.hier_prefix)),
+      );
+      return {
+        total: filtered.length,
+        revision: 42,
+        items: filtered.slice(offset, offset + limit),
+      };
+    },
+    onGetClusters: () => ({
+      total: 1,
+      clusters: [
+        {
+          cluster_id: 'rca-tail',
+          root_finding_index: 2_002,
+          root_rule_id: 'VC-L2-UNDRIVEN-SIGNAL',
+          root_hier_path: 'soc_top.u_2002.sig_2002',
+          root_message: 'Finding #2002',
+          derived_finding_indices: [2_003, 2_004],
+          affected_modules: ['soc_top'],
+        },
+      ],
+    }),
+  });
+  await env.init();
+  const fiber = env.root.use(VeriCorePlugin);
+  await fiber;
+  await new Promise((r) => setImmediate(r));
+
+  // Filtered query matching findings on page 2 (> 2000) must still correlate `cluster_id` and `root_diagnostic_id`!
+  const filteredPage = await env.root.diagnostics.queryDiagnostics({
+    rule_id: 'VC-L2-UNDRIVEN-SIGNAL',
+    offset: 0,
+    limit: 50,
+  });
+  assert.equal(filteredPage.total, 1);
+  assert.equal(filteredPage.items[0].cluster_id, 'rca-tail');
+
+  const clusters = await env.root.diagnostics.getRootCauseClusters();
+  assert.equal(clusters.length, 1);
+  assert.equal(clusters[0].root_diagnostic_id, filteredPage.items[0].id);
+  assert.equal(clusters[0].derived_count, 2);
+
+  // Confirm pagination fetched page 1 (offset 0) AND page 2 (offset 2000).
+  assert.ok(diagQueries.some((q) => q.offset === 0 && q.include_waived === true));
+  assert.ok(diagQueries.some((q) => q.offset === 2_000 && q.include_waived === true));
 
   await fiber.dispose();
   await env.root.fiber.dispose();

@@ -15,13 +15,14 @@ vplatform = ">=0.1.0, <1.0.0"
 events = [
   "onLanguage:systemverilog",
   "onLanguage:verilog",
+  "onLanguage:vhdl",
   "onProfile:rtl-dev",
   "onProfile:lint-signoff",
 ]
 
 [services]
 provide = []
-consume = ["transport", "daemon", "workspace", "lsp", "hierarchy", "diagnostics", "waiver", "schematic", "ai"]
+consume = ["transport", "daemon", "workspace", "lsp", "hierarchy", "diagnostics", "waiver", "schematic", "ai", "command", "waveform"]
 
 [web]
 entry = "web/index.mjs"
@@ -37,3 +38,12 @@ framing = "jsonrpc-content-length"
 multiplexed = true
 lazy_start = true
 restart_policy = "on-crash"
+
+[[contributes.languages]]
+id = "vhdl"
+extensions = [".vhd", ".vhdl"]
+
+[[contributes.commands]]
+id = "vericore.runFormal"
+title = "Run CI-VeriCore Auto-Formal"
+category = "VeriCore"

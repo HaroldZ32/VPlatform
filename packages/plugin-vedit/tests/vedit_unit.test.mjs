@@ -191,6 +191,8 @@ function createMockKernelForEditor(filesMap) {
 test('detectLanguageId handles RTL, Scala HDL, Python cocotb, and constraints', () => {
   assert.equal(detectLanguageId('/proj/alu.sv'), 'systemverilog');
   assert.equal(detectLanguageId('/proj/alu.v'), 'verilog');
+  assert.equal(detectLanguageId('/proj/alu.vhd'), 'vhdl');
+  assert.equal(detectLanguageId('/proj/alu.vhdl'), 'vhdl');
   assert.equal(detectLanguageId('/proj/Crossbar.scala'), 'scala');
   assert.equal(detectLanguageId('/proj/test_alu.py'), 'python');
   assert.equal(detectLanguageId('/proj/top.sgdc'), 'tcl');

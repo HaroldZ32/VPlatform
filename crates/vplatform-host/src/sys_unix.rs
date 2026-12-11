@@ -122,16 +122,28 @@ pub fn count_listening_tcp_sockets(pid: u32) -> io::Result<usize> {
     Ok(listeners)
 }
 
-/// Reads `/proc/self/maps` and returns resolved unique paths for `ld-linux` and `libc.so` mappings.
+/// Extracts column 6 (pathname) from a single `/proc/self/maps` line while preserving
+/// embedded whitespace in paths (e.g. `/opt/vplatform trial/runtime/ld-linux-x86-64.so.2`).
+fn extract_maps_pathname(line: &str) -> Option<&str> {
+    let mut rest = line.trim_start();
+    for _ in 0..5 {
+        let end = rest.find(char::is_whitespace)?;
+        rest = rest[end..].trim_start();
+    }
+    if rest.is_empty() {
+        return None;
+    }
+    let trimmed = rest.trim_end();
+    Some(trimmed.strip_suffix(" (deleted)").unwrap_or(trimmed))
+}
+
+/// Parses raw `/proc/self/maps` text and returns resolved unique paths for `ld-linux` and `libc.so`.
 #[must_use]
-pub fn inspect_self_loader_maps() -> (Option<String>, Option<String>) {
-    let Ok(raw) = fs::read_to_string("/proc/self/maps") else {
-        return (None, None);
-    };
+pub fn parse_loader_maps(raw: &str) -> (Option<String>, Option<String>) {
     let mut loader: Option<String> = None;
     let mut libc_path: Option<String> = None;
     for line in raw.lines() {
-        let Some(path) = line.split_whitespace().nth(5) else {
+        let Some(path) = extract_maps_pathname(line) else {
             continue;
         };
         if loader.is_none() && path.contains("ld-linux") {
@@ -142,6 +154,15 @@ pub fn inspect_self_loader_maps() -> (Option<String>, Option<String>) {
         }
     }
     (loader, libc_path)
+}
+
+/// Reads `/proc/self/maps` and returns resolved unique paths for `ld-linux` and `libc.so` mappings.
+#[must_use]
+pub fn inspect_self_loader_maps() -> (Option<String>, Option<String>) {
+    let Ok(raw) = fs::read_to_string("/proc/self/maps") else {
+        return (None, None);
+    };
+    parse_loader_maps(&raw)
 }
 
 /// Returns `true` if `path` starts with the 4-byte ELF magic header (`\x7fELF`).
@@ -254,5 +275,29 @@ pub fn configure_pty_child_session(cmd: &mut std::process::Command) {
             }
             Ok(())
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_loader_maps_preserves_spaces_and_strips_deleted_suffix() {
+        let sample = "\
+555555554000-555555555000 r-xp 00000000 08:01 100  /opt/vplatform trial/bin/vplatform-host
+7f0000000000-7f0000020000 rw-p 00000000 00:00 0
+7f1000000000-7f10001c0000 r-xp 00000000 08:01 200  /opt/vplatform trial/runtime/lib/libc.so.6 (deleted)
+7f2000000000-7f2000030000 r-xp 00000000 08:01 300  /opt/vplatform trial/runtime/ld-linux-x86-64.so.2
+";
+        let (loader, libc_path) = parse_loader_maps(sample);
+        assert_eq!(
+            loader.as_deref(),
+            Some("/opt/vplatform trial/runtime/ld-linux-x86-64.so.2")
+        );
+        assert_eq!(
+            libc_path.as_deref(),
+            Some("/opt/vplatform trial/runtime/lib/libc.so.6")
+        );
     }
 }

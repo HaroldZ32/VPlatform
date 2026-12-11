@@ -9,6 +9,8 @@ const EXT_TO_LANG = new Map<string, string>([
   ['.v', 'verilog'],
   ['.vh', 'verilog'],
   ['.vl', 'verilog'],
+  ['.vhd', 'vhdl'],
+  ['.vhdl', 'vhdl'],
   ['.scala', 'scala'],
   ['.sc', 'scala'],
   ['.mill', 'scala'],

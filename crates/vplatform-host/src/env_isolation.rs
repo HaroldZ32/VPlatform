@@ -25,6 +25,7 @@ const SNAPSHOT_VARS: &[(&str, &str)] = &[
     ("GSETTINGS_SCHEMA_DIR", "VP_ORIG_GSETTINGS_SCHEMA_DIR"),
     ("GSETTINGS_BACKEND", "VP_ORIG_GSETTINGS_BACKEND"),
     ("GDK_BACKEND", "VP_ORIG_GDK_BACKEND"),
+    ("GLIBC_TUNABLES", "VP_ORIG_GLIBC_TUNABLES"),
 ];
 
 const INTERNAL_WRAPPER_VARS: &[&str] = &[
@@ -183,6 +184,7 @@ mod tests {
         let mut orig_vars = BTreeMap::new();
         orig_vars.insert("PATH".to_string(), Some("/usr/bin:/bin".to_string()));
         orig_vars.insert("LD_LIBRARY_PATH".to_string(), None);
+        orig_vars.insert("GLIBC_TUNABLES".to_string(), None);
 
         let snap = HostEnvSnapshot {
             runtime_root: Some(PathBuf::from("/opt/vplatform/runtime")),
@@ -200,5 +202,6 @@ mod tests {
         assert!(out.status.success());
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(!stdout.lines().any(|l| l.starts_with("LD_LIBRARY_PATH=")));
+        assert!(!stdout.lines().any(|l| l.starts_with("GLIBC_TUNABLES=")));
     }
 }
