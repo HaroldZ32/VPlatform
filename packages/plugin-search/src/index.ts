@@ -372,6 +372,9 @@ export function apply(ctx: Context, config: SearchPluginConfig = {}): void {
       whole_word: s.wordChk.checked,
       verilog_only: s.hdlChk.checked,
     });
+    if (s.queryInput.value !== lastQuery && lastQuery && document.activeElement !== s.queryInput) {
+      s.queryInput.value = lastQuery;
+    }
     for (const control of [s.queryInput, s.replaceInput, s.regexChk, s.caseChk, s.wordChk, s.hdlChk]) {
       control.disabled = busy;
     }
@@ -426,6 +429,28 @@ export function apply(ctx: Context, config: SearchPluginConfig = {}): void {
       li.className = 'vp-search-hit';
       li.textContent = `${hit.relative_path}:${hit.line}:${hit.column} — ${hit.text}`;
       li.addEventListener('click', () => s.onOpenHit(hit));
+      li.addEventListener('contextmenu', (ev) => {
+        const menu = ctx.get('contextMenu');
+        if (!menu) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        const copyText = (txt: string) => {
+          if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+            void navigator.clipboard.writeText(txt).catch(() => {});
+          }
+        };
+        menu.show({ x: ev.clientX, y: ev.clientY }, [
+          { label: 'Open in Editor', action: () => s.onOpenHit(hit) },
+          {
+            label: 'Reveal in Files Explorer',
+            action: () => void ctx.command.executeCommand('workspace.revealFile', hit.path).catch(() => {}),
+          },
+          { separator: true },
+          { label: 'Copy File Path', action: () => copyText(hit.path) },
+          { label: 'Copy Path:Line', action: () => copyText(`${hit.relative_path}:${hit.line}`) },
+          { label: 'Copy Matched Line', action: () => copyText(hit.text) },
+        ]);
+      });
       s.resultsList.append(li);
     }
   };

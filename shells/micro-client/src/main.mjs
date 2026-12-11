@@ -182,12 +182,26 @@ app.whenReady().then(async () => {
       properties: ['openFile'],
       filters: [
         { name: 'HDL Sources (*.sv *.v *.vhd *.vhdl)', extensions: ['sv', 'svh', 'svi', 'v', 'vh', 'vl', 'vhd', 'vhdl'] },
-        { name: 'Filelists (*.f *.F)', extensions: ['f', 'F', 'fl'] },
+        { name: 'Filelists (*.f *.F *.fl *.flist)', extensions: ['f', 'F', 'fl', 'flist'] },
         { name: 'Constraints & Config (*.sdc *.sgdc *.tcl *.toml)', extensions: ['sdc', 'sgdc', 'tcl', 'upf', 'toml', 'py', 'scala'] },
         { name: 'All Files (*)', extensions: ['*'] },
       ],
     });
     return res.canceled ? null : (res.filePaths[0] ?? null);
+  });
+
+  ipcMain.handle('vp:dialog.openFilelists', async (ev, defaultPath) => {
+    const win = BrowserWindow.fromWebContents(ev.sender) ?? mainWin;
+    const res = await dialog.showOpenDialog(win, {
+      title: 'Import Project Filelist(s)',
+      defaultPath: typeof defaultPath === 'string' && defaultPath.trim() ? defaultPath : undefined,
+      properties: ['openFile', 'multiSelections'],
+      filters: [
+        { name: 'Verilog / SystemVerilog Filelists (*.f *.F *.fl *.flist)', extensions: ['f', 'F', 'fl', 'flist'] },
+        { name: 'All Files (*)', extensions: ['*'] },
+      ],
+    });
+    return res.canceled ? [] : res.filePaths;
   });
 
   ipcMain.handle('vp:request', async (_ev, { method, params }) => {

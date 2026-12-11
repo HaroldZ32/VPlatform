@@ -36,6 +36,9 @@ contextBridge.exposeInMainWorld('vplatformBridge', {
   openFileDialog() {
     return ipcRenderer.invoke('vp:dialog.openFile');
   },
+  openFilelistsDialog(defaultPath) {
+    return ipcRenderer.invoke('vp:dialog.openFilelists', defaultPath);
+  },
   request(method, params) {
     return ipcRenderer.invoke('vp:request', { method, params });
   },

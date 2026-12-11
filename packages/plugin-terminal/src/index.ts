@@ -64,6 +64,7 @@ interface TerminalDomScaffold {
   onSpawn: () => void;
   onKill: () => void;
   onSendLine: (line: string) => void;
+  onContextMenu?: (pos: { readonly x: number; readonly y: number }) => void;
 }
 
 const termScaffolds = new WeakMap<HTMLElement, TerminalDomScaffold>();
@@ -79,7 +80,7 @@ export function stripAnsi(input: string): string {
 
 function ensureTerminalScaffold(
   container: HTMLElement,
-  cbs: Pick<TerminalDomScaffold, 'onSpawn' | 'onKill' | 'onSendLine'>,
+  cbs: Pick<TerminalDomScaffold, 'onSpawn' | 'onKill' | 'onSendLine' | 'onContextMenu'>,
 ): TerminalDomScaffold {
   const existing = termScaffolds.get(container);
   if (existing && existing.root.parentNode === container) {
@@ -129,6 +130,12 @@ function ensureTerminalScaffold(
 
   spawnBtn.addEventListener('click', () => scaffold.onSpawn());
   killBtn.addEventListener('click', () => scaffold.onKill());
+  root.addEventListener('contextmenu', (ev) => {
+    if (!scaffold.onContextMenu) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    scaffold.onContextMenu({ x: ev.clientX, y: ev.clientY });
+  });
   inputForm.addEventListener('submit', (ev) => {
     ev.preventDefault();
     const cmd = inputEl.value;
@@ -331,6 +338,62 @@ export function apply(ctx: Context, config: TerminalPluginConfig = {}): void {
       },
       onSendLine: (line) => {
         if (activePtyId) void writeSession(activePtyId, line).catch(reportError);
+      },
+      onContextMenu: (pos) => {
+        const menu = ctx.get('contextMenu');
+        if (!menu) return;
+        const hasSession = Boolean(active && !active.exited);
+        menu.show(pos, [
+          {
+            label: 'Copy Selection',
+            shortcut: 'Ctrl+Shift+C',
+            action: () => {
+              const sel = typeof window !== 'undefined' ? window.getSelection()?.toString() : '';
+              if (sel && typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+                void navigator.clipboard.writeText(sel).catch(() => {});
+              }
+            },
+          },
+          {
+            label: 'Paste',
+            shortcut: 'Ctrl+Shift+V',
+            disabled: !hasSession,
+            action: () => {
+              if (!activePtyId || typeof navigator === 'undefined' || !navigator.clipboard?.readText) return;
+              void navigator.clipboard
+                .readText()
+                .then((txt) => {
+                  if (txt && activePtyId) void writeSession(activePtyId, txt).catch(reportError);
+                })
+                .catch(() => {});
+            },
+          },
+          {
+            label: 'Clear Output',
+            disabled: !active,
+            action: () => {
+              if (!active) return;
+              active.output = '';
+              if (activePtyId && !active.exited) {
+                void writeSession(activePtyId, 'clear\n').catch(() => {});
+              }
+              rerender();
+            },
+          },
+          { separator: true },
+          {
+            label: 'New Shell (HostCleanEnv)',
+            action: () => void spawnSession().catch(reportError),
+          },
+          {
+            label: 'Kill Active Shell',
+            danger: true,
+            disabled: !activePtyId,
+            action: () => {
+              if (activePtyId) void killSession(activePtyId).catch(reportError);
+            },
+          },
+        ]);
       },
     });
 

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Context, Service } from 'cordis';
-import VcsPlugin from '../dist/index.js';
+import VcsPlugin, { getVcsActionCapability } from '../dist/index.js';
 
 test('VcsPlugin handles Git/SVN status, diff, irreversible confirmation gate, and clean LIFO unmount', async () => {
   const root = new Context();
@@ -135,4 +135,366 @@ test('VcsPlugin handles Git/SVN status, diff, irreversible confirmation gate, an
   assert.equal(panels.size, 0);
   assert.equal(commands.size, 0);
   await root.fiber.dispose();
+});
+
+test('VcsPlugin exposes VEdit-aligned SVN capability gating and extended info/show/compare/status events', async () => {
+  // 1. SVN capability matrix: Git-only ops disabled with clear tooltips; SVN ops enabled.
+  assert.equal(getVcsActionCapability('svn', 'unstage').supported, false);
+  assert.equal(getVcsActionCapability('svn', 'workspace').supported, false);
+  assert.equal(getVcsActionCapability('svn', 'push').supported, false);
+  assert.equal(getVcsActionCapability('svn', 'pull').supported, true);
+  assert.equal(getVcsActionCapability('svn', 'pull').label, 'Update');
+  assert.equal(getVcsActionCapability('svn', 'cleanup').supported, true);
+  assert.equal(getVcsActionCapability('svn', 'resolve').supported, true);
+  assert.equal(getVcsActionCapability('svn', 'checkRemote').supported, true);
+  assert.equal(getVcsActionCapability('git', 'stage').supported, true);
+  assert.equal(getVcsActionCapability('git', 'cleanup').supported, false);
+
+  // 2. Commands vcs.info, vcs.show, vcs.compare, vcs.fileHistory & vcs/statusChanged event.
+  const root = new Context();
+  const commands = new Map();
+  const statusEvents = [];
+  root.on('vcs/statusChanged', (ev) => statusEvents.push(ev));
+
+  class MockTransport extends Service {
+    constructor(ctx) {
+      super(ctx, 'transport');
+      this.mode = 'mock';
+    }
+    async request(method, params) {
+      if (method === 'host/vcs.status') {
+        return {
+          backend: 'svn',
+          working_tree: '/proj/soc',
+          branch: '^/trunk',
+          changes: [{ path: 'rtl/alu.sv', kind: 'modified', staged: false, out_of_date: true }],
+          note: null,
+        };
+      }
+      if (method === 'host/vcs.info') {
+        return {
+          backend: 'svn',
+          working_tree: '/proj/soc',
+          branch: '^/trunk',
+          revision: 'r108',
+          url: 'https://svn.example.com/soc/trunk',
+          repo_root: 'https://svn.example.com/soc',
+          uuid: '1111-2222',
+          local_branches: [],
+          remote_branches: [],
+          tags: [],
+          remotes: [],
+          stashes: [],
+        };
+      }
+      if (method === 'host/vcs.show') {
+        return {
+          backend: 'svn',
+          revision: params.revision,
+          author: 'alice',
+          email: '',
+          time: '2026-12-10',
+          message: 'Fix timing',
+          changed_paths: ['M /trunk/rtl/alu.sv'],
+          patch: '-old\n+new\n',
+        };
+      }
+      if (method === 'host/vcs.compare') {
+        return {
+          backend: 'svn',
+          path: `${params.from_rev}..${params.to_rev}`,
+          patch: '-a\n+b\n',
+        };
+      }
+      if (method === 'host/vcs.log') {
+        return {
+          backend: 'svn',
+          entries: [
+            {
+              revision: 'r108',
+              author: 'alice',
+              time: '2026-12-10',
+              subject: `History for ${params.path ?? 'repo'}`,
+            },
+          ],
+          has_more: false,
+        };
+      }
+      throw new Error(`unexpected ${method}`);
+    }
+    notify() {}
+    onNotification() {
+      return () => {};
+    }
+    openBinaryStream() {
+      return { write() {}, close() {} };
+    }
+  }
+
+  class MockLayout extends Service {
+    constructor(ctx) {
+      super(ctx, 'layout');
+    }
+    registerPanelComponent() {
+      return () => {};
+    }
+    openPanel() {
+      return () => {};
+    }
+    closePanel() {}
+    listPanels() {
+      return [];
+    }
+    setVncCrispMode() {}
+    isVncCrispMode() {
+      return false;
+    }
+    exportLayoutJson() {
+      return {};
+    }
+    restoreLayoutJson() {}
+  }
+
+  class MockCommand extends Service {
+    constructor(ctx) {
+      super(ctx, 'command');
+    }
+    registerCommand(cmd) {
+      commands.set(cmd.id, cmd);
+      const off = () => commands.delete(cmd.id);
+      this.ctx.effect(() => off);
+      return off;
+    }
+    async executeCommand(id, ...args) {
+      return commands.get(id).handler(...args);
+    }
+    listCommands() {
+      return Array.from(commands.values());
+    }
+  }
+
+  await root.use(MockTransport);
+  await root.use(MockLayout);
+  await root.use(MockCommand);
+
+  const fiber = root.use(VcsPlugin, { openPanelOnStart: false });
+  await fiber;
+
+  await root.command.executeCommand('vcs.status');
+  assert.equal(statusEvents.length, 1);
+  assert.equal(statusEvents[0].backend, 'svn');
+  assert.equal(statusEvents[0].changeCount, 1);
+
+  const info = await root.command.executeCommand('vcs.info');
+  assert.equal(info.revision, 'r108');
+
+  const detail = await root.command.executeCommand('vcs.show', 'r108');
+  assert.equal(detail.author, 'alice');
+  assert.match(detail.patch, /\+new/);
+
+  const cmp = await root.command.executeCommand('vcs.compare', 'r100', 'r108');
+  assert.match(cmp.patch, /\+b/);
+
+  const hist = await root.command.executeCommand('vcs.fileHistory', 'rtl/alu.sv');
+  assert.match(hist.entries[0].subject, /rtl\/alu\.sv/);
+
+  await fiber.dispose();
+  await root.fiber.dispose();
+});
+
+test('VcsPlugin commit drawer settles and resets commitPending when host write rejects', async () => {
+  class MiniEl {
+    constructor(tag) {
+      this.tagName = tag.toUpperCase();
+      this.className = '';
+      this.textContent = '';
+      this.title = '';
+      this.type = '';
+      this.value = '';
+      this.placeholder = '';
+      this.disabled = false;
+      this.checked = false;
+      this.rows = 3;
+      this.style = {};
+      this.children = [];
+      this.listeners = new Map();
+      this._innerHTML = '';
+    }
+    get innerHTML() {
+      return this._innerHTML;
+    }
+    set innerHTML(val) {
+      this._innerHTML = String(val);
+      if (val === '') this.children = [];
+    }
+    append(...nodes) {
+      this.children.push(...nodes);
+    }
+    setAttribute() {}
+    addEventListener(type, fn) {
+      let arr = this.listeners.get(type);
+      if (!arr) {
+        arr = [];
+        this.listeners.set(type, arr);
+      }
+      arr.push(fn);
+    }
+    async dispatchEvent(type, ev = {}) {
+      for (const fn of this.listeners.get(type) ?? []) {
+        await fn({ preventDefault() {}, stopPropagation() {}, ...ev });
+      }
+    }
+  }
+
+  const findAll = (el, pred, out = []) => {
+    if (pred(el)) out.push(el);
+    for (const ch of el.children) findAll(ch, pred, out);
+    return out;
+  };
+
+  const prevDoc = globalThis.document;
+  globalThis.document = { createElement: (tag) => new MiniEl(tag) };
+  try {
+    const root = new Context();
+    const commands = new Map();
+    const panelFactories = new Map();
+    let shouldReject = true;
+    let commitAttempts = 0;
+
+    class MockTransport extends Service {
+      constructor(ctx) {
+        super(ctx, 'transport');
+        this.mode = 'mock';
+      }
+      async request(method, params) {
+        if (method === 'host/vcs.status') {
+          return {
+            backend: 'svn',
+            working_tree: '/proj/soc',
+            branch: 'trunk',
+            changes: [{ path: 'rtl/alu.sv', kind: 'modified', staged: false }],
+            note: null,
+          };
+        }
+        if (method === 'host/vcs.info') {
+          return {
+            backend: 'svn',
+            working_tree: '/proj/soc',
+            branch: 'trunk',
+            revision: 'r10',
+            refs: [],
+            remotes: [],
+            stashes: [],
+          };
+        }
+        if (method === 'host/vcs.write' && params.op === 'svn_commit') {
+          commitAttempts += 1;
+          if (shouldReject) {
+            throw new Error('simulated transport disconnect');
+          }
+          return {
+            requires_confirmation: false,
+            outcome: { backend: 'svn', op: 'svn_commit', success: true, stdout: 'Committed r11', stderr: '' },
+          };
+        }
+        return {};
+      }
+      notify() {}
+      onNotification() {
+        return () => {};
+      }
+      openBinaryStream() {
+        return { write() {}, close() {} };
+      }
+    }
+    class MockLayout extends Service {
+      constructor(ctx) {
+        super(ctx, 'layout');
+      }
+      registerPanelComponent(name, factory) {
+        panelFactories.set(name, factory);
+        return () => panelFactories.delete(name);
+      }
+      openPanel() {
+        return () => {};
+      }
+      closePanel() {}
+      listPanels() {
+        return [];
+      }
+      setVncCrispMode() {}
+      isVncCrispMode() {
+        return false;
+      }
+      exportLayoutJson() {
+        return {};
+      }
+      restoreLayoutJson() {}
+    }
+    class MockCommand extends Service {
+      constructor(ctx) {
+        super(ctx, 'command');
+      }
+      registerCommand(cmd) {
+        commands.set(cmd.id, cmd);
+        return () => commands.delete(cmd.id);
+      }
+      async executeCommand(id, ...args) {
+        return commands.get(id).handler(...args);
+      }
+      listCommands() {
+        return Array.from(commands.values());
+      }
+    }
+
+    await root.use(MockTransport);
+    await root.use(MockLayout);
+    await root.use(MockCommand);
+
+    const fiber = root.use(VcsPlugin, { openPanelOnStart: false });
+    await fiber;
+
+    const container = new MiniEl('div');
+    const disposePanel = panelFactories.get('vcs-panel')(container);
+    await root.command.executeCommand('vcs.status');
+    await new Promise((r) => setImmediate(r));
+
+    // Open Commit drawer.
+    const commitTrigger = findAll(container, (e) => e.tagName === 'BUTTON' && e.textContent === 'Commit…')[0];
+    assert.ok(commitTrigger, 'Commit… action button must exist');
+    await commitTrigger.dispatchEvent('click');
+
+    // Fill commit message and submit while host write rejects.
+    const msgArea = findAll(container, (e) => e.tagName === 'TEXTAREA')[0];
+    assert.ok(msgArea, 'Commit message textarea must exist');
+    msgArea.value = 'Fix RTL timing';
+    await msgArea.dispatchEvent('input');
+
+    const form = findAll(container, (e) => e.tagName === 'FORM')[0];
+    await form.dispatchEvent('submit');
+    assert.equal(commitAttempts, 1);
+
+    // After rejection, commitPending MUST be cleared so submit button is re-enabled for retry!
+    const retryBtn = findAll(container, (e) => e.tagName === 'BUTTON' && e.type === 'submit')[0];
+    assert.ok(retryBtn, 'Commit submit button must still be visible after error');
+    assert.equal(retryBtn.disabled, false, 'Commit button must not remain permanently disabled after rejection');
+    assert.equal(retryBtn.textContent, 'Commit');
+
+    // Retrying after transport recovers succeeds and closes the drawer.
+    shouldReject = false;
+    const retryForm = findAll(container, (e) => e.tagName === 'FORM')[0];
+    await retryForm.dispatchEvent('submit');
+    assert.equal(commitAttempts, 2);
+    assert.equal(
+      findAll(container, (e) => e.className === 'vp-vcs-dialog-drawer').length,
+      0,
+      'Commit drawer must close after successful retry',
+    );
+
+    disposePanel?.();
+    await fiber.dispose();
+    await root.fiber.dispose();
+  } finally {
+    globalThis.document = prevDoc;
+  }
 });

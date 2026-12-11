@@ -46,6 +46,7 @@ export class LayoutKernelService extends Service implements LayoutService {
   private container: HTMLElement | undefined;
   private vncCrisp = false;
   private readonly sizedZones = new Set<DockZone>();
+  private detachTabMenu: Dispose | undefined;
 
   constructor(ctx: Context, options?: { container?: HTMLElement; vncCrisp?: boolean }) {
     super(ctx, 'layout');
@@ -82,6 +83,60 @@ export class LayoutKernelService extends Service implements LayoutService {
     }
     this.dockview.onDidLayoutChange(() => {
       this.applyPendingZoneProportions();
+    });
+
+    this.detachTabMenu?.();
+    const onTabContextMenu = (ev: MouseEvent) => {
+      const target = ev.target as HTMLElement | null;
+      const tabEl = target?.closest?.('.dv-tab') as HTMLElement | null;
+      if (!tabEl || !this.dockview) return;
+      const contextMenu = this.ctx.get('contextMenu');
+      if (!contextMenu) return;
+
+      // Locate matching panel by DOM tab containment.
+      let matchedPanel = this.dockview.panels.find((p) => {
+        const el = (p.view as { tab?: { element?: HTMLElement } })?.tab?.element;
+        return el && (el === tabEl || tabEl.contains(el) || el.contains(tabEl));
+      });
+      if (!matchedPanel) {
+        const label = tabEl.textContent?.replace(/×\s*$/, '').trim();
+        matchedPanel = this.dockview.panels.find((p) => p.title === label);
+      }
+      if (!matchedPanel) return;
+
+      ev.preventDefault();
+      ev.stopPropagation();
+      const groupPanels = matchedPanel.group?.panels ?? [];
+      const panelId = matchedPanel.id;
+      contextMenu.show({ x: ev.clientX, y: ev.clientY }, [
+        {
+          label: `Close ${matchedPanel.title || 'Panel'}`,
+          action: () => this.closePanel(panelId),
+        },
+        {
+          label: 'Close Other Panels in Group',
+          disabled: groupPanels.length <= 1,
+          tooltip: groupPanels.length <= 1 ? 'No other panels in this group' : undefined,
+          action: () => {
+            for (const sibling of [...groupPanels]) {
+              if (sibling.id !== panelId) this.closePanel(sibling.id);
+            }
+          },
+        },
+        { separator: true },
+        {
+          label: 'Reset Default Layout',
+          action: () => {
+            void this.ctx.get('command')?.executeCommand('workbench.resetLayout').catch(() => {});
+          },
+        },
+      ]);
+    };
+    container.addEventListener('contextmenu', onTabContextMenu);
+    this.detachTabMenu = () => container.removeEventListener('contextmenu', onTabContextMenu);
+    this.ctx.effect(() => () => {
+      this.detachTabMenu?.();
+      this.detachTabMenu = undefined;
     });
   }
 

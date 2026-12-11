@@ -4,6 +4,7 @@ import type {
   AiHarnessService,
   CommandService,
   ConeSubgraph,
+  ContextMenuService,
   DaemonSupervisorService,
   DiagnosticService,
   EditorDocumentState,
@@ -19,6 +20,7 @@ import type {
   SourceMapService,
   TargetSnapshot,
   TaskService,
+  VcsStatusSummaryEvent,
   WaiverService,
   WatchedAssetChange,
   WaveformService,
@@ -31,6 +33,7 @@ declare module 'cordis' {
     daemon: DaemonSupervisorService;
     layout: LayoutService;
     command: CommandService;
+    contextMenu: ContextMenuService;
     workspace: WorkspaceService;
     lsp: LspRouterService;
     sourcemap: SourceMapService;
@@ -89,5 +92,6 @@ declare module 'cordis' {
       paths: string[];
       metadata?: Record<string, unknown>;
     }): void;
+    'vcs/statusChanged'(ev: VcsStatusSummaryEvent): void;
   }
 }

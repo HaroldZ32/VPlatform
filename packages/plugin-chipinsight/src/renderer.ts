@@ -39,6 +39,10 @@ export interface FindingsPanelCallbacks {
   onSubmitQuickWaive(entry: WaiverEntry, providerId?: string): void;
   onExportSarif(): void;
   onRefresh(): void;
+  onRowContextMenu?(
+    pos: { readonly x: number; readonly y: number },
+    item: EvaluatedDiagnostic,
+  ): void;
 }
 
 interface RecycledFindingRow {
@@ -159,6 +163,12 @@ function createRecycledRow(scaffold: FindingsDomScaffold): RecycledFindingRow {
   });
   root.addEventListener('click', () => {
     if (rec.item) scaffold.callbacks.onJumpToFinding(rec.item);
+  });
+  root.addEventListener('contextmenu', (ev) => {
+    if (!rec.item || !scaffold.callbacks.onRowContextMenu) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    scaffold.callbacks.onRowContextMenu({ x: ev.clientX, y: ev.clientY }, rec.item);
   });
   upstreamBtn.addEventListener('click', (ev) => {
     ev.stopPropagation?.();
@@ -600,6 +610,10 @@ export interface HierarchyPanelCallbacks {
   onOpenBlockSchematic(node: HierarchyTreeNodeView): void;
   onClearSelection(): void;
   onRefresh(): void;
+  onNodeContextMenu?(
+    pos: { readonly x: number; readonly y: number },
+    node: HierarchyTreeNodeView,
+  ): void;
 }
 
 interface HierarchyDomScaffold {
@@ -699,6 +713,12 @@ function renderHierarchyNodes(
     row.append(blockBtn);
 
     row.addEventListener('click', () => scaffold.callbacks.onSelectNode(node));
+    row.addEventListener('contextmenu', (ev) => {
+      if (!scaffold.callbacks.onNodeContextMenu) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      scaffold.callbacks.onNodeContextMenu({ x: ev.clientX, y: ev.clientY }, node);
+    });
     li.append(row);
 
     if (node.children.length > 0) {
@@ -749,6 +769,10 @@ export interface WaiversPanelCallbacks {
   onRemoveWaiver(id: string): void;
   onPromoteWaivers(prefix: string, outputPath?: string): void;
   onRefreshAudit(): void;
+  onWaiverContextMenu?(
+    pos: { readonly x: number; readonly y: number },
+    waiver: WaiverEntry,
+  ): void;
 }
 
 interface WaiversDomScaffold {
@@ -934,6 +958,12 @@ export function renderWaiversPanel(
     const rmBtn = document.createElement('button');
     rmBtn.textContent = 'Remove';
     rmBtn.addEventListener('click', () => s.callbacks.onRemoveWaiver(w.id));
+    li.addEventListener('contextmenu', (ev) => {
+      if (!s.callbacks.onWaiverContextMenu) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      s.callbacks.onWaiverContextMenu({ x: ev.clientX, y: ev.clientY }, w);
+    });
     li.append(span, rmBtn);
     ul.append(li);
   }

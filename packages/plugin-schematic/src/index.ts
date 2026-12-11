@@ -397,6 +397,45 @@ export function apply(ctx: Context, config: SchematicPluginConfig = {}): void {
       onClear: () => {
         ctx.schematic.clear();
       },
+      onContextMenu: (pos, hit) => {
+        const menu = ctx.get('contextMenu');
+        if (!menu) return;
+        const copyText = (txt: string) => {
+          if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+            void navigator.clipboard.writeText(txt).catch(() => {});
+          }
+        };
+        if (hit?.kind === 'node' && hit.node) {
+          const node = hit.node;
+          menu.show(pos, [
+            { label: 'Expand Fan-In', action: () => void expandDirection('in', node) },
+            { label: 'Expand Fan-Out', action: () => void expandDirection('out', node) },
+            { separator: true },
+            { label: 'Jump to RTL Source', action: () => void jumpToNodeSource(node, { preferUpstream: false }) },
+            { label: 'Jump to Upstream Source', action: () => void jumpToNodeSource(node, { preferUpstream: true }) },
+            { label: 'Copy Hierarchy Path', action: () => copyText(node.node.hier_path) },
+            { separator: true },
+            { label: 'Fit to View', action: () => controller.fitToView(true) },
+            { label: 'Clear Canvas', danger: true, action: () => ctx.schematic.clear() },
+          ]);
+        } else {
+          menu.show(pos, [
+            { label: 'Fit to View', action: () => controller.fitToView(true) },
+            { label: 'Zoom In (+)', action: () => controller.zoomAt(1.2) },
+            { label: 'Zoom Out (-)', action: () => controller.zoomAt(1 / 1.2) },
+            { separator: true },
+            {
+              label: hideGlobalClockResetWires ? 'Show Clock / Reset Wires' : 'Hide Global Clock / Reset Wires',
+              action: () => {
+                hideGlobalClockResetWires = !hideGlobalClockResetWires;
+                if (activeGraph) void applyGraph(activeGraph, 'merge', 'direct');
+              },
+            },
+            { separator: true },
+            { label: 'Clear Canvas', danger: true, action: () => ctx.schematic.clear() },
+          ]);
+        }
+      },
     });
     mountedDom.updateStatusBar(formatStatusText());
     return () => {

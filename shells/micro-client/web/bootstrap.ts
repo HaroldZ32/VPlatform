@@ -4,6 +4,7 @@ import type {
   PanelSpec,
   TargetSnapshot,
   ToolchainStatusItem,
+  WorkspaceFilelistScope,
 } from '@vplatform/contracts';
 import { InMemoryHostTransport, createWorkbenchKernel } from '@vplatform/kernel';
 import AiFixerPlugin from '@vplatform/plugin-ai-fixer';
@@ -34,6 +35,7 @@ interface PreloadBridge extends HostTransport {
   readonly connectionError?: string;
   openFolderDialog?: () => Promise<string | null>;
   openFileDialog?: () => Promise<string | null>;
+  openFilelistsDialog?: (defaultPath?: string) => Promise<string[]>;
 }
 
 declare global {
@@ -79,6 +81,7 @@ async function main(): Promise<void> {
   const ipcEl = document.getElementById('vp-status-ipc');
   const pluginsEl = document.getElementById('vp-status-plugins');
   const projectStatusEl = document.getElementById('vp-status-project');
+  const vcsStatusEl = document.getElementById('vp-status-vcs');
   const docStatusEl = document.getElementById('vp-status-doc');
   const toastEl = document.getElementById('vp-status-toast');
   const findingsStatusEl = document.getElementById('vp-status-findings');
@@ -143,6 +146,16 @@ async function main(): Promise<void> {
     if (!target?.closest('#vp-menubar') && !target?.closest('.vp-theme-picker-wrap')) {
       closeMenus();
     }
+  });
+
+  // Prevent default browser context menu on non-editable workbench chrome when no panel menu handled it.
+  document.addEventListener('contextmenu', (ev) => {
+    if (ev.defaultPrevented) return;
+    const target = ev.target as HTMLElement | null;
+    if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+      return;
+    }
+    ev.preventDefault();
   });
 
   let workspaceStatusText = 'No workspace opened yet.';
@@ -339,13 +352,136 @@ async function main(): Promise<void> {
     });
   };
 
+  const openMultiFilelistPromptModal = (
+    defaultScope: WorkspaceFilelistScope,
+  ): Promise<string[]> =>
+    new Promise((resolve) => {
+      if (!overlayBackdrop || !overlayDialog) {
+        resolve([]);
+        return;
+      }
+      let settled = false;
+      const finish = (paths: string[]) => {
+        if (settled) return;
+        settled = true;
+        closeOverlay();
+        resolve(paths);
+      };
+      overlayDialog.innerHTML = '';
+      const hdr = document.createElement('div');
+      hdr.className = 'vp-modal-header';
+      hdr.textContent = `Import Project Filelist(s) — Scope: ${defaultScope === 'target' ? (ctx.workspace.getActiveSnapshot()?.targetName ?? 'target') : 'Project'}`;
+      const form = document.createElement('form');
+      form.className = 'vp-modal-form';
+      const hint = document.createElement('div');
+      hint.className = 'vp-help-tip';
+      hint.textContent = 'Enter one or more .f / .F filelist paths (one per line, relative to workspace or absolute):';
+      const area = document.createElement('textarea');
+      area.className = 'vp-modal-input';
+      area.rows = 5;
+      area.placeholder = 'rtl/core.f\nsim/tb.f';
+      const btns = document.createElement('div');
+      btns.className = 'vp-modal-actions';
+      const cancel = document.createElement('button');
+      cancel.type = 'button';
+      cancel.className = 'vp-btn';
+      cancel.textContent = 'Cancel';
+      cancel.addEventListener('click', () => finish([]));
+      const ok = document.createElement('button');
+      ok.type = 'submit';
+      ok.className = 'vp-btn vp-btn-primary';
+      ok.textContent = 'Import Filelist(s)';
+      btns.append(cancel, ok);
+      form.append(hint, area, btns);
+      form.addEventListener('submit', (ev) => {
+        ev.preventDefault();
+        const paths = area.value
+          .split(/[\r\n,]+/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        finish(paths);
+      });
+      overlayDialog.append(hdr, form);
+      overlayBackdrop.hidden = false;
+      area.focus();
+    });
+
+  const pickFilelistPaths = async (options?: {
+    defaultPath?: string;
+    scope?: WorkspaceFilelistScope;
+  }): Promise<string[]> => {
+    const startDir = options?.defaultPath ?? ctx.workspace.getActiveSnapshot()?.rootDir;
+    if (window.vplatformBridge?.openFilelistsDialog) {
+      const selected = await window.vplatformBridge.openFilelistsDialog(startDir);
+      return Array.isArray(selected) ? selected : [];
+    }
+    return openMultiFilelistPromptModal(options?.scope ?? 'project');
+  };
+
+  const promptImportFilelists = async (scope: WorkspaceFilelistScope = 'project'): Promise<void> => {
+    const picked = await pickFilelistPaths({ scope });
+    if (picked.length === 0) return;
+    try {
+      // If no workspace is open yet, open the first filelist's parent directory automatically.
+      if (!ctx.workspace.getActiveSnapshot()) {
+        const first = picked[0]!;
+        const slash = first.lastIndexOf('/');
+        const parentDir = slash > 0 ? first.slice(0, slash) : first;
+        await openWorkspacePath(parentDir);
+      }
+      const res = await ctx.command.executeCommand<{
+        snapshot?: TargetSnapshot;
+        added?: string[];
+        persisted?: boolean;
+        note?: string;
+      }>('workspace.importFilelists', picked, { scope, persist: true });
+      focusOrOpenPanel('vp-workspace-project');
+      updateStatusBar();
+      void refreshFindingsCounter();
+      const totalFl = res?.snapshot?.filelists.length ?? picked.length;
+      const totalSrc = res?.snapshot?.sourceFiles.length ?? 0;
+      const addedCount = res?.added?.length ?? picked.length;
+      const suffix = res?.note ? ` (${res.note})` : '';
+      showToast(
+        addedCount > 0
+          ? `Imported ${addedCount} filelist(s) — ${totalFl} active, ${totalSrc} source files${suffix}`
+          : `Filelist(s) already imported (${totalFl} active)${suffix}`,
+        5000,
+      );
+    } catch (err) {
+      showToast(
+        `Import filelist failed: ${err instanceof Error ? err.message : String(err)}`,
+        6000,
+        'error',
+      );
+    }
+  };
+
+  const isFilelistPath = (filePath: string): boolean => /\.(f|fl|flist)$/i.test(filePath.trim());
+
   const promptOpenFile = async (): Promise<void> => {
     const openTarget = async (filePath: string) => {
       try {
+        if (isFilelistPath(filePath)) {
+          if (!ctx.workspace.getActiveSnapshot()) {
+            const slash = filePath.lastIndexOf('/');
+            if (slash > 0) await openWorkspacePath(filePath.slice(0, slash));
+          }
+          const already = ctx.workspace.getActiveSnapshot()?.filelists.includes(filePath);
+          if (!already && ctx.workspace.getActiveSnapshot()) {
+            await ctx.command
+              .executeCommand('workspace.importFilelists', [filePath], { scope: 'project', persist: true })
+              .catch(() => {});
+          }
+        }
         await ctx.get('editor')?.openFile(filePath, { focus: true });
         focusOrOpenPanel('vp-vedit-editor');
         updateStatusBar();
-        showToast(`Opened ${filePath.split('/').pop() ?? filePath}`);
+        showToast(
+          isFilelistPath(filePath)
+            ? `Opened & imported filelist ${filePath.split('/').pop() ?? filePath}`
+            : `Opened ${filePath.split('/').pop() ?? filePath}`,
+        );
       } catch (err) {
         showToast(`Failed to open file: ${err instanceof Error ? err.message : String(err)}`, 6000);
       }
@@ -515,14 +651,18 @@ async function main(): Promise<void> {
     body.className = 'vp-help-body';
     const shortcuts: Array<[string, string]> = [
       ['Ctrl + Shift + O', 'Open RTL Workspace Folder'],
-      ['Ctrl + O', 'Open Source File or Filelist (.f)'],
+      ['Ctrl + Shift + I', 'Import One or Multiple Project Filelists (.f / .F)'],
+      ['Ctrl + O', 'Open Source File or Auto-Import Filelist (.f)'],
       ['Ctrl + P', 'Quick Open Workspace File'],
       ['Ctrl + Shift + P', 'Command Palette (all plugin commands)'],
       ['Ctrl + S', 'Save Active Document (atomic zero-port write)'],
       ['Ctrl + F', 'Find in Current File'],
       ['Ctrl + Shift + F', 'Search & Replace Across Workspace'],
-      ['F12 / Ctrl + Click', 'Go to Definition (active LSP provider)'],
+      ['Ctrl + Alt + C', 'Toggle / Focus Source Control (SVN / Git)'],
+      ['F12 / Shift + F12', 'Go to Definition / Find References'],
+      ['F8 / Shift + F8', 'Next / Previous Diagnostic in File'],
       ['Shift + Alt + F', 'Format Document (active LSP provider)'],
+      ['Right-Click', 'Context Menus in Editor, Tabs, Files, Project, VCS, Findings, Terminal, Schematic'],
       ['F1', 'Show this Quick Guide'],
     ];
     const table = document.createElement('table');
@@ -584,6 +724,39 @@ async function main(): Promise<void> {
     showToast('Default workbench layout restored');
   };
 
+  // Register neutral workbench shell commands so zero-privilege plugins can invoke dialogs cleanly.
+  ctx.command.registerCommand({
+    id: 'workbench.openFolder',
+    title: 'Workbench: Open Workspace Folder',
+    category: 'Workbench',
+    keybinding: 'Ctrl+Shift+O',
+    handler: () => promptOpenFolder(),
+  });
+  ctx.command.registerCommand({
+    id: 'workbench.pickFilelists',
+    title: 'Workbench: Pick One or More Filelists',
+    category: 'Workbench',
+    handler: (opts?: unknown) =>
+      pickFilelistPaths(
+        opts && typeof opts === 'object'
+          ? (opts as { defaultPath?: string; scope?: WorkspaceFilelistScope })
+          : undefined,
+      ),
+  });
+  ctx.command.registerCommand({
+    id: 'workbench.importFilelists',
+    title: 'Workbench: Import Project Filelist(s)',
+    category: 'Workbench',
+    keybinding: 'Ctrl+Shift+I',
+    handler: () => promptImportFilelists('project'),
+  });
+  ctx.command.registerCommand({
+    id: 'workbench.resetLayout',
+    title: 'Workbench: Reset Default Layout',
+    category: 'Workbench',
+    handler: () => resetDefaultLayout(),
+  });
+
   // ---------------- Dropdown Menu Renderer ----------------
   const showDropdownMenu = (anchor: HTMLElement, entries: ReadonlyArray<MenuEntry>): void => {
     const menu = document.createElement('div');
@@ -644,6 +817,7 @@ async function main(): Promise<void> {
       return [
         { label: 'Open Folder…', shortcut: 'Ctrl+Shift+O', action: () => promptOpenFolder() },
         { label: 'Open File…', shortcut: 'Ctrl+O', action: () => promptOpenFile() },
+        { label: 'Import Filelist(s)…', shortcut: 'Ctrl+Shift+I', action: () => promptImportFilelists('project') },
         { label: 'Quick Open File…', shortcut: 'Ctrl+P', action: () => openQuickPicker('files') },
         { separator: true },
         {
@@ -762,7 +936,9 @@ async function main(): Promise<void> {
             !c.id.startsWith('ai.'),
         );
       return [
-        { label: 'Inspect Project & Targets', action: () => focusOrOpenPanel('vp-workspace-project') },
+        { label: 'Import Filelist(s)…', shortcut: 'Ctrl+Shift+I', action: () => promptImportFilelists('project') },
+        { label: 'Inspect Project & Filelists', action: () => focusOrOpenPanel('vp-workspace-project') },
+        { separator: true },
         {
           label: 'Refresh Analysis & Findings',
           action: async () => {
@@ -869,6 +1045,9 @@ async function main(): Promise<void> {
 
     addToolBtn(leftGroup, ICONS.folderOpen, 'Open Folder', 'Open RTL Workspace Folder (Ctrl+Shift+O)', promptOpenFolder);
     addToolBtn(leftGroup, ICONS.fileOpen, 'Open File', 'Open HDL File or Filelist (Ctrl+O)', promptOpenFile);
+    addToolBtn(leftGroup, ICONS.filelist, 'Import .f', 'Import One or Multiple Project Filelists (Ctrl+Shift+I)', () =>
+      promptImportFilelists('project'),
+    );
     addToolBtn(leftGroup, ICONS.save, 'Save', 'Save Active Document (Ctrl+S)', async () => {
       const saved = await ctx.command.executeCommand('editor.save');
       updateStatusBar();
@@ -877,6 +1056,9 @@ async function main(): Promise<void> {
     addSep(leftGroup);
     addToolBtn(leftGroup, ICONS.search, 'Search', 'Search in Files (Ctrl+Shift+F)', () =>
       focusOrOpenPanel('vp-search-panel'),
+    );
+    addToolBtn(leftGroup, ICONS.vcs, 'VCS', 'Open Source Control — SVN / Git (Ctrl+Alt+C)', () =>
+      focusOrOpenPanel('vp-vcs-panel'),
     );
     addToolBtn(leftGroup, ICONS.findings, 'Findings', 'Open Diagnostics & RCA Findings', () =>
       focusOrOpenPanel('vp-chipinsight-findings'),
@@ -984,6 +1166,7 @@ async function main(): Promise<void> {
     updateStatusBar();
   });
   projectStatusEl?.addEventListener('click', () => void promptOpenFolder());
+  vcsStatusEl?.addEventListener('click', () => focusOrOpenPanel('vp-vcs-panel'));
   findingsStatusEl?.addEventListener('click', () => focusOrOpenPanel('vp-chipinsight-findings'));
   themeStatusEl?.addEventListener('click', (ev) => {
     ev.stopPropagation();
@@ -1022,12 +1205,18 @@ async function main(): Promise<void> {
     browseFileBtn.innerHTML = `${ICONS.fileOpen}<span>Open HDL File…</span>`;
     browseFileBtn.addEventListener('click', () => void promptOpenFile());
 
+    const importFilelistBtn = document.createElement('button');
+    importFilelistBtn.type = 'button';
+    importFilelistBtn.className = 'vp-btn';
+    importFilelistBtn.innerHTML = `${ICONS.filelist}<span>Import Filelist(s)…</span>`;
+    importFilelistBtn.addEventListener('click', () => void promptImportFilelists('project'));
+
     const shortcutsBtn = document.createElement('button');
     shortcutsBtn.type = 'button';
     shortcutsBtn.className = 'vp-btn';
     shortcutsBtn.innerHTML = `${ICONS.help}<span>Shortcuts (F1)</span>`;
     shortcutsBtn.addEventListener('click', openHelpModal);
-    quickRow.append(browseFolderBtn, browseFileBtn, shortcutsBtn);
+    quickRow.append(browseFolderBtn, browseFileBtn, importFilelistBtn, shortcutsBtn);
     hero.append(h, sub, quickRow);
 
     // Direct path bar for power users & automated smoke scripts.
@@ -1147,6 +1336,20 @@ async function main(): Promise<void> {
   ctx.on('editor/bufferDirty', () => {
     updateStatusBar();
   });
+  ctx.on('vcs/statusChanged', (ev) => {
+    if (!vcsStatusEl) return;
+    if (ev.backend === 'none') {
+      vcsStatusEl.textContent = 'VCS: —';
+      vcsStatusEl.title = 'No Git or Subversion repository detected';
+      return;
+    }
+    const tag = ev.backend.toUpperCase();
+    const loc = ev.branch ? ` ${ev.branch}` : '';
+    const rev = ev.revision ? ` @ ${ev.revision}` : '';
+    const ch = ev.changeCount > 0 ? ` (${ev.changeCount})` : '';
+    vcsStatusEl.textContent = `${tag}:${loc}${rev}${ch}`;
+    vcsStatusEl.title = `${tag} working tree: ${ev.workingTree ?? ''} (${ev.changeCount} change(s), ${ev.conflictCount} conflict(s))`;
+  });
 
   // Global IDE keyboard shortcuts (matching VEdit USER_GUIDE.md).
   window.addEventListener('keydown', (ev) => {
@@ -1175,6 +1378,16 @@ async function main(): Promise<void> {
     if (mod && ev.shiftKey && ev.key.toLowerCase() === 'o') {
       ev.preventDefault();
       void promptOpenFolder();
+      return;
+    }
+    if (mod && ev.shiftKey && ev.key.toLowerCase() === 'i') {
+      ev.preventDefault();
+      void promptImportFilelists('project');
+      return;
+    }
+    if (mod && ev.altKey && ev.key.toLowerCase() === 'c') {
+      ev.preventDefault();
+      focusOrOpenPanel('vp-vcs-panel');
       return;
     }
     if (mod && !ev.shiftKey && ev.key.toLowerCase() === 'o') {

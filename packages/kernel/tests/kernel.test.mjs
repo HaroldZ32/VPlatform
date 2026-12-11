@@ -583,3 +583,33 @@ test('extractCordisPluginExport accepts both function exports and Cordis { name,
     /does not export a Cordis plugin function or \{ apply \} object/,
   );
 });
+
+test('ContextMenuKernelService manages menu lifecycle, headers, submenus, and disposal', async () => {
+  const transport = new InMemoryHostTransport();
+  const kernel = await createWorkbenchKernel({ transport });
+  try {
+    assert.equal(kernel.contextMenu.isOpen(), false);
+    assert.deepEqual(kernel.contextMenu.getLastItems(), []);
+
+    const items = [
+      { sectionHeader: 'Project' },
+      { label: 'Open File', shortcut: 'Enter', action: () => {} },
+      { separator: true },
+      {
+        label: 'Insert HDL Snippet',
+        submenu: [{ label: 'always_ff', action: () => {} }],
+      },
+      { label: 'Delete', danger: true, disabled: true, tooltip: 'Read-only' },
+    ];
+
+    kernel.contextMenu.show({ x: 120, y: 80 }, items);
+    assert.equal(kernel.contextMenu.isOpen(), true);
+    assert.equal(kernel.contextMenu.getLastItems().length, 5);
+    assert.equal(kernel.contextMenu.getLastItems()[3].submenu?.length, 1);
+
+    kernel.contextMenu.hide();
+    assert.equal(kernel.contextMenu.isOpen(), false);
+  } finally {
+    await kernel.fiber.dispose();
+  }
+});

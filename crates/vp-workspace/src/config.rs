@@ -292,8 +292,86 @@ fn has_direct_filelist(dir: &Path) -> bool {
     };
     entries.flatten().any(|e| {
         let p = e.path();
-        p.is_file() && p.extension().is_some_and(|ext| ext == "f")
+        p.is_file()
+            && p.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("f"))
     })
+}
+
+/// Converts `path` to a portable workspace-relative path if inside `root_dir`,
+/// otherwise returns its normalized absolute path string.
+#[must_use]
+pub fn display_or_relative_path(root_dir: &Path, path: &Path) -> String {
+    let canon_root = std::fs::canonicalize(root_dir).unwrap_or_else(|_| normalize_path(root_dir));
+    let canon_path = std::fs::canonicalize(path).unwrap_or_else(|_| normalize_path(path));
+    if let Ok(rel) = canon_path.strip_prefix(&canon_root) {
+        let s = rel.to_string_lossy().replace('\\', "/");
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    canon_path.to_string_lossy().replace('\\', "/")
+}
+
+/// Atomically updates `[project].filelists` or `[targets.<name>].filelists` in `<root_dir>/vplatform.toml`,
+/// preserving all other sections and keys.
+pub fn persist_filelists_to_toml(
+    root_dir: &Path,
+    target_name: Option<&str>,
+    filelists: &[String],
+) -> Result<PathBuf, String> {
+    let cfg_path = root_dir.join(PROJECT_CONFIG_FILE);
+    let mut doc: toml::Table = if cfg_path.exists() {
+        let raw = std::fs::read_to_string(&cfg_path)
+            .map_err(|e| format!("failed to read '{}': {e}", cfg_path.display()))?;
+        toml::from_str::<toml::Table>(&raw)
+            .map_err(|e| format!("failed to parse '{}': {e}", cfg_path.display()))?
+    } else {
+        toml::Table::new()
+    };
+
+    let arr = toml::Value::Array(
+        filelists
+            .iter()
+            .map(|p| toml::Value::String(p.clone()))
+            .collect(),
+    );
+
+    if let Some(target) = target_name {
+        let targets_val = doc
+            .entry("targets".to_string())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        let targets_tbl = targets_val
+            .as_table_mut()
+            .ok_or_else(|| "invalid [targets] section in vplatform.toml".to_string())?;
+        let target_val = targets_tbl
+            .entry(target.to_string())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        let target_tbl = target_val
+            .as_table_mut()
+            .ok_or_else(|| format!("invalid [targets.{target}] section in vplatform.toml"))?;
+        target_tbl.insert("filelists".to_string(), arr);
+    } else {
+        let project_val = doc
+            .entry("project".to_string())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        let project_tbl = project_val
+            .as_table_mut()
+            .ok_or_else(|| "invalid [project] section in vplatform.toml".to_string())?;
+        project_tbl.insert("filelists".to_string(), arr);
+    }
+
+    let serialized = toml::to_string_pretty(&doc)
+        .map_err(|e| format!("failed to serialize vplatform.toml: {e}"))?;
+    let tmp_path = root_dir.join(format!(".vplatform.toml.tmp-{}", std::process::id()));
+    std::fs::write(&tmp_path, serialized.as_bytes())
+        .map_err(|e| format!("failed to write '{}': {e}", tmp_path.display()))?;
+    if let Err(err) = std::fs::rename(&tmp_path, &cfg_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("failed to commit '{}': {err}", cfg_path.display()));
+    }
+    Ok(cfg_path)
 }
 
 /// Loads user (`$XDG_CONFIG_HOME/vplatform/vplatform.toml`) and project (`<root>/vplatform.toml`)

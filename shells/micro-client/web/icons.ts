@@ -34,4 +34,6 @@ export const ICONS = {
   refresh: svg('<path d="M20 11a8 8 0 1 0 2 5.3"/><path d="M20 4v7h-7"/>'),
   layout: svg('<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/><path d="M9 14h12"/>'),
   ai: svg('<path d="M12 3 9.5 9.5 3 12l6.5 2.5L12 21l2.5-6.5L21 12l-6.5-2.5z"/>'),
+  filelist: svg('<path d="M4 6h10"/><path d="M4 11h10"/><path d="M4 16h7"/><path d="M17 11v8"/><path d="M13 15h8"/>'),
+  vcs: svg('<circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><path d="M6 8.5v7"/><path d="M18 8.5c0 4-6 3.5-12 7"/>'),
 } as const;

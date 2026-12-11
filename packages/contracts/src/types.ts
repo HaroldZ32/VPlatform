@@ -103,6 +103,8 @@ export interface TargetSnapshot {
   readonly topModule?: string;
   readonly paramOverrides: Record<string, string>;
   readonly filelists: string[];
+  readonly projectFilelists?: string[];
+  readonly targetFilelists?: string[];
   readonly sourceFiles: string[];
   readonly externalFiles: string[];
   readonly includeDirs: string[];
@@ -147,7 +149,23 @@ export interface WorkspaceFileNode {
   readonly path: string;
   readonly isDir: boolean;
   readonly inFilelist: boolean;
+  readonly hasChildren?: boolean;
   readonly children?: WorkspaceFileNode[];
+}
+
+export interface WorkspaceDirListing {
+  readonly dir: string;
+  readonly entries: WorkspaceFileNode[];
+}
+
+export type WorkspaceFilelistScope = 'project' | 'target';
+
+export interface WorkspaceFilelistMutationResult {
+  readonly snapshot: TargetSnapshot;
+  readonly targets: WorkspaceTargetSummary[];
+  readonly persisted: boolean;
+  readonly added?: string[];
+  readonly note?: string;
 }
 
 export interface WorkspaceFilesListing {
@@ -231,6 +249,19 @@ export interface WorkspaceService {
   reload(): Promise<TargetSnapshot>;
   updateVariables(vars: Record<string, string>): Promise<TargetSnapshot>;
   listFiles(maxDepth?: number): Promise<WorkspaceFilesListing>;
+  listDir?(dirPath?: string): Promise<WorkspaceDirListing>;
+  importFilelists?(
+    paths: ReadonlyArray<string>,
+    options?: { scope?: WorkspaceFilelistScope; persist?: boolean },
+  ): Promise<WorkspaceFilelistMutationResult>;
+  removeFilelist?(
+    path: string,
+    options?: { scope?: WorkspaceFilelistScope; persist?: boolean },
+  ): Promise<WorkspaceFilelistMutationResult>;
+  setFilelists?(
+    paths: ReadonlyArray<string>,
+    options?: { scope?: WorkspaceFilelistScope; persist?: boolean },
+  ): Promise<WorkspaceFilelistMutationResult>;
   checkHotReload(): Promise<WorkspaceHotReloadResult>;
   getWatchedAssets(): Promise<WatchedAssetStatus[]>;
   registerToolchainStatusProvider(
@@ -723,6 +754,37 @@ export interface CommandService {
   registerCommand(cmd: CommandRegistration): Dispose;
   executeCommand<T = unknown>(id: string, ...args: unknown[]): Promise<T>;
   listCommands(): ReadonlyArray<Omit<CommandRegistration, 'handler'>>;
+}
+
+export interface ContextMenuItem {
+  readonly id?: string;
+  readonly label?: string;
+  readonly shortcut?: string;
+  readonly tooltip?: string;
+  readonly checked?: boolean;
+  readonly disabled?: boolean;
+  readonly danger?: boolean;
+  readonly separator?: boolean;
+  readonly sectionHeader?: string;
+  readonly submenu?: ReadonlyArray<ContextMenuItem>;
+  readonly action?: () => void | Promise<void>;
+}
+
+export interface ContextMenuService {
+  show(pos: { readonly x: number; readonly y: number }, items: ReadonlyArray<ContextMenuItem>): void;
+  hide(): void;
+  isOpen(): boolean;
+  getLastItems?(): ReadonlyArray<ContextMenuItem>;
+}
+
+export interface VcsStatusSummaryEvent {
+  readonly backend: 'none' | 'git' | 'svn';
+  readonly workingTree: string | null;
+  readonly branch: string | null;
+  readonly revision?: string | null;
+  readonly changeCount: number;
+  readonly conflictCount: number;
+  readonly changedPaths?: ReadonlyMap<string, string> | Record<string, string>;
 }
 
 export interface PanelSpec {

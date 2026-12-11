@@ -355,6 +355,60 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
         onRefresh: () => {
           void refreshAll();
         },
+        onRowContextMenu: (pos, item) => {
+          const menu = ctx.get('contextMenu');
+          if (!menu) return;
+          const copyText = (txt: string) => {
+            if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+              void navigator.clipboard.writeText(txt).catch(() => {});
+            }
+          };
+          const loc = `${item.span.file}:${item.span.start_line}:${item.span.start_col}`;
+          menu.show(pos, [
+            {
+              label: 'Jump to Source',
+              action: () => void jumpToFinding(item, false),
+            },
+            {
+              label: 'Jump to Upstream Source',
+              action: () => void jumpToFinding(item, true),
+            },
+            {
+              label: 'Inspect Logic Cone (Schematic)',
+              action: () => void ctx.get('schematic')?.openConeForDiagnostic(item.providerId, item.id),
+            },
+            { separator: true },
+            {
+              label: item.waived_by ? `Already Waived (${item.waived_by})` : 'Quick Waive Finding…',
+              disabled: Boolean(item.waived_by),
+              tooltip: item.waived_by
+                ? `Waived by ${item.waived_by}`
+                : 'Create an object-level waiver for this diagnostic',
+              action: () => {
+                quickWaiveTarget = item;
+                rerenderFindings();
+              },
+            },
+            { separator: true },
+            {
+              label: `Filter by Rule '${item.rule_id}'`,
+              action: () => void applyFilter({ ruleId: item.rule_id }),
+            },
+            {
+              label: `Filter by Hierarchy '${item.hier_path}'`,
+              action: () => void applyFilter({ hierPrefix: item.hier_path }),
+            },
+            { separator: true },
+            {
+              label: 'Copy Diagnostic Message',
+              action: () => copyText(`[${item.rule_id}] ${item.message} (${loc})`),
+            },
+            {
+              label: 'Copy Location',
+              action: () => copyText(loc),
+            },
+          ]);
+        },
       },
     );
   };
@@ -388,6 +442,48 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
         onRefresh: () => {
           void refreshAll();
         },
+        onNodeContextMenu: (pos, node) => {
+          const menu = ctx.get('contextMenu');
+          if (!menu) return;
+          const copyText = (txt: string) => {
+            if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+              void navigator.clipboard.writeText(txt).catch(() => {});
+            }
+          };
+          menu.show(pos, [
+            {
+              label: 'Filter Findings to Instance',
+              action: () => void selectHierarchyNode(node.hierPath, node.module, true),
+            },
+            {
+              label: 'Open Module Block Schematic',
+              action: () => void ctx.get('schematic')?.openModuleBlock(node.module),
+            },
+            {
+              label: 'Open Module Source File',
+              disabled: !node.file,
+              tooltip: node.file ? node.file : 'No source file recorded for this module',
+              action: () => {
+                if (node.file) {
+                  void ctx.command.executeCommand('editor.openFile', node.file).catch(() => {});
+                }
+              },
+            },
+            { separator: true },
+            {
+              label: 'Copy Hierarchy Path',
+              action: () => copyText(node.hierPath),
+            },
+            {
+              label: 'Clear Hierarchy Filter (Show All)',
+              action: () => {
+                activeHierPath = undefined;
+                void applyFilter({ hierPrefix: '' });
+                rerenderHierarchy();
+              },
+            },
+          ]);
+        },
       },
     );
   };
@@ -418,6 +514,30 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
         },
         onPromoteWaivers: (prefix, outputPath) => {
           void promoteWaivers(prefix, outputPath, selectedWaiverProviderId);
+        },
+        onWaiverContextMenu: (pos, waiver) => {
+          const menu = ctx.get('contextMenu');
+          if (!menu) return;
+          menu.show(pos, [
+            {
+              label: 'Copy Waiver ID',
+              action: () => {
+                if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+                  void navigator.clipboard.writeText(waiver.id).catch(() => {});
+                }
+              },
+            },
+            {
+              label: 'Filter Findings by Rule',
+              action: () => void applyFilter({ ruleId: waiver.rule_id }),
+            },
+            { separator: true },
+            {
+              label: 'Remove Waiver',
+              danger: true,
+              action: () => void removeWaiver(waiver.id, selectedWaiverProviderId),
+            },
+          ]);
         },
         onRefreshAudit: () => {
           void refreshWaivers().then(() => rerenderWaivers());
