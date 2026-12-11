@@ -118,6 +118,50 @@ export interface RawFormalJobSnapshot {
 const VHDL_EXT_RE = /\.(vhd|vhdl)$/i;
 const VCILM_EXT_RE = /\.vcilm$/i;
 const LIB_TEXT_EXT_RE = /\.lib$/i;
+const READONLY_CACHE_ERR_RE =
+  /permission denied|read-only file system|os error 13|os error 30|\beacces\b|\berofs\b/i;
+
+/**
+ * Computes a deterministic 64-bit hex fingerprint (dual FNV-1a 32-bit lanes) for a string
+ * using pure JS with zero Node.js crypto dependencies.
+ */
+function deterministicPathHash(input: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < input.length; i += 1) {
+    const code = input.charCodeAt(i);
+    h1 ^= code;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= code + i;
+    h2 = Math.imul(h2, 0x01000193);
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+/**
+ * Returns `true` when a `vericore/workspace/buildIndex` failure indicates that the default
+ * `<root_dir>/.vericore/cache` directory is not writable (e.g. read-only NFS release baseline).
+ */
+export function isReadOnlyCacheError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return READONLY_CACHE_ERR_RE.test(msg);
+}
+
+/**
+ * Computes a user-private fallback cache directory strictly inside the `0700` daemon socket
+ * directory (e.g. `/tmp/vplatform-<uid>/vericore-cache/<hash>`) so read-only workspaces index
+ * cleanly without polluting or colliding across users on shared servers.
+ */
+export function computeFallbackCacheDir(
+  rootDir: string,
+  socketPath?: string,
+): string | undefined {
+  if (!socketPath) return undefined;
+  const lastSlash = socketPath.lastIndexOf('/');
+  if (lastSlash <= 0) return undefined;
+  const socketDir = socketPath.slice(0, lastSlash);
+  return `${socketDir}/vericore-cache/${deterministicPathHash(rootDir)}`;
+}
 
 /**
  * `vericore-formal` writes counterexample VCDs with `$timescale 1ns` and `#(cycle * 10)`
@@ -230,8 +274,13 @@ export function buildConfigureParams(snapshot: TargetSnapshot): Record<string, u
     }
   }
 
+  const normalizedRoot = snapshot.rootDir.replace(/\/+$/, '') || '/';
+  const defaultCacheDir =
+    normalizedRoot === '/' ? '/.vericore/cache' : `${normalizedRoot}/.vericore/cache`;
+
   const params: Record<string, unknown> = {
     root_dir: snapshot.rootDir,
+    cache_dir: defaultCacheDir,
     source_files: sourceFiles,
     vhdl_files: vhdlFiles,
     include_dirs: snapshot.includeDirs,
