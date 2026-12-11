@@ -160,28 +160,26 @@ export class RemoteSshTunnelTransport {
       env: this.env,
     });
     this.#child = child;
-    child.stdout.on('data', (chunk) => this.#onStdoutData(chunk));
+    child.stdout.on('data', (chunk) => {
+      if (this.#child === child) this.#onStdoutData(chunk);
+    });
+    child.once('spawn', () => this.#publish('host/transport.connected', {}));
     child.on('error', (err) => {
       this.#lastError = err;
-      if (this.#child === child) {
-        this.#child = null;
-      }
-      for (const [, waiter] of this.#pending) {
-        waiter.reject(new Error(`Remote host spawn failed: ${err.message}`));
-      }
-      this.#pending.clear();
       for (const fn of this.#errorHandlers) {
         fn(err);
       }
     });
-    child.on('exit', (code, signal) => {
-      if (this.#child === child) {
-        this.#child = null;
-      }
-      for (const [, waiter] of this.#pending) {
-        waiter.reject(new Error(`Remote host exited (code=${code}, signal=${signal})`));
-      }
+    child.once('close', (code, signal) => {
+      if (this.#child !== child) return;
+      const error = this.#lastError
+        ? new Error(`Remote host spawn failed: ${this.#lastError.message}`)
+        : new Error(`Remote host exited (code=${code}, signal=${signal})`);
+      this.#child = null;
+      this.#rxBuf = Buffer.alloc(0);
+      for (const waiter of this.#pending.values()) waiter.reject(error);
       this.#pending.clear();
+      this.#publish('host/transport.closed', { reason: error.message });
     });
   }
 
@@ -247,16 +245,17 @@ export class RemoteSshTunnelTransport {
   async shutdown() {
     const child = this.#child;
     if (!child) return;
-    const exitPromise = new Promise((resolve) => {
-      child.once('exit', () => resolve());
-      child.once('error', () => resolve());
-    });
+    const closed = new Promise((resolve) => child.once('close', resolve));
     try {
       child.stdin.end();
     } catch {
       // Pipe already closed.
     }
-    await exitPromise;
+    await closed;
+  }
+
+  #publish(method, params) {
+    for (const handler of this.#notifHandlers.get(method) ?? []) handler(params);
   }
 
   #writeControl(obj) {
@@ -328,12 +327,7 @@ export class RemoteSshTunnelTransport {
             }
           }
         } else if (msg.method) {
-          const handlers = this.#notifHandlers.get(msg.method);
-          if (handlers) {
-            for (const fn of handlers) {
-              fn(msg.params);
-            }
-          }
+          this.#publish(msg.method, msg.params);
         }
       }
     }

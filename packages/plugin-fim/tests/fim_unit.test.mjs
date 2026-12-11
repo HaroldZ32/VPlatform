@@ -8,6 +8,7 @@ test('FimPlugin defaults off, cancels stale generations on concurrent typing, ac
   const commands = new Map();
   let docText = 'assign y\nendmodule\n';
   const pendingResolvers = [];
+  let version = 1;
 
   class MockTransport extends Service {
     constructor(ctx) {
@@ -69,8 +70,12 @@ test('FimPlugin defaults off, cancels stale generations on concurrent typing, ac
     getDocumentText() {
       return docText;
     }
+    getDocumentState() {
+      return { documentId: 1, version };
+    }
     updateBuffer(_uri, next) {
       docText = next;
+      version += 1;
       this.ctx[Context.root].emit('editor/bufferDirty', {
         uri: 'file:///proj/alu.sv',
         languageId: 'systemverilog',
@@ -90,6 +95,8 @@ test('FimPlugin defaults off, cancels stale generations on concurrent typing, ac
   // Default state is disabled.
   let state = await root.command.executeCommand('fim.getState');
   assert.equal(state.status.enabled, false);
+  assert.equal((await root.command.executeCommand('fim.complete', 'a', 'b')).ok, false);
+  assert.equal(pendingResolvers.length, 0);
 
   await root.command.executeCommand('fim.configure', {
     enabled: true,

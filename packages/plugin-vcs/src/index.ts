@@ -82,11 +82,14 @@ interface VcsPanelScaffold {
   readonly root: HTMLElement;
   readonly headerEl: HTMLElement;
   readonly commitInput: HTMLInputElement;
+  readonly commitButton: HTMLButtonElement;
+  readonly errorEl: HTMLElement;
   readonly confirmSlot: HTMLElement;
   readonly changesList: HTMLElement;
   readonly diffPre: HTMLElement;
   onRefresh: () => void;
-  onCommit: (msg: string) => void;
+  onCommit: () => void;
+  onDraftChange: (msg: string) => void;
   onStage: (path: string) => void;
   onDiff: (path: string) => void;
   onDiscard: (path: string) => void;
@@ -102,6 +105,7 @@ function ensureVcsScaffold(
     VcsPanelScaffold,
     | 'onRefresh'
     | 'onCommit'
+    | 'onDraftChange'
     | 'onStage'
     | 'onDiff'
     | 'onDiscard'
@@ -126,13 +130,19 @@ function ensureVcsScaffold(
   refreshBtn.textContent = 'Refresh';
   top.append(headerEl, refreshBtn);
 
-  const commitBar = document.createElement('div');
+  const commitBar = document.createElement('form');
   commitBar.className = 'vp-vcs-commit';
   const commitInput = document.createElement('input');
   commitInput.placeholder = 'Commit message';
-  const commitBtn = document.createElement('button');
-  commitBtn.textContent = 'Commit';
-  commitBar.append(commitInput, commitBtn);
+  commitInput.setAttribute('aria-label', 'Commit message');
+  const commitButton = document.createElement('button');
+  commitButton.type = 'submit';
+  commitButton.textContent = 'Commit';
+  commitBar.append(commitInput, commitButton);
+  const errorEl = document.createElement('div');
+  errorEl.className = 'vp-vcs-error';
+  errorEl.setAttribute('role', 'alert');
+  errorEl.hidden = true;
 
   const confirmSlot = document.createElement('div');
   confirmSlot.className = 'vp-vcs-confirm';
@@ -143,13 +153,15 @@ function ensureVcsScaffold(
   const diffPre = document.createElement('pre');
   diffPre.className = 'vp-vcs-diff';
 
-  root.append(top, commitBar, confirmSlot, changesList, diffPre);
+  root.append(top, commitBar, errorEl, confirmSlot, changesList, diffPre);
   container.append(root);
 
   const scaffold: VcsPanelScaffold = {
     root,
     headerEl,
     commitInput,
+    commitButton,
+    errorEl,
     confirmSlot,
     changesList,
     diffPre,
@@ -157,12 +169,10 @@ function ensureVcsScaffold(
   };
 
   refreshBtn.addEventListener('click', () => scaffold.onRefresh());
-  commitBtn.addEventListener('click', () => {
-    const msg = commitInput.value.trim();
-    if (msg) {
-      scaffold.onCommit(msg);
-      commitInput.value = '';
-    }
+  commitInput.addEventListener('input', () => scaffold.onDraftChange(commitInput.value));
+  commitBar.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    scaffold.onCommit();
   });
 
   vcsScaffolds.set(container, scaffold);
@@ -178,6 +188,9 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
   let latestDiff: VcsDiffResponse | undefined;
   let latestLog: VcsLogResponse | undefined;
   let pendingConfirm: { params: VcsWriteParams; prompt: string } | undefined;
+  let commitDraft = '';
+  let commitPending = false;
+  let panelError = '';
   let container: HTMLElement | undefined;
   let disposed = false;
 
@@ -241,9 +254,50 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
       return res;
     }
     pendingConfirm = undefined;
-    latestDiff = undefined;
-    await fetchStatus(params.root).catch(() => {});
+    if (res.outcome?.success) {
+      latestDiff = undefined;
+      await fetchStatus(params.root).catch(reportError);
+    }
+    rerender();
     return res;
+  };
+
+  const reportError = (err: unknown): void => {
+    panelError = err instanceof Error ? err.message : String(err);
+    rerender();
+  };
+
+  const runPanelAction = async (action: () => Promise<unknown>): Promise<void> => {
+    panelError = '';
+    rerender();
+    try {
+      await action();
+    } catch (err) {
+      reportError(err);
+    }
+  };
+
+  const writeFromPanel = async (params: VcsWriteParams): Promise<boolean> => {
+    const result = await executeWrite(params);
+    if (result.requires_confirmation) return false;
+    if (!result.outcome?.success) {
+      reportError(result.outcome?.stderr.trim() || result.outcome?.stdout.trim() || 'VCS operation failed.');
+      return false;
+    }
+    return true;
+  };
+
+  const commitFromPanel = async (params: VcsWriteParams): Promise<void> => {
+    if (commitPending || !params.message) return;
+    const submittedDraft = commitDraft;
+    commitPending = true;
+    await runPanelAction(async () => {
+      if (await writeFromPanel(params) && commitDraft === submittedDraft && commitDraft.trim() === params.message) {
+        commitDraft = '';
+      }
+    });
+    commitPending = false;
+    rerender();
   };
 
   const rerender = (): void => {
@@ -251,33 +305,47 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
     const backend = latestStatus?.backend ?? 'none';
     const s = ensureVcsScaffold(container, {
       onRefresh: () => {
-        void fetchStatus().catch(() => {});
+        void runPanelAction(() => fetchStatus());
       },
-      onCommit: (msg) => {
+      onDraftChange: (message) => {
+        commitDraft = message;
+        s.commitButton.disabled = commitPending || !commitDraft.trim();
+      },
+      onCommit: () => {
         const op = backend === 'svn' ? 'svn_commit' : 'git_commit';
-        void executeWrite({ op, message: msg }).catch(() => {});
+        void commitFromPanel({ op, message: commitDraft.trim() });
       },
       onStage: (filePath) => {
         const op = backend === 'svn' ? 'svn_add' : 'git_stage';
-        void executeWrite({ op, paths: [filePath] }).catch(() => {});
+        void runPanelAction(() => writeFromPanel({ op, paths: [filePath] }));
       },
       onDiff: (filePath) => {
-        void fetchDiff(filePath).catch(() => {});
+        void runPanelAction(() => fetchDiff(filePath));
       },
       onDiscard: (filePath) => {
         const op = backend === 'svn' ? 'svn_revert' : 'git_discard';
-        void executeWrite({ op, paths: [filePath], confirmed: false }).catch(() => {});
+        void runPanelAction(() => writeFromPanel({ op, paths: [filePath], confirmed: false }));
       },
       onConfirmPending: () => {
         if (!pendingConfirm) return;
         const confirmedParams: VcsWriteParams = { ...pendingConfirm.params, confirmed: true };
-        void executeWrite(confirmedParams).catch(() => {});
+        if (confirmedParams.op === 'git_commit' || confirmedParams.op === 'svn_commit') {
+          void commitFromPanel(confirmedParams);
+        } else {
+          void runPanelAction(() => writeFromPanel(confirmedParams));
+        }
       },
       onCancelPending: () => {
         pendingConfirm = undefined;
         rerender();
       },
     });
+
+    if (s.commitInput.value !== commitDraft) s.commitInput.value = commitDraft;
+    s.commitButton.disabled = commitPending || !commitDraft.trim();
+    s.commitButton.textContent = commitPending ? 'Committing…' : 'Commit';
+    s.errorEl.textContent = panelError;
+    s.errorEl.hidden = !panelError;
 
     if (!latestStatus || latestStatus.backend === 'none') {
       s.headerEl.textContent = latestStatus?.note ?? 'No Git or SVN repository detected.';

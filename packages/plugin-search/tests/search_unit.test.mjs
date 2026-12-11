@@ -50,6 +50,9 @@ test('SearchPlugin queries host/search, jumps with 1-based UTF-8 byte span, prev
       if (method === 'host/search.replace') {
         return {
           dry_run: Boolean(params.dry_run),
+          preview_id: params.dry_run ? 'preview-1' : null,
+          retry_preview_id: null,
+          results: params.dry_run ? [] : [{ status: 'modified', path: '/proj/alu.sv', replacements: 1 }],
           files_modified: params.dry_run ? 0 : 1,
           total_replacements: 1,
           previews: [
@@ -128,6 +131,12 @@ test('SearchPlugin queries host/search, jumps with 1-based UTF-8 byte span, prev
     constructor(ctx) {
       super(ctx, 'editor');
     }
+    async withExternalWrites(paths, write) {
+      assert.deepEqual(paths, ['/proj/alu.sv']);
+      const { value, modifiedPaths } = await write();
+      assert.deepEqual(modifiedPaths, paths);
+      return value;
+    }
     async openSpan(span) {
       openedSpans.push(span);
     }
@@ -156,6 +165,11 @@ test('SearchPlugin queries host/search, jumps with 1-based UTF-8 byte span, prev
   });
   assert.equal(dry.files_modified, 0);
   assert.equal(dry.total_replacements, 1);
+  const applied = await root.command.executeCommand('search.replace', {
+    query: 'sig_a', replacement: 'sig_b', dry_run: false, preview_id: dry.preview_id,
+  });
+  assert.equal(applied.files_modified, 1);
+  assert.equal(rpcCalls.at(-1).params.preview_id, 'preview-1');
 
   await fiber.dispose();
   assert.equal(panels.size, 0);

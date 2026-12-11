@@ -12,6 +12,7 @@ import FimPlugin from '@vplatform/plugin-fim';
 import SchematicPlugin from '@vplatform/plugin-schematic';
 import SearchPlugin from '@vplatform/plugin-search';
 import TerminalPlugin from '@vplatform/plugin-terminal';
+import { createXtermAdapter } from '@vplatform/plugin-terminal/xterm';
 import VcsPlugin from '@vplatform/plugin-vcs';
 import VEditEditorService from '@vplatform/plugin-vedit';
 import WaveformPlugin from '@vplatform/plugin-waveform';
@@ -29,6 +30,8 @@ import {
 interface PreloadBridge extends HostTransport {
   vncCrispDefault?: boolean;
   initialWorkspace?: string;
+  readonly isConnected?: boolean;
+  readonly connectionError?: string;
   openFolderDialog?: () => Promise<string | null>;
   openFileDialog?: () => Promise<string | null>;
 }
@@ -36,6 +39,7 @@ interface PreloadBridge extends HostTransport {
 declare global {
   interface Window {
     vplatformBridge?: PreloadBridge;
+    vplatformPluginAssetUrl?: (record: DiscoveredPluginRecord) => string;
   }
 }
 
@@ -91,6 +95,7 @@ async function main(): Promise<void> {
     transport: bridge,
     container: rootEl,
     vncCrisp: initialCrisp,
+    pluginAssetUrl: window.vplatformPluginAssetUrl,
   });
 
   // Mount in spatial order so VEdit establishes the center stage, then left/bottom dock cleanly around it.
@@ -99,21 +104,21 @@ async function main(): Promise<void> {
   await ctx.use(ChipInsightPlugin);
   await ctx.use(SearchPlugin, { openPanelOnStart: true });
   await ctx.use(VcsPlugin, { openPanelOnStart: true });
-  await ctx.use(TerminalPlugin, { openPanelOnStart: true });
+  await ctx.use(TerminalPlugin, { openPanelOnStart: true, xtermAdapter: createXtermAdapter() });
   await ctx.use(SchematicPlugin);
   await ctx.use(WaveformPlugin);
   await ctx.use(AiFixerPlugin);
   await ctx.use(FimPlugin);
 
   let toastTimer: ReturnType<typeof setTimeout> | undefined;
-  const showToast = (message: string, durationMs = 4000): void => {
+  const showToast = (message: string, durationMs = 4000, kind: 'info' | 'error' = 'info'): void => {
     if (!toastEl) return;
+    toastEl.classList.toggle('vp-status-toast-error', kind === 'error');
     toastEl.textContent = message;
     if (toastTimer) clearTimeout(toastTimer);
     toastTimer = setTimeout(() => {
-      if (toastEl.textContent === message) {
-        toastEl.textContent = '';
-      }
+      toastEl.textContent = '';
+      toastEl.classList.remove('vp-status-toast-error');
     }, durationMs);
   };
 
@@ -144,6 +149,31 @@ async function main(): Promise<void> {
   let cachedToolchains: ToolchainStatusItem[] = [];
   let renderWelcomeState: (() => void) | undefined;
   let targetSelectEl: HTMLSelectElement | undefined;
+  let switchingTarget = false;
+
+  const refreshPluginStatus = (): void => {
+    if (pluginsEl) {
+      const statuses = ctx.pluginLoader.listStatuses();
+      const activeCount = statuses.filter((s) => s.state === 'active').length;
+      const degradedCount = statuses.filter((s) => s.state === 'degraded').length;
+      pluginsEl.textContent = `Plugins: ${statuses.length} discovered, ${activeCount} active, ${degradedCount} degraded`;
+    }
+    renderWelcomeState?.();
+  };
+
+  const activateWorkspacePlugins = async (rootDir: string): Promise<void> => {
+    try {
+      await ctx.pluginLoader.activateForWorkspace(rootDir);
+      refreshPluginStatus();
+    } catch (err) {
+      showToast(`Workspace plugin activation failed: ${err instanceof Error ? err.message : String(err)}`, 6000);
+    }
+  };
+
+  const activateLanguagePlugins = async (languageId: string): Promise<void> => {
+    await ctx.pluginLoader.activateForEvent(`onLanguage:${languageId}`);
+    refreshPluginStatus();
+  };
 
   const focusOrOpenPanel = (panelId: string): void => {
     const spec = KNOWN_PANELS.find((p) => p.id === panelId);
@@ -198,7 +228,7 @@ async function main(): Promise<void> {
         targetSelectEl.append(opt);
         targetSelectEl.disabled = true;
       } else {
-        targetSelectEl.disabled = false;
+        targetSelectEl.disabled = switchingTarget;
         for (const t of targets) {
           const opt = document.createElement('option');
           opt.value = t.name;
@@ -354,6 +384,26 @@ async function main(): Promise<void> {
     }
 
     const snap = ctx.workspace.getActiveSnapshot();
+    const commandItems = (): PickerItem[] => {
+      const commands = new Map(ctx.command.listCommands().map((cmd) => [cmd.id, cmd]));
+      const ids = new Set([...commands.keys(), ...ctx.pluginLoader.listActivationCommands()]);
+      return Array.from(ids, (id) => {
+        const command = commands.get(id);
+        return {
+          title: command?.title ?? id,
+          subtitle: command?.title === id || !command ? '' : id,
+          shortcut: command?.keybinding,
+          run: async () => {
+            try {
+              await ctx.command.executeCommand(id);
+              showToast(`Executed: ${command?.title ?? id}`);
+            } finally {
+              refreshPluginStatus();
+            }
+          },
+        };
+      });
+    };
     const allItems: PickerItem[] =
       mode === 'files'
         ? (snap?.sourceFiles ?? []).map((fullPath) => {
@@ -371,27 +421,24 @@ async function main(): Promise<void> {
               },
             };
           })
-        : ctx.command.listCommands().map((cmd) => ({
-            title: cmd.title,
-            subtitle: cmd.id,
-            shortcut: cmd.keybinding,
-            run: async () => {
-              await ctx.command.executeCommand(cmd.id);
-              showToast(`Executed: ${cmd.title}`);
-            },
-          }));
+        : commandItems();
 
-    let filtered: PickerItem[] = allItems;
+    const runItem = async (item: PickerItem): Promise<void> => {
+      closeOverlay();
+      try {
+        await item.run();
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), 6000, 'error');
+      }
+    };
+    let filtered: PickerItem[] = [];
     let selectedIdx = 0;
 
     const renderList = () => {
       const q = input.value.trim().toLowerCase();
-      filtered = q
-        ? allItems.filter(
-            (it) =>
-              it.title.toLowerCase().includes(q) || it.subtitle.toLowerCase().includes(q),
-          )
-        : allItems;
+      filtered = (q
+        ? allItems.filter((it) => it.title.toLowerCase().includes(q) || it.subtitle.toLowerCase().includes(q))
+        : allItems).slice(0, 40);
       selectedIdx = Math.max(0, Math.min(selectedIdx, Math.max(0, filtered.length - 1)));
       list.innerHTML = '';
       if (filtered.length === 0) {
@@ -404,27 +451,26 @@ async function main(): Promise<void> {
         list.append(li);
         return;
       }
-      for (let i = 0; i < Math.min(filtered.length, 40); i += 1) {
-        const it = filtered[i]!;
+      for (const [i, it] of filtered.entries()) {
         const li = document.createElement('li');
         li.className = i === selectedIdx ? 'vp-picker-item vp-picker-selected' : 'vp-picker-item';
         const mainSpan = document.createElement('span');
         mainSpan.className = 'vp-picker-title';
         mainSpan.textContent = it.title;
-        const subSpan = document.createElement('span');
-        subSpan.className = 'vp-picker-sub';
-        subSpan.textContent = it.subtitle;
-        li.append(mainSpan, subSpan);
+        li.append(mainSpan);
+        if (it.subtitle) {
+          const subSpan = document.createElement('span');
+          subSpan.className = 'vp-picker-sub';
+          subSpan.textContent = it.subtitle;
+          li.append(subSpan);
+        }
         if (it.shortcut) {
           const kbd = document.createElement('kbd');
           kbd.className = 'vp-kbd';
           kbd.textContent = it.shortcut;
           li.append(kbd);
         }
-        li.addEventListener('click', () => {
-          closeOverlay();
-          void it.run();
-        });
+        li.addEventListener('click', () => void runItem(it));
         list.append(li);
       }
     };
@@ -448,8 +494,7 @@ async function main(): Promise<void> {
       } else if (ev.key === 'Enter') {
         ev.preventDefault();
         const chosen = filtered[selectedIdx];
-        closeOverlay();
-        if (chosen) void chosen.run();
+        if (chosen) void runItem(chosen);
       }
     });
 
@@ -859,14 +904,25 @@ async function main(): Promise<void> {
     const rightGroup = document.createElement('div');
     rightGroup.className = 'vp-toolbar-group vp-toolbar-right';
 
-    targetSelectEl = document.createElement('select');
-    targetSelectEl.className = 'vp-toolbar-select';
-    targetSelectEl.title = 'Active workspace target';
-    targetSelectEl.addEventListener('change', async () => {
-      if (targetSelectEl?.value) {
-        await ctx.command.executeCommand('workspace.switchTarget', targetSelectEl.value).catch(() => {});
+    const targetSelect = document.createElement('select');
+    targetSelectEl = targetSelect;
+    targetSelect.className = 'vp-toolbar-select';
+    targetSelect.title = 'Active workspace target';
+    targetSelect.addEventListener('change', async () => {
+      const requested = targetSelect.value;
+      if (!requested || switchingTarget) return;
+      switchingTarget = true;
+      targetSelect.disabled = true;
+      try {
+        const snapshot = await ctx.command.executeCommand<TargetSnapshot>('workspace.switchTarget', requested);
+        showToast(`Switched target to ${snapshot.targetName}`);
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        const message = detail.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '');
+        showToast(`Could not switch to ${requested}. ${message}`, 6000, 'error');
+      } finally {
+        switchingTarget = false;
         updateStatusBar();
-        showToast(`Switched target to ${targetSelectEl.value}`);
       }
     });
 
@@ -1073,8 +1129,9 @@ async function main(): Promise<void> {
   focusOrOpenPanel('vp-welcome');
 
   // Reactive workbench bus subscriptions.
-  ctx.on('workspace/snapshotChanged', (_snap: TargetSnapshot) => {
+  ctx.on('workspace/snapshotChanged', (snapshot) => {
     updateStatusBar();
+    void activateWorkspacePlugins(snapshot.rootDir);
     void ctx.workspace.getAllToolchainStatuses().then((items) => {
       cachedToolchains = items;
       renderWelcomeState?.();
@@ -1083,12 +1140,17 @@ async function main(): Promise<void> {
   ctx.on('analysis/revisionChanged', () => {
     void refreshFindingsCounter();
   });
+  ctx.on('editor/documentOpened', (doc) => {
+    updateStatusBar();
+    void activateLanguagePlugins(doc.languageId);
+  });
   ctx.on('editor/bufferDirty', () => {
     updateStatusBar();
   });
 
   // Global IDE keyboard shortcuts (matching VEdit USER_GUIDE.md).
   window.addEventListener('keydown', (ev) => {
+    if (ev.defaultPrevented || (ev.target instanceof Element && ev.target.closest('.xterm'))) return;
     const mod = ev.ctrlKey || ev.metaKey;
     if (ev.key === 'Escape') {
       closeMenus();
@@ -1136,37 +1198,52 @@ async function main(): Promise<void> {
 
   updateStatusBar();
 
-  if (bridge.mode !== 'mock') {
-    const ping = await bridge.request<
-      Record<string, never>,
-      { ok: boolean; version: string; tcp_listeners: number }
-    >('host/ping', {});
-    if (ipcEl) {
-      ipcEl.textContent = `IPC: ${bridge.mode} v${ping.version} (tcp_listeners=${ping.tcp_listeners})`;
-    }
+  if (bridge.mode === 'mock') {
+    if (ipcEl) ipcEl.textContent = 'IPC: standalone preview';
+    return;
+  }
 
-    const report = await bridge.request<
-      { refresh: boolean },
-      { active: DiscoveredPluginRecord[] }
-    >('host/plugins.list', { refresh: true });
-    ctx.pluginLoader.registerDiscovered(report.active);
-    await ctx.pluginLoader.activateForEvent('onProfile:rtl-dev');
+  let connectionRevision = 0;
+  const showDisconnected = (reason: string): void => {
+    connectionRevision += 1;
+    if (ipcEl) ipcEl.textContent = `IPC: disconnected — ${reason}`;
+  };
+  const initializeHost = async (): Promise<void> => {
+    const revision = ++connectionRevision;
+    try {
+      const ping = await bridge.request<
+        Record<string, never>,
+        { ok: boolean; version: string; tcp_listeners: number }
+      >('host/ping', {});
+      if (revision !== connectionRevision) return;
+      if (ipcEl) ipcEl.textContent = `IPC: ${bridge.mode} v${ping.version} (tcp_listeners=${ping.tcp_listeners})`;
 
-    if (pluginsEl) {
-      const statuses = ctx.pluginLoader.listStatuses();
-      const activeCount = statuses.filter((s) => s.state === 'active').length;
-      const degradedCount = statuses.filter((s) => s.state === 'degraded').length;
-      pluginsEl.textContent = `Plugins: ${statuses.length} discovered, ${activeCount} active, ${degradedCount} degraded`;
-    }
-    cachedToolchains = await ctx.workspace.getAllToolchainStatuses().catch(() => []);
-    renderWelcomeState?.();
+      const report = await bridge.request<
+        { refresh: boolean },
+        { active: DiscoveredPluginRecord[] }
+      >('host/plugins.list', { refresh: true });
+      if (revision !== connectionRevision) return;
+      ctx.pluginLoader.registerDiscovered(report.active);
+      await ctx.pluginLoader.activateForEvent('onProfile:rtl-dev');
+      for (const doc of ctx.get('editor')?.getOpenDocuments() ?? []) {
+        await activateLanguagePlugins(doc.languageId);
+      }
+      cachedToolchains = await ctx.workspace.getAllToolchainStatuses().catch(() => []);
+      if (revision !== connectionRevision) return;
+      refreshPluginStatus();
 
-    const initialWs = window.vplatformBridge?.initialWorkspace;
-    if (initialWs) {
-      await openWorkspacePath(initialWs);
+      const rootDir = ctx.workspace.getActiveSnapshot()?.rootDir ?? window.vplatformBridge?.initialWorkspace;
+      if (rootDir) await openWorkspacePath(rootDir);
+    } catch (err) {
+      if (revision === connectionRevision) showDisconnected(err instanceof Error ? err.message : String(err));
     }
-  } else if (ipcEl) {
-    ipcEl.textContent = 'IPC: standalone preview';
+  };
+  ctx.transport.onNotification<{ reason: string }>('host/transport.closed', ({ reason }) => showDisconnected(reason));
+  ctx.transport.onNotification('host/transport.connected', () => void initializeHost());
+  if (window.vplatformBridge?.isConnected === false) {
+    showDisconnected(window.vplatformBridge.connectionError ?? 'Host connection unavailable');
+  } else {
+    await initializeHost();
   }
 }
 

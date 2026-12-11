@@ -272,6 +272,7 @@ test('AiFixerPlugin verifies candidate patches in sandbox, presents PatchVerific
   }
 
   class MockEditor extends Service {
+    version = 1;
     constructor(c) {
       super(c, 'editor');
     }
@@ -281,13 +282,18 @@ test('AiFixerPlugin verifies candidate patches in sandbox, presents PatchVerific
     getDocumentText(u) {
       return docs.get(u.startsWith('file://') ? u : `file://${u}`);
     }
+    getDocumentState(u) {
+      return this.getDocumentText(u) === undefined ? undefined : { uri: u, documentId: 1, version: this.version };
+    }
     updateBuffer(u, text) {
+      this.version += 1;
       const uri = u.startsWith('file://') ? u : `file://${u}`;
       docs.set(uri, text);
       return { uri, path: uri.slice(7), languageId: 'systemverilog', version: 2, isDirty: true, lineCount: text.split('\n').length };
     }
     async previewPatchDiff(req) {
       previewRequests.push(req);
+      if (nextPreviewDecision === 'accepted') this.updateBuffer(req.uri, req.proposedText);
       return nextPreviewDecision;
     }
   }
@@ -600,6 +606,7 @@ test('AiFixerPlugin rejects stale snapshots when live editor text changes during
     constructor(c) { super(c, 'editor'); }
     async openFile() { return { uri, path: '/proj/rtl/alu_ctrl.sv', languageId: 'systemverilog', version: 1, isDirty: false, lineCount: 11 }; }
     getDocumentText(u) { return docs.get(u.startsWith('file://') ? u : `file://${u}`); }
+    getDocumentState(u) { return this.getDocumentText(u) === undefined ? undefined : { uri: u, documentId: 1, version: 1 }; }
     updateBuffer(u, text) {
       const norm = u.startsWith('file://') ? u : `file://${u}`;
       docs.set(norm, text);

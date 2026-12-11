@@ -21,7 +21,9 @@ import {
   pathToFileUri,
 } from './languageDetect.js';
 import {
+  cancelFallbackInlineCompletion,
   renderFallbackEditorPanel,
+  triggerFallbackInlineCompletion,
   type MonacoRuntimeAdapter,
 } from './renderer.js';
 
@@ -52,12 +54,12 @@ export interface VEditPluginConfig {
 }
 
 interface InternalDoc {
+  readonly documentId: number;
   uri: string;
   path: string;
   languageId: string;
   text: string;
   savedText: string;
-  lastSavedVersion: number;
   lines: string[];
   version: number;
   activeRange?: LspRange0Based;
@@ -111,6 +113,10 @@ export class VEditEditorService extends Service implements EditorService {
   > &
     VEditPluginConfig;
   private readonly docs = new Map<string, InternalDoc>();
+  private readonly externalWrites = new Set<string>();
+  private readonly saving = new Set<string>();
+  private nextDocumentId = 0;
+  private saveError: string | undefined;
   private readonly diagnosticsByUri = new Map<string, LspDiagnosticItem[]>();
   private readonly decorationLayers = new Map<string, EditorDecorationSpec[]>();
   private readonly inlayProviders = new Map<
@@ -150,6 +156,7 @@ export class VEditEditorService extends Service implements EditorService {
         this.pendingDiff = undefined;
       }
       this.cfg.monacoAdapter?.dispose();
+      if (this.container) cancelFallbackInlineCompletion(this.container);
       this.container = undefined;
     });
 
@@ -190,6 +197,9 @@ export class VEditEditorService extends Service implements EditorService {
       }
     });
 
+    ctx.on('editor/inlineCompletionCancelled', () => {
+      if (this.container) cancelFallbackInlineCompletion(this.container);
+    });
     this.registerCommands(ctx);
     this.registerPanels(ctx);
   }
@@ -216,6 +226,7 @@ export class VEditEditorService extends Service implements EditorService {
 
   private toState(doc: InternalDoc): EditorDocumentState {
     return {
+      documentId: doc.documentId,
       uri: doc.uri,
       path: doc.path,
       languageId: doc.languageId,
@@ -261,15 +272,19 @@ export class VEditEditorService extends Service implements EditorService {
 
     const loaded = await this.getFsIo().readText(filePath);
     const uri = normalizeUri(loaded.uri || loaded.path);
+    if (this.externalWrites.has(uri)) {
+      throw new Error(`Workspace replace is writing '${loaded.path}'. Try opening it again after it finishes.`);
+    }
+    if (this.docs.has(uri)) return this.openFile(uri, opts);
     const docPath = fileUriToPath(uri);
     const languageId = detectLanguageId(docPath);
     const doc: InternalDoc = {
+      documentId: ++this.nextDocumentId,
       uri,
       path: docPath,
       languageId,
       text: loaded.text,
       savedText: loaded.text,
-      lastSavedVersion: 1,
       lines: splitLines(loaded.text),
       version: 1,
       pendingLspSync: false,
@@ -290,9 +305,11 @@ export class VEditEditorService extends Service implements EditorService {
       },
     });
 
+    const state = this.toState(doc);
+    this.ctx[Context.root].emit('editor/documentOpened', state);
     this.rerender();
     void this.refreshActiveDocumentDiagnosticsFromProviders();
-    return this.toState(doc);
+    return state;
   }
 
   async openSpan(
@@ -365,20 +382,25 @@ export class VEditEditorService extends Service implements EditorService {
     if (!doc) {
       throw new Error(`Document not open in VEdit: '${uri}'`);
     }
-    // Always flush any debounced didChange BEFORE saving so LSP sees latest buffer version.
+    if (this.externalWrites.has(uri) || this.saving.has(uri)) {
+      throw new Error(`A write to '${doc.path}' is already in progress.`);
+    }
     this.flushPendingDidChange(doc);
-
-    // Snapshot the exact text and version being written so concurrent edits during async I/O stay dirty.
     const textWritten = doc.text;
-    const versionWritten = doc.version;
-    await this.getFsIo().writeText(doc.path, textWritten);
-    if (this.disposed || this.docs.get(uri) !== doc) {
-      return this.toState(doc);
-    }
-    if (versionWritten >= doc.lastSavedVersion) {
-      doc.lastSavedVersion = versionWritten;
+    const io = this.getFsIo();
+    this.saving.add(uri);
+    try {
+      const current = await io.readText(doc.path);
+      if (this.disposed || this.docs.get(uri) !== doc) return this.toState(doc);
+      if (current.text !== doc.savedText || normalizeUri(current.uri || current.path) !== uri) {
+        throw new Error(`'${doc.path}' changed on disk. Keep your edits and reopen the file to reconcile them before saving.`);
+      }
+      await io.writeText(doc.path, textWritten);
       doc.savedText = textWritten;
+    } finally {
+      this.saving.delete(uri);
     }
+    if (this.disposed || this.docs.get(uri) !== doc) return this.toState(doc);
 
     const lsp = this.ctx.get('lsp');
     lsp?.notify(doc.languageId, 'textDocument/didSave', {
@@ -406,6 +428,10 @@ export class VEditEditorService extends Service implements EditorService {
       doc.debounceTimer = undefined;
     }
     this.docs.delete(uri);
+    if (this.pendingDiff && normalizeUri(this.pendingDiff.req.uri) === uri) {
+      this.pendingDiff.resolve('rejected');
+    }
+    this.ctx[Context.root].emit('editor/documentClosed', this.toState(doc));
     this.diagnosticsByUri.delete(uri);
     const lsp = this.ctx.get('lsp');
     lsp?.notify(doc.languageId, 'textDocument/didClose', {
@@ -438,51 +464,80 @@ export class VEditEditorService extends Service implements EditorService {
     return out;
   }
 
+  getDocumentState(uriOrPath: string): EditorDocumentState | undefined {
+    const doc = this.docs.get(normalizeUri(uriOrPath));
+    return doc ? this.toState(doc) : undefined;
+  }
+
+  async withExternalWrites<T>(
+    paths: readonly string[],
+    write: () => Promise<{ readonly value: T; readonly modifiedPaths: readonly string[] }>,
+  ): Promise<T> {
+    const uris = new Set(paths.map(normalizeUri));
+    for (const uri of uris) {
+      const doc = this.docs.get(uri);
+      if (doc && doc.savedText !== doc.text) {
+        throw new Error(`Save or close '${doc.path}' before applying workspace replace.`);
+      }
+      if (this.externalWrites.has(uri) || this.saving.has(uri)) {
+        throw new Error(`Wait for the current write to '${fileUriToPath(uri)}' before applying workspace replace.`);
+      }
+    }
+    for (const uri of uris) this.externalWrites.add(uri);
+    try {
+      const result = await write();
+      const refreshes = await Promise.allSettled(result.modifiedPaths.map(async (path) => {
+        const uri = normalizeUri(path);
+        const doc = this.docs.get(uri);
+        if (!doc || doc.text !== doc.savedText) return;
+        const version = doc.version;
+        const loaded = await this.getFsIo().readText(path);
+        if (this.disposed || this.docs.get(uri) !== doc || doc.version !== version) return;
+        doc.savedText = loaded.text;
+        this.updateBuffer(uri, loaded.text);
+      }));
+      for (const refresh of refreshes) {
+        if (refresh.status === 'rejected') this.showSaveError(refresh.reason);
+      }
+      return result.value;
+    } finally {
+      for (const uri of uris) this.externalWrites.delete(uri);
+    }
+  }
+
   async previewPatchDiff(req: PatchPreviewRequest): Promise<'accepted' | 'rejected'> {
     const targetUri = normalizeUri(req.uri);
-    const existingBefore = this.docs.get(targetUri);
-    if (existingBefore && existingBefore.text !== req.originalText) {
+    const doc = this.docs.get(targetUri);
+    if (!doc || this.disposed || this.externalWrites.has(targetUri) || doc.text !== req.originalText ||
+        (req.documentRevision && (doc.documentId !== req.documentRevision.documentId ||
+          doc.version !== req.documentRevision.version))) {
       return 'rejected';
     }
+    const version = doc.version;
+    const reviewer = this.cfg.diffReviewer;
+    if (!reviewer && !this.container) return 'rejected';
 
-    if (this.cfg.diffReviewer) {
-      const decision = await this.cfg.diffReviewer(req);
-      const existingAfter = this.docs.get(targetUri);
-      if (decision === 'accepted' && existingAfter) {
-        if (existingAfter.text !== req.originalText) {
-          return 'rejected';
-        }
-        this.updateBuffer(req.uri, req.proposedText);
-      }
-      return decision;
-    }
-
-    if (!this.container) {
-      return 'rejected';
-    }
-
-    return new Promise<'accepted' | 'rejected'>((resolve) => {
-      if (this.pendingDiff) {
-        this.pendingDiff.resolve('rejected');
-      }
-      this.pendingDiff = {
-        req,
-        resolve: (decision) => {
-          this.pendingDiff = undefined;
-          const existingAfter = this.docs.get(targetUri);
-          let finalDecision = decision;
-          if (decision === 'accepted' && existingAfter) {
-            if (existingAfter.text !== req.originalText) {
-              finalDecision = 'rejected';
-            } else {
-              this.updateBuffer(req.uri, req.proposedText);
-            }
-          }
-          this.rerender();
-          resolve(finalDecision);
-        },
+    this.pendingDiff?.resolve('rejected');
+    return new Promise<'accepted' | 'rejected'>((resolve, reject) => {
+      const settle = (decision: 'accepted' | 'rejected') => {
+        if (this.pendingDiff?.resolve !== settle) return;
+        this.pendingDiff = undefined;
+        const accepted = decision === 'accepted' && !this.disposed &&
+          this.docs.get(targetUri) === doc && doc.version === version && !this.externalWrites.has(targetUri);
+        if (accepted) this.updateBuffer(targetUri, req.proposedText);
+        this.rerender();
+        resolve(accepted ? 'accepted' : 'rejected');
       };
+      this.pendingDiff = { req, resolve: settle };
       this.rerender();
+      if (reviewer) {
+        void Promise.resolve().then(() => reviewer(req)).then(settle, (error: unknown) => {
+          if (this.pendingDiff?.resolve !== settle) return;
+          this.pendingDiff = undefined;
+          this.rerender();
+          reject(error);
+        });
+      }
     });
   }
 
@@ -564,6 +619,15 @@ export class VEditEditorService extends Service implements EditorService {
     this.cfg.monacoAdapter.setDecorations(this.activeUri, this.getDecorations(this.activeUri));
   }
 
+  async triggerInlineCompletion(): Promise<boolean> {
+    return this.container ? triggerFallbackInlineCompletion(this.container) : false;
+  }
+
+  private showSaveError(error: unknown): void {
+    this.saveError = error instanceof Error ? error.message : String(error);
+    this.rerender();
+  }
+
   private rerender(): void {
     if (this.disposed) return;
     const activeDoc = this.activeUri ? this.docs.get(this.activeUri) : undefined;
@@ -593,6 +657,7 @@ export class VEditEditorService extends Service implements EditorService {
         diagnostics: activeDoc ? this.getDiagnosticsForUri(activeDoc.uri) : [],
         decorations: activeDoc ? this.getDecorations(activeDoc.uri) : [],
         pendingDiff: this.pendingDiff,
+        saveError: this.saveError,
       },
       {
         onSelectDoc: (uri) => {
@@ -603,11 +668,24 @@ export class VEditEditorService extends Service implements EditorService {
           this.updateBuffer(uri, text);
         },
         onSaveDoc: (uri) => {
-          void this.saveDocument(uri);
+          this.saveError = undefined;
+          this.rerender();
+          void this.saveDocument(uri).catch((error: unknown) => this.showSaveError(error));
         },
         onCloseDoc: (uri) => {
           this.closeDocument(uri);
         },
+        onInlineCompletion: async (prefix, suffix) => {
+          const command = this.ctx.get('command');
+          if (!command?.listCommands().some(({ id }) => id === 'fim.complete')) return undefined;
+          const result = await command.executeCommand('fim.complete', prefix, suffix);
+          if (typeof result === 'object' && result !== null && 'ok' in result && result.ok &&
+              'completion' in result && typeof result.completion === 'string') {
+            return result.completion;
+          }
+          return undefined;
+        },
+        onCompletionError: (error) => this.showSaveError(error),
         onJumpUpstream: () => {
           void this.ctx.get('command')?.executeCommand('editor.jumpToUpstreamSource');
         },
@@ -867,6 +945,7 @@ export class VEditEditorService extends Service implements EditorService {
       }
       this.rerender();
       return () => {
+        cancelFallbackInlineCompletion(el);
         if (this.container === el) this.container = undefined;
       };
     });

@@ -190,9 +190,7 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
       const vm = await computeProjectViewModel();
       if (disposed || !projectContainer) return;
       renderProjectPanel(projectContainer, vm, {
-        onSwitchTarget: (targetName) => {
-          void ctx.command.executeCommand('workspace.switchTarget', targetName);
-        },
+        onSwitchTarget: (targetName) => ctx.command.executeCommand('workspace.switchTarget', targetName),
         onReload: () => {
           void ctx.command.executeCommand('workspace.reload');
         },

@@ -32,6 +32,10 @@ function buildMinimalKernel({
   const transportCalls = [];
   const waveformTraces = [];
   const notifHandlers = new Map();
+  const hostEvents = new Map();
+  let generation = 1;
+  let host = 1;
+  const stops = [];
   let stopped = false;
   let diagCallCount = 0;
 
@@ -89,8 +93,9 @@ function buildMinimalKernel({
       throw new Error(`unexpected transport method ${method}`);
     }
     notify() {}
-    onNotification() {
-      return () => {};
+    onNotification(method, callback) {
+      hostEvents.set(method, callback);
+      return () => hostEvents.delete(method);
     }
     openBinaryStream() {
       return { write() {}, close() {} };
@@ -102,13 +107,19 @@ function buildMinimalKernel({
       super(ctx, 'daemon');
     }
     async ensureStarted(spec) {
-      daemonCalls.push({ op: 'start', spec });
+      const instance = generation;
+      const session = host;
+      daemonCalls.push({ op: 'start', spec, generation: instance, host: session });
       return {
         daemonId: spec.daemonId,
-        pid: 9001,
-        socketPath,
+        pid: 9000 + instance,
+        generation: instance,
+        hostSession: String(session),
+        socketPath: instance === 1 ? socketPath : `/tmp/vplatform-1000/host-9000-${instance}.sock`,
         request: async (method, params) => {
-          daemonCalls.push({ op: 'request', method, params });
+          assert.equal(instance, generation, 'daemon requests use the current generation');
+          assert.equal(session, host, 'daemon requests use the current host');
+          daemonCalls.push({ op: 'request', method, params, generation: instance, host: session });
           if (method === 'initialize') {
             return {
               capabilities: {
@@ -210,7 +221,8 @@ function buildMinimalKernel({
           return () => notifHandlers.delete(method);
         },
         stop: async () => {
-          stopped = true;
+          stops.push({ host: session, generation: instance });
+          if (session === host && instance === generation) stopped = true;
         },
       };
     }
@@ -218,6 +230,7 @@ function buildMinimalKernel({
       return 'running';
     }
     async stop() {
+      stops.push({ unscoped: true });
       stopped = true;
     }
   }
@@ -450,6 +463,23 @@ function buildMinimalKernel({
     aiVerifiers,
     commands,
     isStopped: () => stopped,
+    stops,
+    disconnectHost() {
+      hostEvents.get('host/transport.closed')?.({ reason: 'reconnect' });
+      host += 1;
+      generation = 1;
+    },
+    connectHost() {
+      hostEvents.get('host/transport.connected')?.({});
+    },
+    replaceDaemon() {
+      const dispatch = hostEvents.get('host/daemon.statusChanged');
+      const daemon_id = 'vp-plugin-vericore:daemon';
+      dispatch?.({ daemon_id, generation, host_session: String(host), status: 'degraded' });
+      generation += 1;
+      dispatch?.({ daemon_id, generation, host_session: String(host), status: 'running' });
+      dispatch?.({ daemon_id, generation: generation - 1, host_session: String(host), status: 'stopped' });
+    },
     async init() {
       await root.use(MockTransport);
       await root.use(MockDaemon);
@@ -488,6 +518,62 @@ test('vp-plugin-vericore degrades cleanly with 0 errors when vericore-cli binary
   assert.equal(env.daemonCalls.length, 0);
 
   await fiber.dispose();
+  await env.root.fiber.dispose();
+});
+
+test('adapter initializes and configures the replacement daemon before querying analysis', async () => {
+  const env = buildMinimalKernel();
+  await env.init();
+  const fiber = env.root.use(VeriCorePlugin);
+  await fiber;
+  const loadDiagnostics = () => env.root.diagnostics.queryDiagnostics({ offset: 0, limit: 10 });
+  assert.equal((await loadDiagnostics()).total, 1);
+  const initial = env.daemonCalls.find((call) => call.method === 'vericore/workspace/configure');
+  env.replaceDaemon();
+  assert.equal((await loadDiagnostics()).total, 1);
+  const requests = env.daemonCalls.filter((call) => call.generation === 2 && call.op === 'request');
+  assert.deepEqual(requests.slice(0, 3).map((call) => call.method), [
+    'initialize', 'vericore/workspace/configure', 'vericore/workspace/buildIndex',
+  ]);
+  assert.deepEqual(requests[1].params, initial.params);
+  assert.ok(requests.some((call) => call.method === 'vericore/analysis/getDiagnostics'));
+  assert.equal(env.daemonCalls.filter((call) => call.op === 'start').length, 2);
+  await fiber.dispose();
+  assert.ok(env.isStopped());
+  await env.root.fiber.dispose();
+});
+
+test('adapter reinitializes on a new host even when it reuses an older daemon generation', async () => {
+  const env = buildMinimalKernel();
+  await env.init();
+  const fiber = env.root.use(VeriCorePlugin);
+  await fiber;
+  const loadDiagnostics = () => env.root.diagnostics.queryDiagnostics({ offset: 0, limit: 10 });
+  assert.equal((await loadDiagnostics()).total, 1);
+  env.replaceDaemon();
+  assert.equal((await loadDiagnostics()).total, 1);
+  env.disconnectHost();
+  env.connectHost();
+  assert.equal((await loadDiagnostics()).total, 1);
+  const requests = env.daemonCalls.filter((call) => call.host === 2 && call.op === 'request');
+  assert.deepEqual(requests.slice(0, 3).map((call) => call.method), [
+    'initialize', 'vericore/workspace/configure', 'vericore/workspace/buildIndex',
+  ]);
+  assert.ok(requests.every((call) => call.generation === 1));
+  await fiber.dispose();
+  assert.deepEqual(env.stops, [{ host: 2, generation: 1 }]);
+  await env.root.fiber.dispose();
+});
+
+test('adapter disposal after disconnect does not stop a daemon in the replacement host', async () => {
+  const env = buildMinimalKernel();
+  await env.init();
+  const fiber = env.root.use(VeriCorePlugin);
+  await fiber;
+  assert.equal((await env.root.diagnostics.queryDiagnostics({ offset: 0, limit: 10 })).total, 1);
+  env.disconnectHost();
+  await fiber.dispose();
+  assert.deepEqual(env.stops, []);
   await env.root.fiber.dispose();
 });
 
@@ -670,6 +756,8 @@ test('adapter maps CI-VeriCore 0.1.0 RootCauseCluster, ConeGraph, VHDL configure
     externalFiles: [],
     includeDirs: ['/proj/soc/inc'],
     defines: ['SYNTH=1'],
+    libDirs: ['/proj/soc/models'],
+    librarySourceFiles: ['/proj/soc/models/child.sv', '/proj/soc/rtl/top.sv'],
     libdbPaths: ['/proj/libs/std.libdb', '/proj/libs/ip.vcilm', '/proj/libs/cell.lib'],
     constraintPaths: ['/proj/soc/clk.sgdc'],
     policyPaths: ['/proj/soc/.vericore.toml'],
@@ -678,8 +766,9 @@ test('adapter maps CI-VeriCore 0.1.0 RootCauseCluster, ConeGraph, VHDL configure
     missingVariables: [],
     diagnostics: [],
   });
-  assert.deepEqual(cfg.source_files, ['/proj/soc/rtl/top.sv']);
+  assert.deepEqual(cfg.source_files, ['/proj/soc/rtl/top.sv', '/proj/soc/models/child.sv']);
   assert.deepEqual(cfg.vhdl_files, ['/proj/soc/rtl/sub.vhd', '/proj/soc/rtl/pkg.VHDL']);
+  assert.equal(cfg.lib_dirs, undefined);
   assert.deepEqual(cfg.libdb_files, ['/proj/libs/std.libdb']);
   assert.deepEqual(cfg.vcilm_files, ['/proj/libs/ip.vcilm']);
   assert.deepEqual(cfg.lib_files, ['/proj/libs/cell.lib']);

@@ -49,7 +49,10 @@ contextBridge.exposeInMainWorld('vplatformBridge', {
       notifListeners.set(method, set);
     }
     set.add(handler);
-    return () => set.delete(handler);
+    return () => {
+      set.delete(handler);
+      if (set.size === 0 && notifListeners.get(method) === set) notifListeners.delete(method);
+    };
   },
   openBinaryStream(streamId, onChunk) {
     let set = binaryListeners.get(streamId);
@@ -64,6 +67,7 @@ contextBridge.exposeInMainWorld('vplatformBridge', {
       },
       close() {
         set.delete(onChunk);
+        if (set.size === 0 && binaryListeners.get(streamId) === set) binaryListeners.delete(streamId);
       },
     };
   },

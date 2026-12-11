@@ -1,7 +1,12 @@
 import { Context } from 'cordis';
 import type { HostTransport } from '@vplatform/contracts';
 import { LayoutKernelService } from './layout.js';
-import { PluginLoaderKernelService, type PluginModuleResolver } from './pluginLoader.js';
+import {
+  createPluginModuleResolver,
+  PluginLoaderKernelService,
+  type PluginAssetUrl,
+  type PluginModuleResolver,
+} from './pluginLoader.js';
 import {
   AiHarnessKernelService,
   CommandKernelService,
@@ -31,6 +36,7 @@ export interface WorkbenchKernelOptions {
   readonly container?: HTMLElement;
   readonly vncCrisp?: boolean;
   readonly pluginResolver?: PluginModuleResolver;
+  readonly pluginAssetUrl?: PluginAssetUrl;
 }
 
 /**
@@ -56,7 +62,10 @@ export async function createWorkbenchKernel(options: WorkbenchKernelOptions): Pr
     container: options.container,
     vncCrisp: options.vncCrisp,
   });
-  await root.use(PluginLoaderKernelService, options.pluginResolver);
+  await root.use(
+    PluginLoaderKernelService,
+    options.pluginResolver ?? createPluginModuleResolver(options.pluginAssetUrl),
+  );
 
   return root;
 }

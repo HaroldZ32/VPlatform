@@ -43,8 +43,16 @@ export interface ReplaceFilePreview {
   readonly sample_after: string;
 }
 
+export type ReplaceFileResult =
+  | { readonly status: 'modified'; readonly path: string; readonly replacements: number }
+  | { readonly status: 'unchanged'; readonly path: string }
+  | { readonly status: 'failed'; readonly path: string; readonly error: string; readonly retryable: boolean };
+
 export interface ReplaceResponse {
   readonly dry_run: boolean;
+  readonly preview_id: string | null;
+  readonly retry_preview_id: string | null;
+  readonly results: readonly ReplaceFileResult[];
   readonly files_modified: number;
   readonly total_replacements: number;
   readonly previews: ReplaceFilePreview[];
@@ -65,12 +73,14 @@ export interface SearchQueryParams {
   readonly include_filelist?: boolean;
   readonly offset?: number;
   readonly limit?: number;
+  readonly files?: readonly string[];
+  readonly max_results?: number;
 }
 
 export interface SearchReplaceParams extends SearchQueryParams {
   readonly replacement: string;
   readonly dry_run?: boolean;
-  readonly expected_total_matches?: number;
+  readonly preview_id?: string;
 }
 
 export interface SearchPluginConfig {
@@ -87,6 +97,10 @@ interface SearchPanelScaffold {
   readonly hdlChk: HTMLInputElement;
   readonly summaryEl: HTMLElement;
   readonly resultsList: HTMLElement;
+  readonly searchBtn: HTMLButtonElement;
+  readonly previewBtn: HTMLButtonElement;
+  readonly applyBtn: HTMLButtonElement;
+  onChange: () => void;
   onSearch: () => void;
   onPreviewReplace: () => void;
   onApplyReplace: () => void;
@@ -97,10 +111,11 @@ const scaffolds = new WeakMap<HTMLElement, SearchPanelScaffold>();
 
 function ensureSearchScaffold(
   container: HTMLElement,
-  cbs: Pick<SearchPanelScaffold, 'onSearch' | 'onPreviewReplace' | 'onApplyReplace' | 'onOpenHit'>,
+  cbs: Pick<SearchPanelScaffold, 'onChange' | 'onSearch' | 'onPreviewReplace' | 'onApplyReplace' | 'onOpenHit'>,
 ): SearchPanelScaffold {
   const existing = scaffolds.get(container);
   if (existing && existing.root.parentNode === container) {
+    existing.onChange = cbs.onChange;
     existing.onSearch = cbs.onSearch;
     existing.onPreviewReplace = cbs.onPreviewReplace;
     existing.onApplyReplace = cbs.onApplyReplace;
@@ -116,8 +131,10 @@ function ensureSearchScaffold(
   form.className = 'vp-search-controls';
   const queryInput = document.createElement('input');
   queryInput.placeholder = 'Search query (RE2)';
+  queryInput.setAttribute('aria-label', 'Search query');
   const replaceInput = document.createElement('input');
   replaceInput.placeholder = 'Replace with';
+  replaceInput.setAttribute('aria-label', 'Replace with');
 
   const mkToggle = (label: string) => {
     const lbl = document.createElement('label');
@@ -154,6 +171,7 @@ function ensureSearchScaffold(
 
   const summaryEl = document.createElement('div');
   summaryEl.className = 'vp-search-summary';
+  summaryEl.setAttribute('role', 'status');
   const resultsList = document.createElement('ul');
   resultsList.className = 'vp-search-results';
 
@@ -170,9 +188,13 @@ function ensureSearchScaffold(
     hdlChk,
     summaryEl,
     resultsList,
+    searchBtn,
+    previewBtn,
+    applyBtn,
     ...cbs,
   };
 
+  form.addEventListener('input', () => scaffold.onChange());
   searchBtn.addEventListener('click', () => scaffold.onSearch());
   previewBtn.addEventListener('click', () => scaffold.onPreviewReplace());
   applyBtn.addEventListener('click', () => scaffold.onApplyReplace());
@@ -189,7 +211,15 @@ export function apply(ctx: Context, config: SearchPluginConfig = {}): void {
   let lastQuery = '';
   let lastResult: SearchQueryResponse | undefined;
   let lastReplace: ReplaceResponse | undefined;
-  let lastPreviewKey: string | undefined;
+  let approval: {
+    readonly id: string;
+    readonly paths: readonly string[];
+    readonly formKey: string;
+    readonly retry: boolean;
+  } | undefined;
+  let busy = false;
+  let workspaceRevision = 0;
+  let formRevision = 0;
   let lastError: string | undefined;
   let container: HTMLElement | undefined;
   let disposed = false;
@@ -197,6 +227,15 @@ export function apply(ctx: Context, config: SearchPluginConfig = {}): void {
   ctx.effect(() => () => {
     disposed = true;
     container = undefined;
+  });
+
+  ctx.on('workspace/snapshotChanged', () => {
+    workspaceRevision += 1;
+    approval = undefined;
+    lastReplace = undefined;
+    lastResult = undefined;
+    lastError = undefined;
+    rerender();
   });
 
   const openHit = async (hit: SearchHit): Promise<void> => {
@@ -218,112 +257,138 @@ export function apply(ctx: Context, config: SearchPluginConfig = {}): void {
   const runQuery = async (params: SearchQueryParams): Promise<SearchQueryResponse> => {
     lastQuery = params.query;
     lastError = undefined;
+    lastReplace = undefined;
+    approval = undefined;
+    const queryRevision = ++formRevision;
+    const currentWorkspace = workspaceRevision;
+    rerender();
     try {
       const res = await ctx.transport.request<SearchQueryParams, SearchQueryResponse>(
         'host/search.query',
         params,
       );
-      if (!disposed) {
+      if (!disposed && workspaceRevision === currentWorkspace && formRevision === queryRevision) {
         lastResult = res;
         rerender();
       }
       return res;
     } catch (err) {
-      lastError = err instanceof Error ? err.message : String(err);
-      rerender();
+      if (workspaceRevision === currentWorkspace && formRevision === queryRevision) {
+        lastError = err instanceof Error ? err.message : String(err);
+        rerender();
+      }
       throw err;
     }
   };
 
+  const formKey = (params: SearchReplaceParams): string => JSON.stringify([
+    params.query, params.replacement, Boolean(params.regex), Boolean(params.case_sensitive),
+    Boolean(params.whole_word), Boolean(params.verilog_only),
+  ]);
+
   const runReplace = async (params: SearchReplaceParams): Promise<ReplaceResponse> => {
+    if (busy) throw new Error('A replace operation is already in progress.');
+    const dryRun = params.dry_run !== false;
+    const checked = approval;
     lastError = undefined;
+    busy = true;
+    if (dryRun) approval = undefined;
+    const currentWorkspace = workspaceRevision;
+    const currentForm = formRevision;
+    rerender();
     try {
-      const res = await ctx.transport.request<SearchReplaceParams, ReplaceResponse>(
-        'host/search.replace',
-        {
-          ...params,
-          dry_run: params.dry_run ?? true,
-        },
+      const request = () => ctx.transport.request<SearchReplaceParams, ReplaceResponse>(
+        'host/search.replace', { ...params, dry_run: dryRun },
       );
-      if (!disposed) {
-        lastReplace = res;
-        lastPreviewKey = res.dry_run
-          ? JSON.stringify([
-              params.query,
-              params.replacement,
-              Boolean(params.regex),
-              Boolean(params.case_sensitive),
-              Boolean(params.whole_word),
-              Boolean(params.verilog_only),
-            ])
-          : undefined;
-        rerender();
+      let res: ReplaceResponse;
+      if (dryRun) {
+        res = await request();
+      } else {
+        if (!checked || checked.id !== params.preview_id) {
+          throw new Error('Preview the current replacement before applying it.');
+        }
+        const editor = ctx.get('editor');
+        res = editor ? await editor.withExternalWrites(checked.paths, async () => {
+          const value = await request();
+          const modifiedPaths = value.results.flatMap((item) => item.status === 'modified' ? [item.path] : []);
+          return { value, modifiedPaths };
+        }) : await request();
+      }
+      const sameScope = workspaceRevision === currentWorkspace && formRevision === currentForm;
+      if (!disposed && (!dryRun || sameScope)) lastReplace = res;
+      if (!disposed && sameScope) {
+        const id = dryRun ? res.preview_id : res.retry_preview_id;
+        const paths = dryRun ? res.previews.map((item) => item.path) : res.results.flatMap((item) =>
+          item.status === 'failed' && item.retryable ? [item.path] : [],
+        );
+        approval = id && paths.length ? { id, paths, formKey: formKey(params), retry: !dryRun } : undefined;
       }
       return res;
     } catch (err) {
-      lastError = err instanceof Error ? err.message : String(err);
-      rerender();
+      if (workspaceRevision === currentWorkspace && formRevision === currentForm) {
+        lastError = err instanceof Error ? err.message : String(err);
+      }
       throw err;
+    } finally {
+      busy = false;
+      rerender();
     }
   };
 
   const rerender = (): void => {
     if (disposed || !container) return;
     const s = ensureSearchScaffold(container, {
+      onChange: () => {
+        approval = undefined;
+        lastReplace = undefined;
+        lastError = undefined;
+        formRevision += 1;
+        rerender();
+      },
       onSearch: () => {
-        void runQuery({
-          query: s.queryInput.value,
-          regex: s.regexChk.checked,
-          case_sensitive: s.caseChk.checked,
-          whole_word: s.wordChk.checked,
-          verilog_only: s.hdlChk.checked,
-        }).catch(() => {});
+        void runQuery(formParams()).catch(() => {});
       },
       onPreviewReplace: () => {
-        void runReplace({
-          query: s.queryInput.value,
-          replacement: s.replaceInput.value,
-          regex: s.regexChk.checked,
-          case_sensitive: s.caseChk.checked,
-          whole_word: s.wordChk.checked,
-          verilog_only: s.hdlChk.checked,
-          dry_run: true,
-        }).catch(() => {});
+        void runReplace(formParams()).catch(() => {});
       },
       onApplyReplace: () => {
-        const curKey = JSON.stringify([
-          s.queryInput.value,
-          s.replaceInput.value,
-          s.regexChk.checked,
-          s.caseChk.checked,
-          s.wordChk.checked,
-          s.hdlChk.checked,
-        ]);
-        void runReplace({
-          query: s.queryInput.value,
-          replacement: s.replaceInput.value,
-          regex: s.regexChk.checked,
-          case_sensitive: s.caseChk.checked,
-          whole_word: s.wordChk.checked,
-          verilog_only: s.hdlChk.checked,
-          dry_run: false,
-          expected_total_matches:
-            lastReplace?.dry_run && lastPreviewKey === curKey
-              ? lastReplace.total_replacements
-              : undefined,
-        }).catch(() => {});
+        if (!approval) return;
+        const params = formParams();
+        if (formKey(params) !== approval.formKey) return;
+        void runReplace({ ...params, dry_run: false, preview_id: approval.id }).catch(() => {});
       },
       onOpenHit: (hit) => {
-        void openHit(hit);
+        void openHit(hit).catch((error: unknown) => {
+          lastError = error instanceof Error ? error.message : String(error);
+          rerender();
+        });
       },
     });
+    const formParams = (): SearchReplaceParams => ({
+      query: s.queryInput.value,
+      replacement: s.replaceInput.value,
+      regex: s.regexChk.checked,
+      case_sensitive: s.caseChk.checked,
+      whole_word: s.wordChk.checked,
+      verilog_only: s.hdlChk.checked,
+    });
+    for (const control of [s.queryInput, s.replaceInput, s.regexChk, s.caseChk, s.wordChk, s.hdlChk]) {
+      control.disabled = busy;
+    }
+    s.searchBtn.disabled = busy;
+    s.previewBtn.disabled = busy;
+    s.applyBtn.disabled = busy || !approval || approval.formKey !== formKey(formParams());
+    s.applyBtn.textContent = approval?.retry ? 'Retry Failed Files' : 'Apply Replace';
 
-    if (lastError) {
+    if (busy) {
+      s.summaryEl.textContent = 'Checking replacement files…';
+    } else if (lastError) {
       s.summaryEl.textContent = `Search error: ${lastError}`;
     } else if (lastReplace) {
+      const skipped = lastReplace.skipped_unreadable + lastReplace.skipped_binary + lastReplace.skipped_too_large;
       s.summaryEl.textContent = lastReplace.dry_run
-        ? `Replace preview: ${lastReplace.total_replacements} match(es) across ${lastReplace.previews.length} file(s)`
-        : `Replaced ${lastReplace.total_replacements} match(es) in ${lastReplace.files_modified} file(s)`;
+        ? `Replace preview: ${lastReplace.total_replacements} match(es) across ${lastReplace.previews.length} file(s)${skipped ? `. ${skipped} file(s) skipped.` : ''}`
+        : `Replaced ${lastReplace.total_replacements} match(es) in ${lastReplace.files_modified} file(s). ${lastReplace.results.filter((item) => item.status === 'failed').length} failed.`;
     } else if (lastResult) {
       s.summaryEl.textContent = `${lastResult.total} hit(s) in ${lastResult.summary.files_matched}/${lastResult.summary.files_scanned} file(s) (${lastResult.summary.elapsed_ms}ms)`;
     } else {
@@ -331,6 +396,31 @@ export function apply(ctx: Context, config: SearchPluginConfig = {}): void {
     }
 
     s.resultsList.innerHTML = '';
+    if (lastReplace?.dry_run) {
+      for (const preview of lastReplace.previews) {
+        const row = document.createElement('li');
+        const title = document.createElement('strong');
+        title.textContent = `${preview.relative_path} (${preview.match_count})`;
+        const lines = document.createElement('pre');
+        lines.textContent = `− ${preview.sample_before}\n+ ${preview.sample_after}`;
+        row.append(title, lines);
+        s.resultsList.append(row);
+      }
+      return;
+    }
+    if (lastReplace) {
+      for (const item of lastReplace.results) {
+        const row = document.createElement('li');
+        const path = lastReplace.previews.find((preview) => preview.path === item.path)?.relative_path ?? item.path;
+        switch (item.status) {
+          case 'modified': row.textContent = `${path}: ${item.replacements} replaced`; break;
+          case 'unchanged': row.textContent = `${path}: unchanged`; break;
+          case 'failed': row.textContent = `${path}: ${item.error}`; break;
+        }
+        s.resultsList.append(row);
+      }
+      return;
+    }
     for (const hit of lastResult?.hits ?? []) {
       const li = document.createElement('li');
       li.className = 'vp-search-hit';

@@ -10,7 +10,7 @@ export interface FilesPanelCallbacks {
 }
 
 export interface ProjectPanelCallbacks {
-  onSwitchTarget(targetName: string): void;
+  onSwitchTarget(targetName: string): Promise<unknown>;
   onReload(): void;
   onResolveMissingVariables(values: Record<string, string>): void;
   onCheckHotReload?(): void;
@@ -324,12 +324,28 @@ export function renderProjectPanel(
     opt.selected = t.name === model.targetName;
     select.append(opt);
   }
-  select.addEventListener('change', () => callbacks.onSwitchTarget(select.value));
+  const targetError = document.createElement('div');
+  targetError.className = 'vp-target-error';
+  targetError.setAttribute('role', 'alert');
+  targetError.hidden = true;
+  select.addEventListener('change', async () => {
+    select.disabled = true;
+    targetError.hidden = true;
+    try {
+      await callbacks.onSwitchTarget(select.value);
+    } catch (err) {
+      select.value = model.targetName;
+      targetError.textContent = err instanceof Error ? err.message : String(err);
+      targetError.hidden = false;
+    } finally {
+      select.disabled = false;
+    }
+  });
   const reloadBtn = document.createElement('button');
   reloadBtn.textContent = 'Reload';
   reloadBtn.addEventListener('click', () => callbacks.onReload());
   targetBar.append(select, reloadBtn);
-  root.append(targetBar);
+  root.append(targetBar, targetError);
 
   // Batch Missing Variables resolver banner (one form resolves all unresolved vars at once).
   if (model.missingVariables.length > 0) {

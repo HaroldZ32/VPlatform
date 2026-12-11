@@ -8,6 +8,10 @@ test('TerminalPlugin pre-subscribes binary stream, forwards input/resize, strips
   const commands = new Map();
   const panels = new Map();
   const streamHandlers = new Map();
+  const notifications = new Map();
+  const emit = (method, event) => {
+    for (const listener of notifications.get(method) ?? []) listener(event);
+  };
   const binaryWrites = [];
   const killedIds = [];
 
@@ -19,17 +23,23 @@ test('TerminalPlugin pre-subscribes binary stream, forwards input/resize, strips
     async request(method, params) {
       if (method === 'host/pty.spawn') {
         const sid = params.stream_id;
-        // Simulate shell outputting banner BEFORE spawn RPC resolves!
-        streamHandlers.get(sid)?.(new TextEncoder().encode('\x1b[32mREADY>\x1b[0m '), 0);
+        const requested = params.shell ?? 'pty-1';
+        const jsonOnly = requested === 'fast-json';
+        const event = { pty_id: requested, stream_id: sid };
+        if (jsonOnly) {
+          emit('host/pty.output', { ...event, data: 'json prompt' });
+        } else {
+          streamHandlers.get(sid)?.(new TextEncoder().encode('\x1b[32mREADY>\x1b[0m '), 0);
+        }
+        if (requested !== 'pty-1') emit('host/pty.exit', { ...event, exit_code: 7 });
         return {
-          pty_id: 'pty-1',
+          ...event,
           pid: 4321,
-          stream_id: sid,
           shell: '/bin/sh',
           cols: params.cols,
           rows: params.rows,
           env_mode: 'host-clean',
-          output_channel: 'binary',
+          output_channel: jsonOnly ? 'jsonrpc' : 'binary',
         };
       }
       if (method === 'host/pty.resize') {
@@ -42,8 +52,11 @@ test('TerminalPlugin pre-subscribes binary stream, forwards input/resize, strips
       throw new Error(`unexpected ${method}`);
     }
     notify() {}
-    onNotification() {
-      return () => {};
+    onNotification(method, handler) {
+      const handlers = notifications.get(method) ?? new Set();
+      notifications.set(method, handlers);
+      handlers.add(handler);
+      return () => handlers.delete(handler);
     }
     openBinaryStream(streamId, onChunk) {
       streamHandlers.set(streamId, onChunk);
@@ -118,6 +131,17 @@ test('TerminalPlugin pre-subscribes binary stream, forwards input/resize, strips
   assert.equal(binaryWrites[0].text, 'echo hi\n');
 
   await root.command.executeCommand('terminal.resize', 'pty-1', 120, 40);
+
+  const json = await root.command.executeCommand('terminal.spawn', { shell: 'fast-json' });
+  assert.equal(await root.command.executeCommand('terminal.getOutput', json.pty_id), 'json prompt');
+  const binary = await root.command.executeCommand('terminal.spawn', { shell: 'fast-binary' });
+  const active = async (id) => (await root.command.executeCommand('terminal.listSessions')).find((session) => session.pty_id === id);
+  assert.equal((await active(json.pty_id)).exitCode, 7);
+  assert.equal((await active(binary.pty_id)).exited, false, 'binary exit waits for stream EOS');
+  streamHandlers.get(binary.stream_id)?.(new TextEncoder().encode(' tail'), 1);
+  assert.equal((await active(binary.pty_id)).exitCode, 7);
+  assert.equal(stripAnsi(await root.command.executeCommand('terminal.getOutput', binary.pty_id)), 'READY>  tail');
+  assert.equal(streamHandlers.has(binary.stream_id), false);
 
   // Unmount kills active PTY sessions cleanly!
   await fiber.dispose();

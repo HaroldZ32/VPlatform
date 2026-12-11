@@ -1,5 +1,6 @@
-import type { Context } from 'cordis';
-import type {} from '@vplatform/contracts';
+import { Context } from 'cordis';
+import type { EditorDocumentRevision } from '@vplatform/contracts';
+import { mountFimConfiguration } from './configuration.js';
 
 export const name = 'vp-plugin-fim';
 export const inject = ['transport', 'command'] as const;
@@ -39,6 +40,7 @@ export interface ActiveGhostCompletion {
   readonly generation: number;
   readonly uri?: string;
   readonly cursorOffset?: number;
+  readonly revision?: EditorDocumentRevision;
   readonly text: string;
 }
 
@@ -65,10 +67,15 @@ export function apply(ctx: Context): void {
   let activeGhost: ActiveGhostCompletion | undefined;
   let disposed = false;
 
-  ctx.effect(() => () => {
-    disposed = true;
+  const cancel = (): void => {
     generation += 1;
     activeGhost = undefined;
+    ctx[Context.root].emit('editor/inlineCompletionCancelled');
+  };
+
+  ctx.effect(() => () => {
+    disposed = true;
+    cancel();
   });
 
   const configure = async (params: FimConfigureParams): Promise<FimStatusResponse> => {
@@ -78,10 +85,7 @@ export function apply(ctx: Context): void {
     );
     if (!disposed) {
       latestStatus = res;
-      if (!res.enabled) {
-        generation += 1;
-        activeGhost = undefined;
-      }
+      cancel();
     }
     return res;
   };
@@ -100,8 +104,11 @@ export function apply(ctx: Context): void {
   const complete = async (
     prefix: string,
     suffix: string,
-    meta?: { uri?: string; cursorOffset?: number },
+    meta?: { uri: string; cursorOffset: number; revision: EditorDocumentRevision },
   ): Promise<FimCompleteResponse & { stale?: boolean }> => {
+    if (!latestStatus.enabled || !latestStatus.available) {
+      return { ok: false, error_reason: latestStatus.reason ?? 'FIM is unavailable' };
+    }
     const reqGen = ++generation;
     activeGhost = undefined;
     const res = await ctx.transport.request<
@@ -112,11 +119,18 @@ export function apply(ctx: Context): void {
     if (disposed || reqGen !== generation) {
       return { ok: false, stale: true, error_reason: 'cancelled by newer request' };
     }
-    if (res.ok && res.completion) {
+    if (meta) {
+      const live = ctx.get('editor')?.getDocumentState(meta.uri);
+      if (!live || live.documentId !== meta.revision.documentId || live.version !== meta.revision.version) {
+        return { ok: false, stale: true, error_reason: 'document changed' };
+      }
+    }
+    if (meta && res.ok && res.completion) {
       activeGhost = {
         generation: reqGen,
-        uri: meta?.uri,
-        cursorOffset: meta?.cursorOffset,
+        uri: meta.uri,
+        cursorOffset: meta.cursorOffset,
+        revision: meta.revision,
         text: res.completion,
       };
     }
@@ -132,22 +146,28 @@ export function apply(ctx: Context): void {
       return { ok: false, error_reason: 'editor service unavailable' };
     }
     const text = editor.getDocumentText(uri);
-    if (text === undefined) {
+    const revision = editor.getDocumentState(uri);
+    if (text === undefined || !revision) {
       return { ok: false, error_reason: `document not open: ${uri}` };
     }
     const clamped = Math.max(0, Math.min(cursorOffset, text.length));
-    return complete(text.slice(0, clamped), text.slice(clamped), { uri, cursorOffset: clamped });
+    return complete(text.slice(0, clamped), text.slice(clamped), { uri, cursorOffset: clamped, revision });
   };
 
   const acceptActiveGhost = (): boolean => {
     const ghost = activeGhost;
-    if (!ghost || !ghost.uri || ghost.cursorOffset === undefined) {
+    if (!ghost || !ghost.uri || ghost.cursorOffset === undefined || !ghost.revision) {
       return false;
     }
     const editor = ctx.get('editor');
     if (!editor) return false;
     const text = editor.getDocumentText(ghost.uri);
-    if (text === undefined) return false;
+    const live = editor.getDocumentState(ghost.uri);
+    if (text === undefined || !live || live.documentId !== ghost.revision.documentId ||
+        live.version !== ghost.revision.version) {
+      cancel();
+      return false;
+    }
     const pos = Math.max(0, Math.min(ghost.cursorOffset, text.length));
     const updated = `${text.slice(0, pos)}${ghost.text}${text.slice(pos)}`;
     activeGhost = undefined;
@@ -155,15 +175,13 @@ export function apply(ctx: Context): void {
     return true;
   };
 
-  const cancel = (): void => {
+  ctx.on('editor/documentClosed', () => {
     generation += 1;
     activeGhost = undefined;
-  };
-
-  // Cancel any pending ghost text when user edits a document buffer.
-  ctx.on('editor/bufferDirty', () => {
-    cancel();
   });
+
+  ctx.get('layout')?.registerPanelComponent('fim-settings', (container) =>
+    mountFimConfiguration(container, getStatus, configure));
 
   ctx.command.registerCommand({
     id: 'fim.configure',
@@ -175,6 +193,18 @@ export function apply(ctx: Context): void {
       }
       return configure(params as FimConfigureParams);
     },
+  });
+
+  ctx.command.registerCommand({
+    id: 'fim.openConfiguration',
+    title: 'FIM: Open Inline Completion Settings',
+    category: 'FIM',
+    handler: () => ctx.get('layout')?.openPanel({
+      id: 'vp-fim-settings',
+      title: 'Inline Completion',
+      component: 'fim-settings',
+      location: 'right',
+    }),
   });
 
   ctx.command.registerCommand({
@@ -202,7 +232,10 @@ export function apply(ctx: Context): void {
     category: 'FIM',
     keybinding: 'Alt+\\',
     handler: async (uri: unknown, cursorOffset: unknown) => {
-      if (typeof uri !== 'string' || typeof cursorOffset !== 'number') {
+      if (uri === undefined && cursorOffset === undefined) {
+        return ctx.get('editor')?.triggerInlineCompletion() ?? false;
+      }
+      if (typeof uri !== 'string' || typeof cursorOffset !== 'number' || !Number.isFinite(cursorOffset)) {
         throw new Error('fim.triggerAtCursor requires (uri, cursorOffset)');
       }
       return triggerAtCursor(uri, cursorOffset);

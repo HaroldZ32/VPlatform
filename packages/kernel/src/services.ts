@@ -1,4 +1,5 @@
 import { Context, Service } from 'cordis';
+import { FLAG_END_OF_STREAM } from '@vplatform/contracts';
 import type {
   ActiveInstanceContext,
   AiHarnessService,
@@ -109,8 +110,23 @@ export class TransportService extends Service implements HostTransport {
 }
 
 export class DaemonClientService extends Service implements DaemonSupervisorService {
+  private transportRevision = 0;
+  private disposed = false;
+  private readonly sessionListeners = new Set<Dispose>();
+
   constructor(ctx: Context) {
     super(ctx, 'daemon');
+    const off = ctx.get('transport')?.onNotification('host/transport.closed', () => this.retire());
+    ctx.effect(() => () => {
+      this.disposed = true;
+      off?.();
+      this.retire();
+    });
+  }
+
+  private retire(): void {
+    this.transportRevision += 1;
+    for (const remove of this.sessionListeners) remove();
   }
 
   private getTransport(): HostTransport {
@@ -123,9 +139,16 @@ export class DaemonClientService extends Service implements DaemonSupervisorServ
 
   async ensureStarted(spec: DaemonLaunchSpec): Promise<DaemonHandle> {
     const transport = this.getTransport();
+    const callerCtx = this.ctx;
+    const revision = this.transportRevision;
+    const isCurrent = () => !this.disposed && this.transportRevision === revision;
+    const checkCurrent = () => {
+      if (!isCurrent()) throw new Error('Daemon handle belongs to a previous host session');
+    };
+    checkCurrent();
     const started = await transport.request<
       Record<string, unknown>,
-      { daemon_id: string; pid: number; socket_path?: string }
+      { daemon_id: string; pid: number; socket_path?: string; generation?: number; host_session?: string }
     >('host/daemon.ensureStarted', {
       daemon_id: spec.daemonId,
       plugin_id: spec.pluginId,
@@ -136,40 +159,53 @@ export class DaemonClientService extends Service implements DaemonSupervisorServ
       extra_env: spec.extraEnv,
       transport: spec.transport,
       framing: spec.framing,
+      restart_policy: spec.restartPolicy,
     });
 
-    const callerCtx = this.ctx;
+    checkCurrent();
+    const instance = {
+      daemon_id: started.daemon_id,
+      generation: started.generation,
+      host_session: started.host_session,
+    };
     return {
       daemonId: started.daemon_id,
       pid: started.pid,
       socketPath: started.socket_path,
-      request: <TParams, TResult>(method: string, params: TParams) =>
-        transport.request<unknown, TResult>('host/daemon.request', {
-          daemon_id: started.daemon_id,
-          method,
-          params,
-        }),
+      generation: instance.generation,
+      hostSession: instance.host_session,
+      request: async <TParams, TResult>(method: string, params: TParams): Promise<TResult> => {
+        checkCurrent();
+        const result = await transport.request<unknown, TResult>('host/daemon.request', { ...instance, method, params });
+        checkCurrent();
+        return result;
+      },
       notify: <TParams>(method: string, params: TParams) => {
-        void transport.request('host/daemon.notify', {
-          daemon_id: started.daemon_id,
-          method,
-          params,
-        });
+        if (isCurrent()) transport.notify('host/daemon.notify', { ...instance, method, params });
       },
       onNotification: <TParams>(method: string, handler: (params: TParams) => void): Dispose => {
+        if (!isCurrent()) return () => {};
         const off = transport.onNotification<{
           daemon_id: string;
+          generation?: number;
+          host_session?: string;
           method: string;
           params: TParams;
         }>('host/daemon.notification', (ev) => {
-          if (ev.daemon_id === started.daemon_id && ev.method === method) {
+          if (isCurrent() && ev.daemon_id === instance.daemon_id && ev.generation === instance.generation &&
+              ev.host_session === instance.host_session && ev.method === method) {
             handler(ev.params);
           }
         });
-        return trackEffect(callerCtx, off);
+        const cleanup = trackEffect(callerCtx, () => {
+          this.sessionListeners.delete(cleanup);
+          off();
+        });
+        this.sessionListeners.add(cleanup);
+        return cleanup;
       },
       stop: async () => {
-        await transport.request('host/daemon.stop', { daemon_id: started.daemon_id });
+        if (isCurrent()) await transport.request('host/daemon.stop', instance);
       },
     };
   }
@@ -1070,6 +1106,20 @@ export class WaveformKernelService extends Service implements WaveformService {
 
 // ---------------- Contract 6 & 7: Tasks, AI Verifier & Commands ----------------
 
+interface TaskFinishedNotification {
+  readonly task_id: string;
+  readonly stream_id: number;
+  readonly state: TaskCompletion['state'];
+  readonly exit_code: number | null;
+  readonly duration_ms: number;
+  readonly output_truncated: boolean;
+}
+
+type TaskOutputChannel = 'binary' | 'jsonrpc';
+
+const taskOutputEncoder = new TextEncoder();
+let nextTaskStreamId = 0x2000_0000;
+
 export class TaskClientService extends Service implements TaskService {
   constructor(ctx: Context) {
     super(ctx, 'task');
@@ -1088,50 +1138,140 @@ export class TaskClientService extends Service implements TaskService {
     onChunk?: (chunk: Uint8Array) => void,
   ): Promise<{ taskId: string; pid: number; streamId: number; done: Promise<TaskCompletion> }> {
     const transport = this.getTransport();
-    const res = await transport.request<
-      Record<string, unknown>,
-      { task_id: string; pid: number; stream_id: number }
-    >('host/task.spawn', {
-      task_id: spec.taskId,
-      label: spec.label,
-      owner_plugin_id: spec.ownerPluginId,
-      command: spec.command,
-      args: spec.args ?? [],
-      cwd: spec.cwd,
-      env_mode: spec.envMode ?? 'host-clean',
-      extra_env: spec.extraEnv ?? {},
-      kill_process_group: spec.killProcessGroup ?? true,
-      timeout_sec: spec.timeoutSec,
-    });
-
-    const streamHandle = onChunk
-      ? transport.openBinaryStream(res.stream_id, (payload) => {
-          if (payload.byteLength > 0) onChunk(payload);
-        })
-      : undefined;
-
-    const done = new Promise<TaskCompletion>((resolve) => {
-      const off = transport.onNotification<{
-        task_id: string;
-        state: TaskCompletion['state'];
-        exit_code: number | null;
-        duration_ms: number;
-        output_truncated: boolean;
-      }>('host/task.finished', (ev) => {
-        if (ev.task_id !== res.task_id) return;
-        off();
-        streamHandle?.close();
-        resolve({
-          taskId: ev.task_id,
-          state: ev.state,
-          exitCode: ev.exit_code,
-          durationMs: ev.duration_ms,
-          outputTruncated: ev.output_truncated,
-        });
+    const streamId = nextTaskStreamId++;
+    let channel: TaskOutputChannel | undefined;
+    let terminalEvent: TaskFinishedNotification | undefined;
+    let binaryEnded = false;
+    let settled = false;
+    let interruption: Error | undefined;
+    let stopStartup: ((error: Error) => void) | undefined;
+    let resolveDone: ((value: TaskCompletion) => void) | undefined;
+    let rejectDone: ((reason: unknown) => void) | undefined;
+    let stopOwnerEffect: Dispose | undefined;
+    let taskId: string | undefined;
+    let cancelOnAcknowledgement = false;
+    const earlyBinary: Uint8Array[] = [];
+    const earlyText: string[] = [];
+    const listeners: Dispose[] = [];
+    const interrupted = new Promise<Error>((resolve) => { stopStartup = resolve; });
+    const cleanup = () => {
+      for (const off of listeners.splice(0)) off();
+      stopOwnerEffect?.();
+      earlyBinary.length = 0;
+      earlyText.length = 0;
+    };
+    const cancelOwnedTask = (id: string) => {
+      void transport.request('host/task.cancel', { task_id: id, stream_id: streamId }).catch((err: unknown) => {
+        console.warn('Task cancellation after owner disposal failed', err);
       });
-    });
+    };
+    const abort = (error: Error, cancel = false) => {
+      if (settled) return;
+      settled = true;
+      interruption = error;
+      cancelOnAcknowledgement = cancel && !taskId;
+      if (cancel && taskId) cancelOwnedTask(taskId);
+      cleanup();
+      if (rejectDone) rejectDone(error);
+      else stopStartup?.(error);
+    };
+    const finish = () => {
+      if (settled || !resolveDone || !terminalEvent || (channel === 'binary' && !binaryEnded)) return;
+      settled = true;
+      cleanup();
+      resolveDone({
+        taskId: terminalEvent.task_id,
+        state: terminalEvent.state,
+        exitCode: terminalEvent.exit_code,
+        durationMs: terminalEvent.duration_ms,
+        outputTruncated: terminalEvent.output_truncated,
+      });
+    };
+    const deliver = (chunk: Uint8Array) => {
+      if (settled) return;
+      try {
+        onChunk?.(chunk);
+      } catch (err) {
+        abort(err instanceof Error ? err : new Error(String(err)));
+      }
+    };
 
-    return { taskId: res.task_id, pid: res.pid, streamId: res.stream_id, done };
+    try {
+      const stream = transport.openBinaryStream(streamId, (payload, flags) => {
+        if (settled) return;
+        if (payload.byteLength > 0 && onChunk) {
+          if (!channel) earlyBinary.push(payload);
+          else if (channel === 'binary') deliver(payload);
+        }
+        if (flags & FLAG_END_OF_STREAM) {
+          binaryEnded = true;
+          finish();
+        }
+      });
+      listeners.push(() => stream.close());
+      if (onChunk) {
+        listeners.push(transport.onNotification<{ stream_id: number; text: string }>(
+          'host/task.output', (ev) => {
+            if (settled || ev.stream_id !== streamId || !ev.text) return;
+            if (!channel) earlyText.push(ev.text);
+            else if (channel === 'jsonrpc') deliver(taskOutputEncoder.encode(ev.text));
+          },
+        ));
+      }
+      listeners.push(transport.onNotification<TaskFinishedNotification>('host/task.finished', (ev) => {
+        if (settled || ev.stream_id !== streamId) return;
+        terminalEvent = ev;
+        finish();
+      }));
+      listeners.push(transport.onNotification<{ reason: string }>('host/transport.closed', ({ reason }) => {
+        abort(new Error(`Host disconnected while running task: ${reason}`));
+      }));
+      stopOwnerEffect = trackEffect(this.ctx, () => {
+        abort(new Error(`Task owner was disposed while running '${spec.label}'`), true);
+      });
+      const starting = transport.request<
+        Record<string, unknown>,
+        { task_id: string; pid: number; stream_id: number; output_channel?: TaskOutputChannel }
+      >('host/task.spawn', {
+        task_id: spec.taskId,
+        label: spec.label,
+        owner_plugin_id: spec.ownerPluginId,
+        command: spec.command,
+        args: spec.args ?? [],
+        cwd: spec.cwd,
+        env_mode: spec.envMode ?? 'host-clean',
+        extra_env: spec.extraEnv ?? {},
+        kill_process_group: spec.killProcessGroup ?? true,
+        timeout_sec: spec.timeoutSec,
+        stream_id: streamId,
+      }).then((response) => {
+        if (response.stream_id !== streamId) throw new Error('Host returned an unexpected task stream ID');
+        taskId = response.task_id;
+        if (cancelOnAcknowledgement) cancelOwnedTask(taskId);
+        return response;
+      });
+      const res = await Promise.race([starting, interrupted]);
+      if (res instanceof Error) throw res;
+      if (interruption) throw interruption;
+
+      channel = res.output_channel ?? (transport.mode === 'mock' ? 'jsonrpc' : 'binary');
+      const done = new Promise<TaskCompletion>((resolve, reject) => {
+        resolveDone = resolve;
+        rejectDone = reject;
+      });
+      // The caller can observe completion after an intervening shutdown.
+      void done.catch(() => undefined);
+      const buffered = channel === 'binary' ? earlyBinary : earlyText.map((text) => taskOutputEncoder.encode(text));
+      for (const chunk of buffered) deliver(chunk);
+      earlyBinary.length = 0;
+      earlyText.length = 0;
+      finish();
+      return { taskId: res.task_id, pid: res.pid, streamId, done };
+    } catch (err) {
+      settled = true;
+      cleanup();
+      throw err;
+    }
   }
 
   async cancelTask(taskId: string): Promise<boolean> {
@@ -1203,6 +1343,9 @@ export class CommandKernelService extends Service implements CommandService {
   }
 
   async executeCommand<T = unknown>(id: string, ...args: unknown[]): Promise<T> {
+    await this.ctx.get('pluginLoader')?.activateForEvent(`onCommand:${id}`, {
+      skipPending: this.commands.has(id),
+    });
     const cmd = this.commands.get(id);
     if (!cmd) {
       throw new Error(`Command not found: '${id}'`);

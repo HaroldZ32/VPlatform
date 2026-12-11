@@ -536,6 +536,7 @@ test('saveDocument keeps document dirty and reports written snapshot if buffer c
 
   // Start async save of v1, then immediately edit buffer to v2 before write completes.
   const save1Promise = env.root.editor.saveDocument('/proj/race.sv');
+  await Promise.resolve();
   assert.equal(pendingWrites.length, 1);
   env.root.editor.updateBuffer('/proj/race.sv', 'module race; // v2\nendmodule\n');
 
@@ -552,6 +553,7 @@ test('saveDocument keeps document dirty and reports written snapshot if buffer c
 
   // Saving again writes v2 and clears dirty flag.
   const save2Promise = env.root.editor.saveDocument('/proj/race.sv');
+  await Promise.resolve();
   pendingWrites.shift()();
   const stateAfterSave2 = await save2Promise;
   assert.equal(stateAfterSave2.isDirty, false);
@@ -818,4 +820,74 @@ test('renderFallbackEditorPanel scrolls to requested activeRange even on two-ren
   } finally {
     globalThis.document = prevDocument;
   }
+});
+
+
+test('workspace replace refreshes clean documents and never overwrites edits made during a write', async () => {
+  const path = '/proj/replace.sv';
+  const files = new Map([[path, 'module old; endmodule\n']]);
+  const env = createMockKernelForEditor(files);
+  await env.init();
+  await env.root.use(VEditEditorService, { openPanelOnStart: false });
+  const editor = env.root.editor;
+  const doc = await editor.openFile(path);
+  const lock = () => editor.withExternalWrites([path], async () => {
+    files.set(path, 'module new; endmodule\n');
+    return { value: 'done', modifiedPaths: [path] };
+  });
+  editor.updateBuffer(doc.uri, '// dirty\n');
+  await assert.rejects(lock(), /save or close/i);
+  assert.equal(files.get(path), 'module old; endmodule\n');
+  editor.updateBuffer(doc.uri, files.get(path));
+  assert.equal(await lock(), 'done');
+  assert.equal(editor.getDocumentText(doc.uri), files.get(path));
+  assert.equal(editor.getDocumentState(doc.uri).isDirty, false);
+
+  let finishWrite;
+  const replacing = editor.withExternalWrites([path], () => new Promise((resolve) => {
+    finishWrite = () => {
+      files.set(path, 'module replaced; endmodule\n');
+      resolve({ value: 'partial', modifiedPaths: [path] });
+    };
+  }));
+  editor.updateBuffer(doc.uri, '// new edit\n');
+  await assert.rejects(editor.saveDocument(doc.uri), /in progress/);
+  finishWrite();
+  assert.equal(await replacing, 'partial');
+  assert.equal(editor.getDocumentText(doc.uri), '// new edit\n');
+  await assert.rejects(editor.saveDocument(doc.uri), /changed on disk/);
+  assert.equal(files.get(path), 'module replaced; endmodule\n');
+  await env.root.fiber.dispose();
+});
+
+test('patch approval rejects closed, reopened, and changed-then-restored documents', async () => {
+  const path = '/proj/preview.sv';
+  const originalText = 'module old; endmodule\n';
+  const env = createMockKernelForEditor(new Map([[path, originalText]]));
+  await env.init();
+  const reviewers = [];
+  await env.root.use(VEditEditorService, {
+    openPanelOnStart: false,
+    diffReviewer: () => new Promise((resolve) => reviewers.push(resolve)),
+  });
+  const editor = env.root.editor;
+  const documentRevision = await editor.openFile(path);
+  const request = { uri: documentRevision.uri, title: 'Rename', originalText, proposedText: 'module new; endmodule\n' };
+  const closing = editor.previewPatchDiff({ ...request, documentRevision });
+  await Promise.resolve();
+  editor.closeDocument(path);
+  assert.equal(await closing, 'rejected');
+  const reopened = await editor.openFile(path);
+  assert.notEqual(documentRevision.documentId, reopened.documentId);
+  reviewers.shift()('accepted');
+  assert.equal(await editor.previewPatchDiff({ ...request, documentRevision }), 'rejected');
+
+  const editing = editor.previewPatchDiff({ ...request, documentRevision: reopened });
+  await Promise.resolve();
+  editor.updateBuffer(path, '// new edit\n');
+  editor.updateBuffer(path, originalText);
+  reviewers.shift()('accepted');
+  assert.equal(await editing, 'rejected');
+  assert.equal(editor.getDocumentText(path), originalText);
+  await env.root.fiber.dispose();
 });

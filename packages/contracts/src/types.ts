@@ -15,6 +15,7 @@ export interface HostTransport {
   readonly mode: 'micro-client-stdio' | 'tauri-ipc' | 'remote-ssh-stdio' | 'mock';
   request<TParams, TResult>(method: string, params: TParams): Promise<TResult>;
   notify<TParams>(method: string, params: TParams): void;
+  /** Reconnectable transports publish host/transport.closed before admitting a new host session. */
   onNotification<TParams>(method: string, handler: (params: TParams) => void): Dispose;
   openBinaryStream(
     streamId: number,
@@ -33,12 +34,16 @@ export interface DaemonLaunchSpec {
   readonly transport?: DaemonTransportKind;
   readonly framing?: DaemonFramingKind;
   readonly multiplexed?: boolean;
+  readonly restartPolicy?: 'never' | 'on-crash';
 }
 
 export interface DaemonHandle {
   readonly daemonId: string;
   readonly pid: number;
   readonly socketPath?: string;
+  readonly generation?: number;
+  /** Identifies the host session that assigned this process generation. */
+  readonly hostSession?: string;
   request<TParams, TResult>(method: string, params: TParams): Promise<TResult>;
   notify<TParams>(method: string, params: TParams): void;
   onNotification<TParams>(method: string, handler: (params: TParams) => void): Dispose;
@@ -101,6 +106,8 @@ export interface TargetSnapshot {
   readonly sourceFiles: string[];
   readonly externalFiles: string[];
   readonly includeDirs: string[];
+  readonly libDirs?: readonly string[];
+  readonly librarySourceFiles?: readonly string[];
   readonly defines: string[];
   readonly libdbPaths: string[];
   readonly constraintPaths: string[];
@@ -179,6 +186,8 @@ export interface WorkspaceOpenResult {
 
 export type WatchedAssetKind =
   | 'libdb'
+  | 'library_dir'
+  | 'library_source'
   | 'constraint'
   | 'policy'
   | 'waiver'
@@ -204,6 +213,7 @@ export interface WatchedAssetChange {
 export interface WorkspaceHotReloadResult {
   readonly reloaded: boolean;
   readonly changedAssets: WatchedAssetChange[];
+  readonly configWarnings?: WorkspaceConfigWarning[];
   readonly snapshot?: TargetSnapshot;
   readonly targets?: WorkspaceTargetSummary[];
   readonly watchedAssets: WatchedAssetStatus[];
@@ -356,19 +366,24 @@ export interface PatchVerificationBadge {
   readonly newErrorCount: number;
 }
 
+export interface EditorDocumentRevision {
+  readonly documentId: number;
+  readonly version: number;
+}
+
 export interface PatchPreviewRequest {
   readonly title: string;
   readonly uri: string;
+  readonly documentRevision?: EditorDocumentRevision;
   readonly originalText: string;
   readonly proposedText: string;
   readonly verificationBadge?: PatchVerificationBadge;
 }
 
-export interface EditorDocumentState {
+export interface EditorDocumentState extends EditorDocumentRevision {
   readonly uri: string;
   readonly path: string;
   readonly languageId: string;
-  readonly version: number;
   readonly isDirty: boolean;
   readonly lineCount: number;
   readonly activeRange?: LspRange0Based;
@@ -384,9 +399,17 @@ export interface EditorService {
   saveDocument(uri: string): Promise<EditorDocumentState>;
   closeDocument(uri: string): void;
   getDocumentText(uri: string): string | undefined;
+  getDocumentState(uri: string): EditorDocumentState | undefined;
+  /** Blocks overlapping saves and refreshes clean buffers for files the operation wrote. */
+  withExternalWrites<T>(
+    paths: readonly string[],
+    write: () => Promise<{ readonly value: T; readonly modifiedPaths: readonly string[] }>,
+  ): Promise<T>;
   getDiagnosticsForUri(uri: string): ReadonlyArray<LspDiagnosticItem>;
   getDecorations(uri: string): ReadonlyArray<EditorDecorationSpec>;
+  /** Applies an accepted patch to the reviewed document and revision before resolving. */
   previewPatchDiff(req: PatchPreviewRequest): Promise<'accepted' | 'rejected'>;
+  triggerInlineCompletion(): Promise<boolean>;
   registerInlayProvider(
     id: string,
     provider: (uri: string, range: LspRange0Based) => Promise<InlayHintItem[]>,
@@ -654,6 +677,11 @@ export interface TaskCompletion {
 }
 
 export interface TaskService {
+  /**
+   * `done` resolves from the host's final status after output drains. It rejects if the host
+   * disconnects first or the calling plugin is disposed. Disposal stops delivery and requests
+   * cancellation of any task the host started, including a spawn still awaiting acknowledgement.
+   */
   spawnTask(
     spec: TaskSpawnSpec,
     onChunk?: (chunk: Uint8Array) => void,
@@ -762,7 +790,9 @@ export interface PluginStatusRecord {
 
 export interface PluginLoaderService {
   registerDiscovered(records: ReadonlyArray<DiscoveredPluginRecord>): void;
-  activateForEvent(eventName: string): Promise<void>;
+  activateForEvent(eventName: string, options?: { readonly skipPending?: boolean }): Promise<void>;
+  activateForWorkspace(rootDir: string): Promise<void>;
+  listActivationCommands(): readonly string[];
   mountPlugin(id: string): Promise<void>;
   unmountPlugin(id: string): Promise<void>;
   listStatuses(): ReadonlyArray<PluginStatusRecord>;
