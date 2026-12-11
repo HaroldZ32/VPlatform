@@ -11,6 +11,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
+# shellcheck source=system-library-notices.sh
+source "${SCRIPT_DIR}/system-library-notices.sh"
 cd "${REPO_ROOT}"
 
 VERSION="$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)"
@@ -33,6 +35,7 @@ zstd -d -c "${ARCHIVE}" | tar -xf - -C "${TMP_EXTRACT}"
 BUNDLE_DIR="${TMP_EXTRACT}/vplatform-${VERSION}-linux-x86_64"
 CANON_BUNDLE="$(cd -- "${BUNDLE_DIR}" && pwd -P)"
 CANON_RUNTIME="${CANON_BUNDLE}/runtime"
+verify_system_library_notices "${CANON_BUNDLE}" | tee "${EVIDENCE_DIR}/07-system-library-notices.log"
 
 if [[ ! -x "${CANON_BUNDLE}/vplatform" ]]; then
     echo "error: extracted bundle missing executable vplatform launcher" >&2
@@ -175,12 +178,27 @@ fi
 SDK_TMP="${TMP_EXTRACT}/sdk-verify"
 mkdir -p "${SDK_TMP}/shared-plugins"
 tar -xzf "${SDK_ARCHIVE}" -C "${SDK_TMP}"
-SDK_BIN="${SDK_TMP}/vplatform-sdk-${VERSION}/bin/vp-plugin"
-"${SDK_BIN}" init vp-ext-verify --dir "${SDK_TMP}/src-vp-ext-verify" --sdk-path "${SDK_TMP}/vplatform-sdk-${VERSION}" >/dev/null
-node "${SDK_TMP}/src-vp-ext-verify/scripts/build.mjs" >/dev/null
-"${SDK_BIN}" validate "${SDK_TMP}/src-vp-ext-verify" >/dev/null
-"${SDK_BIN}" pack "${SDK_TMP}/src-vp-ext-verify" --out "${SDK_TMP}/vp-ext-verify.vpext" >/dev/null
-"${SDK_BIN}" unpack "${SDK_TMP}/vp-ext-verify.vpext" --dest "${SDK_TMP}/shared-plugins" >/dev/null
+SDK_DIR="${SDK_TMP}/vplatform-sdk-${VERSION}"
+SDK_BIN="${SDK_DIR}/bin/vp-plugin"
+GENERATED_PLUGIN="${SDK_TMP}/vp-ext-verify"
+{
+    node --version
+    for alias_name in vp-plugin create-vp-plugin; do
+        sdk_version="$("${SDK_DIR}/bin/${alias_name}" --version)"
+        printf '%s --version = %s\n' "${alias_name}" "${sdk_version}"
+        if [[ "${sdk_version}" != "${VERSION}" ]]; then
+            echo "error: ${alias_name} reported '${sdk_version}', expected SDK version '${VERSION}'" >&2
+            exit 1
+        fi
+    done
+    "${SDK_BIN}" init vp-ext-verify --dir "${GENERATED_PLUGIN}" --sdk-path "${SDK_TMP}/vplatform-sdk-${VERSION}"
+    node "${GENERATED_PLUGIN}/scripts/build.mjs"
+    node --test "${GENERATED_PLUGIN}/tests/plugin.test.mjs"
+    "${SDK_BIN}" validate "${GENERATED_PLUGIN}"
+    "${SDK_BIN}" pack "${GENERATED_PLUGIN}" --out "${SDK_TMP}/vp-ext-verify.vpext"
+    "${SDK_BIN}" unpack "${SDK_TMP}/vp-ext-verify.vpext" --dest "${SDK_TMP}/shared-plugins"
+} > "${EVIDENCE_DIR}/05-sdk-and-launcher.log" 2>&1
+grep -Fxq 'Built web/index.mjs (node-offline-strip)' "${EVIDENCE_DIR}/05-sdk-and-launcher.log"
 
 SDK_SC_OUT="$(VPLATFORM_PLUGIN_PATH="${SDK_TMP}/shared-plugins" "${CANON_BUNDLE}/vplatform" --selfcheck)"
 SDK_PLUG_COUNT="$(extract_kv "${SDK_SC_OUT}" plugins_active)"
@@ -254,7 +272,7 @@ try {
     echo "sdk_archive=${SDK_ARCHIVE}"
     echo "sdk_selfcheck=${SDK_SC_OUT}"
     echo "five_fd_launcher=${FIVE_FD_OUT}"
-} > "${EVIDENCE_DIR}/05-sdk-and-launcher.log"
+} >> "${EVIDENCE_DIR}/05-sdk-and-launcher.log"
 echo "    PASS: ${FIVE_FD_OUT}"
 
 echo "==> Runtime verification PASSED (evidence saved to ${EVIDENCE_DIR})"

@@ -14,6 +14,7 @@ import path from 'node:path';
 import {
   packVpext,
   scaffoldPlugin,
+  SDK_HOST_VERSION,
   unpackVpext,
   validatePluginDir,
 } from '../dist/index.js';
@@ -22,10 +23,13 @@ function printHelp() {
   console.log(`VPlatform External Plugin SDK CLI (create-vp-plugin)
 
 Usage:
+  create-vp-plugin --version
   create-vp-plugin init <plugin-id> [options]
-  create-vp-plugin validate <plugin-dir> [--host-version 0.1.0] [--allow-unbuilt]
-  create-vp-plugin pack <plugin-dir> [--out <file.vpext>] [--format tar.zst|tar.gz]
-  create-vp-plugin unpack <archive.vpext> --dest <plugins-dir> [--overwrite]
+  create-vp-plugin validate <plugin-dir> [--host-version <ver>] [--allow-unbuilt]
+  create-vp-plugin pack <plugin-dir> [--out <file.vpext>] [--format tar.zst|tar.gz] [--host-version <ver>]
+  create-vp-plugin unpack <archive.vpext> --dest <plugins-dir> [--overwrite] [--host-version <ver>]
+
+The host version defaults to the SDK version (${SDK_HOST_VERSION}).
 
 Init Options:
   --dir <path>         Target directory (default: ./<plugin-id>)
@@ -82,6 +86,10 @@ function parseFlags(args) {
 
 function main() {
   const argv = process.argv.slice(2);
+  if (argv.length === 1 && argv[0] === '--version') {
+    console.log(SDK_HOST_VERSION);
+    return;
+  }
   if (argv.length === 0 || argv.includes('--help') || argv.includes('-h')) {
     printHelp();
     process.exit(0);
@@ -119,7 +127,7 @@ function main() {
     if (cmd === 'validate') {
       const dir = positional[0] ?? '.';
       const hostVersion =
-        typeof flags.get('host-version') === 'string' ? flags.get('host-version') : '0.1.0';
+        typeof flags.get('host-version') === 'string' ? flags.get('host-version') : undefined;
       const res = validatePluginDir(path.resolve(dir), {
         hostVersion,
         requireBuiltWeb: !Boolean(flags.get('allow-unbuilt')),
@@ -149,7 +157,7 @@ function main() {
         outFile: typeof flags.get('out') === 'string' ? flags.get('out') : undefined,
         format,
         hostVersion:
-          typeof flags.get('host-version') === 'string' ? flags.get('host-version') : '0.1.0',
+          typeof flags.get('host-version') === 'string' ? flags.get('host-version') : undefined,
       });
       console.log(`Packed ${res.pluginId}@${res.version} (${res.format}, ${res.sizeBytes} bytes)`);
       console.log(`  archive: ${res.archivePath}`);
@@ -168,7 +176,7 @@ function main() {
         destDir: path.resolve(dest),
         overwrite: Boolean(flags.get('overwrite')),
         hostVersion:
-          typeof flags.get('host-version') === 'string' ? flags.get('host-version') : '0.1.0',
+          typeof flags.get('host-version') === 'string' ? flags.get('host-version') : undefined,
       });
       console.log(
         `Unpacked ${res.pluginId}@${res.manifest.plugin.version} (${res.format}) -> ${res.installedDir}`,

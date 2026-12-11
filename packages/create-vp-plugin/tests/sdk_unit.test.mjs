@@ -10,6 +10,7 @@ import {
   parseSemVer,
   parseToml,
   parseVersionReq,
+  satisfiesHostVersionReq,
   satisfiesVersionReq,
   scaffoldPlugin,
   unpackVpext,
@@ -118,6 +119,24 @@ test('Rust-compatible SemVer VersionReq matcher enforces comma-separated compara
   const badSpaceReq = parseVersionReq('>=0.1.0 <1.0.0');
   assert.equal(badSpaceReq.ok, false);
   assert.match(badSpaceReq.error, /comma-separated/);
+});
+
+test('platform RC compatibility preserves stable bounds and explicit prerelease constraints', () => {
+  for (const [version, range, accepted] of [
+    ['0.1.0-rc.1', '>=0.1.0, <1.0.0', true],
+    ['0.1.1', '>=0.1.0, <1.0.0', true],
+    ['0.2.0', '>=0.1.0, <1.0.0', true],
+    ['0.1.0-beta.1', '>=0.1.0, <1.0.0', false],
+    ['1.0.0-rc.1', '>=0.1.0, <1.0.0', false],
+    ['0.2.0-rc.1', '>=0.2.0-rc.2, <0.3.0', false],
+    ['0.2.0-rc.2', '>=0.2.0-rc.2, <0.3.0', true],
+    ['0.2.1-rc.1', '>=0.2.0-rc.2, <0.3.0', false],
+  ]) {
+    const host = parseSemVer(version);
+    const req = parseVersionReq(range);
+    assert.ok(host && req.ok);
+    assert.equal(satisfiesHostVersionReq(host, req.comparators), accepted, `${version}: ${range}`);
+  }
 });
 
 test('validatePluginDir accepts real bundled plugin and rejects negative controls', () => {
@@ -370,6 +389,45 @@ test('create-vp-plugin CLI executes init, validate (boolean flag before dir), pa
     );
     assert.match(unpackOut, /Unpacked vp-ext-cli-demo@0\.1\.0/);
     assert.ok(fs.existsSync(path.join(installRoot, 'vp-ext-cli-demo', 'web', 'index.mjs')));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('CLI uses the distributed SDK version unless a host version is supplied', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vp-sdk-version-'));
+  try {
+    for (const dir of ['bin', 'dist']) {
+      fs.cpSync(path.join(PKG_ROOT, dir), path.join(tmp, dir), { recursive: true });
+    }
+    const packageMetadata = JSON.parse(fs.readFileSync(path.join(PKG_ROOT, 'package.json'), 'utf8'));
+    const rcVersion = '0.2.0-rc.1';
+    fs.writeFileSync(path.join(tmp, 'package.json'), JSON.stringify({
+      ...packageMetadata, version: rcVersion,
+    }));
+    for (const [installDir, version] of [[PKG_ROOT, packageMetadata.version], [tmp, rcVersion]]) {
+      const links = fs.mkdtempSync(path.join(tmp, 'bin-links-'));
+      for (const alias of ['vp-plugin', 'create-vp-plugin']) {
+        const executable = path.join(links, alias);
+        fs.symlinkSync(path.resolve(installDir, packageMetadata.bin[alias]), executable);
+        const result = spawnSync(process.execPath, [executable, '--version'], { encoding: 'utf8' });
+        assert.equal(result.status, 0, `${alias}: ${result.stderr}`);
+        assert.equal(result.stdout, `${version}\n`);
+        assert.equal(result.stderr, '');
+      }
+    }
+    const cli = path.join(tmp, 'bin', 'create-vp-plugin.mjs');
+    const plugin = path.join(tmp, 'vp-ext-rc-demo');
+    const run = (...args) => spawnSync(process.execPath, [cli, ...args], { encoding: 'utf8' });
+    const init = run('init', 'vp-ext-rc-demo', '--dir', plugin);
+    assert.equal(init.status, 0, init.stderr);
+    const manifest = path.join(plugin, 'plugin.toml');
+    fs.writeFileSync(manifest, fs.readFileSync(manifest, 'utf8').replace('>=0.1.0, <1.0.0', '>=0.2.0, <0.3.0'));
+    const validate = run('validate', plugin, '--allow-unbuilt');
+    assert.equal(validate.status, 0, validate.stderr);
+    const override = run('validate', plugin, '--allow-unbuilt', '--host-version', '0.1.0');
+    assert.equal(override.status, 1, override.stdout);
+    assert.match(override.stderr, /0\.1\.0/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

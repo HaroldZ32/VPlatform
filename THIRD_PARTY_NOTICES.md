@@ -26,6 +26,7 @@ This repository enforces strict license boundaries via `deny.toml` (`cargo-deny`
 | :--- | :--- | :--- |
 | `cordis` | MIT | Spatiotemporal composable plugin micro-kernel (`Context`, `Service`, `Fiber`, `ctx.effect`) |
 | `dockview-core` | MIT | Framework-agnostic IDE docking, split views, popout layout manager |
+| `@xterm/xterm` / `@xterm/addon-fit` | MIT | ANSI terminal rendering, keyboard input, and PTY fitting |
 | `esbuild` (dev) | MIT | Fast reproducible frontend ESM bundling |
 | `typescript` (dev) | Apache-2.0 | Static type checking and declaration emit |
 | `@types/node` (dev) | MIT | Node.js TypeScript definitions for host bridge and tests |
@@ -34,3 +35,7 @@ This repository enforces strict license boundaries via `deny.toml` (`cargo-deny`
 ## 3. Portable High-Version Linux Runtime Closure (`packaging/runtime/`)
 
 When assembling portable Linux server distributions (`vplatform-<ver>-linux-x86_64.tar.zst`) for legacy CentOS 7.9 (`glibc 2.17`) interoperability, `packaging/runtime/assemble-runtime.sh` bundles the build host's system dynamic linker (`ld-linux-x86-64.so.2`) and transitive shared libraries (`glibc`, `libgcc_s`, etc.) into `runtime/lib/` alongside `runtime-manifest.txt` and open-license fonts (e.g., DejaVu Fonts / Noto Sans CJK under OFL-1.1) when available on the build host. Exact component paths and SHA-256 digests are recorded per release in `runtime-manifest.txt` and `SHA256SUMS`.
+
+The desktop archive redistributes Electron with its MIT license at `shell/electron/LICENSE` and Chromium and third-party notices at `shell/electron/LICENSES.chromium.html`. Its Linux GUI libraries come from the build distribution and are isolated under `shell/electron/syslib/`. The separately built headless archive omits the Electron distribution and its GUI libraries. [Electron Linux x64 releases](https://github.com/electron/electron/releases)
+
+Both archives include `system-library-provenance.tsv`, which records the archive path and SHA-256, the original and canonical build-host paths, and the Debian or Ubuntu binary and source package versions for each copied system shared library and loader. The referenced package copyright files and packaged license notices are under `licenses/system-packages/`. The standard license texts referenced by those copyright files are under `licenses/common-licenses/`. The system libraries carry their respective third-party terms. This inventory supplies attribution and package provenance for reviewing those terms.

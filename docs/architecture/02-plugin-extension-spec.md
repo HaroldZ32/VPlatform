@@ -37,6 +37,8 @@ VPlatform 的所有插件无论物理位置在母仓还是外部独立仓库，�
 
 ### 2.1 `plugin.toml` 标准清单 Schema
 
+`engines.vplatform` 使用 Cargo SemVer 范围语法，多条比较条件用逗号分隔，例如 `>=0.1.0, <1.0.0`。当宿主版本为 `X.Y.Z-rc.N` 且范围只含稳定版比较条件时，按 `X.Y.Z` 判定兼容性，范围的上下界仍然生效。显式含预发布比较条件的范围，以及其他预发布宿主版本，按 Cargo SemVer 的预发布规则判定。
+
 ```toml
 schema_version = 1
 
@@ -49,7 +51,7 @@ description = "Concise human-readable description"
 kind = "external"                    # "builtin" | "bundled" | "external"
 
 [engines]
-vplatform = ">=0.1.0 <1.0.0"         # SemVer 兼容范围；不兼容时跳过加载并在状态面板清晰提示
+vplatform = ">=0.1.0, <1.0.0"         # SemVer 兼容范围；不兼容时跳过加载并在状态面板清晰提示
 
 [activation]
 # 惰性激活事件列表；满足任意一条时才加载前端 ESM 与拉起受管进程，避免未用插件白占内存
@@ -156,7 +158,7 @@ license = "MIT"                      # 适配层代码 MIT；bin/vericore-cli �
 kind = "bundled"
 
 [engines]
-vplatform = ">=0.1.0 <1.0.0"
+vplatform = ">=0.1.0, <1.0.0"
 
 [activation]
 events = ["onLanguage:systemverilog", "onLanguage:verilog", "onProfile:rtl-dev", "onProfile:lint-signoff"]
@@ -207,7 +209,7 @@ license = "MIT"
 kind = "external"
 
 [engines]
-vplatform = ">=0.1.0 <1.0.0"
+vplatform = ">=0.1.0, <1.0.0"
 
 [activation]
 events = [
@@ -261,7 +263,7 @@ license = "MIT"
 kind = "external"
 
 [engines]
-vplatform = ">=0.1.0 <1.0.0"
+vplatform = ">=0.1.0, <1.0.0"
 
 [activation]
 events = [

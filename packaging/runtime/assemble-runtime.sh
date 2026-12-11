@@ -9,16 +9,20 @@ set -euo pipefail
 #    complete `.so` closure (`libc`, `libgcc_s`, `libstdc++`, `libm`, `libz`, ...)
 #    into `runtime/` so both `vplatform-host` and modern C++20/Rust plugins
 #    execute on legacy CentOS 7.9 (`glibc 2.17`) without root or FUSE.
-# 2. Enforces MIT/permissive library hygiene (rejects banned GPL/LGPL system libs).
+# 2. Applies the private runtime library exclusion list and stages system package notices.
 # 3. Generates the top-level `vplatform` launcher that snapshots clean host
 #    environment variables (`VP_ORIG_*`) BEFORE setting `VP_RUNTIME_ROOT`, enabling
 #    zero-leak `HostCleanEnv` for host EDA tools, PTY terminals, and cocotb VPI.
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
+# shellcheck source=system-library-notices.sh
+source "${SCRIPT_DIR}/system-library-notices.sh"
 cd "${REPO_ROOT}"
 
-ELECTRON_DIR="${VPLATFORM_ELECTRON_DIR:-}"
+ELECTRON_DIR=""
+ELECTRON_ARCHIVE=""
+HEADLESS=0
 EXTRA_PLUGINS=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -27,8 +31,20 @@ while [[ $# -gt 0 ]]; do
                 echo "error: --with-electron requires a directory path" >&2
                 exit 2
             fi
-            ELECTRON_DIR="$2"
+            ELECTRON_DIR="$(realpath -e -- "$2")"
             shift 2
+            ;;
+        --electron-archive)
+            if [[ $# -lt 2 ]]; then
+                echo "error: --electron-archive requires a ZIP path" >&2
+                exit 2
+            fi
+            ELECTRON_ARCHIVE="$(realpath -e -- "$2")"
+            shift 2
+            ;;
+        --headless)
+            HEADLESS=1
+            shift
             ;;
         --with-plugin)
             if [[ $# -lt 2 ]]; then
@@ -39,7 +55,7 @@ while [[ $# -gt 0 ]]; do
             shift 2
             ;;
         -h|--help)
-            echo "Usage: $0 [--with-electron <electron-dist-dir>] [--with-plugin <dir-or-.vpext> ...]" >&2
+            echo "Usage: $0 [--headless | --electron-archive <zip> | --with-electron <dev-dist-dir>] [--with-plugin <dir-or-.vpext> ...]" >&2
             exit 0
             ;;
         *)
@@ -48,6 +64,15 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if { [[ "${HEADLESS}" -eq 1 ]] && [[ -n "${ELECTRON_DIR}${ELECTRON_ARCHIVE}" ]]; } ||
+   [[ -n "${ELECTRON_DIR}" && -n "${ELECTRON_ARCHIVE}" ]]; then
+    echo "error: --headless, --electron-archive, and --with-electron are mutually exclusive" >&2
+    exit 2
+fi
+if [[ "${HEADLESS}" -eq 0 && -z "${ELECTRON_DIR}${ELECTRON_ARCHIVE}" && -n "${VPLATFORM_ELECTRON_DIR:-}" ]]; then
+    ELECTRON_DIR="$(realpath -e -- "${VPLATFORM_ELECTRON_DIR}")"
+fi
 
 VERSION="$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)"
 if [[ -z "${VERSION}" ]]; then
@@ -59,23 +84,21 @@ SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct 2>/dev/null ||
 export SOURCE_DATE_EPOCH
 
 OUT_ROOT="${REPO_ROOT}/packaging/runtime/out"
+if [[ "${HEADLESS}" -eq 1 ]]; then
+    OUT_ROOT="${OUT_ROOT}/headless-stage"
+fi
 BUNDLE_NAME="vplatform-${VERSION}-linux-x86_64"
 BUNDLE_DIR="${OUT_ROOT}/${BUNDLE_NAME}"
 
 HOST_BIN="${REPO_ROOT}/target/release/vplatform-host"
 WEB_DIST="${REPO_ROOT}/shells/micro-client/dist/web"
 SHELL_DIST="${REPO_ROOT}/shells/micro-client/dist/shell"
-CONTRACTS_DIST="${REPO_ROOT}/packages/contracts/dist"
 
-if [[ ! -x "${HOST_BIN}" ]]; then
-    echo "==> Building release vplatform-host..."
-    cargo build --release -p vplatform-host
-fi
-
-if [[ ! -f "${WEB_DIST}/index.html" || ! -f "${SHELL_DIST}/main.mjs" || ! -f "${SHELL_DIST}/preload.cjs" || ! -f "${CONTRACTS_DIST}/index.js" ]]; then
-    echo "==> Building TypeScript workspace & Micro-Client web/shell bundles..."
-    pnpm -r build
-fi
+# Rebuild against the current manifests so a version rehearsal cannot reuse stale outputs.
+echo "==> Building release vplatform-host..."
+cargo build --locked --release -p vplatform-host
+echo "==> Building TypeScript workspace & Micro-Client web/shell bundles..."
+pnpm -r build
 
 echo "==> Verifying host binary LDD closure before bundling..."
 bash "${REPO_ROOT}/scripts/check-ldd-closure.sh" "${HOST_BIN}"
@@ -99,8 +122,7 @@ if [[ -z "${INTERP_PATH}" || ! -r "${INTERP_PATH}" ]]; then
     echo "error: unable to locate PT_INTERP dynamic linker from ${HOST_BIN}" >&2
     exit 1
 fi
-cp -L "${INTERP_PATH}" "${BUNDLE_DIR}/runtime/ld-linux-x86-64.so.2"
-chmod 0755 "${BUNDLE_DIR}/runtime/ld-linux-x86-64.so.2"
+stage_system_library "${INTERP_PATH}" runtime/ld-linux-x86-64.so.2
 
 # 2. Bundle transitive `.so` closure for `vplatform-host` plus standard modern C++/system
 #    shared libraries required by out-of-tree C++20/Rust EDA plugins on CentOS 7.9.
@@ -125,8 +147,7 @@ bundle_so() {
         return 0
     fi
 
-    cp -L "${src_path}" "${BUNDLE_DIR}/runtime/lib/${soname}"
-    chmod 0755 "${BUNDLE_DIR}/runtime/lib/${soname}"
+    stage_system_library "${src_path}" "runtime/lib/${soname}"
     BUNDLED_LIBS["${soname}"]="${src_path}"
 }
 
@@ -208,26 +229,34 @@ cp -a "${WEB_DIST}/." "${BUNDLE_DIR}/web/"
 cp -a "${SHELL_DIST}/." "${BUNDLE_DIR}/shell/"
 touch "${BUNDLE_DIR}/plugins/.keep" "${BUNDLE_DIR}/tools/packs/.keep"
 
-# Optional: embed Electron runtime + isolated GUI syslib closure + execve shim for turnkey offline GUI launch.
-# Core `runtime/lib/` stays strictly pure (minimal C/C++ runtime only); Electron's GTK3/NSS/X11/XCB closure
-# lives isolated in `shell/electron/syslib/` and is never exposed to `vplatform-host` or `HostCleanEnv` tools.
-if [[ -n "${ELECTRON_DIR}" ]]; then
-    if [[ ! -x "${ELECTRON_DIR}/electron" ]]; then
-        echo "error: --with-electron directory missing executable 'electron': ${ELECTRON_DIR}" >&2
-        exit 1
+# Electron and its GTK3/NSS/X11/XCB closure stay isolated from runtime/lib and HostCleanEnv.
+ELECTRON_SOURCE=headless
+if [[ "${HEADLESS}" -eq 0 ]]; then
+    ELECTRON_STAGE="${BUNDLE_DIR}/shell/electron"
+    if [[ -n "${ELECTRON_DIR}" ]]; then
+        ELECTRON_SOURCE=developer-override
+        if [[ ! -x "${ELECTRON_DIR}/electron" || ! -s "${ELECTRON_DIR}/LICENSE" ||
+              ! -s "${ELECTRON_DIR}/LICENSES.chromium.html" ]]; then
+            echo "error: --with-electron requires an Electron distribution with its license files" >&2
+            exit 1
+        fi
+        mkdir -p "${ELECTRON_STAGE}"
+        cp -a "${ELECTRON_DIR}/." "${ELECTRON_STAGE}/"
+    else
+        bash "${SCRIPT_DIR}/stage-electron.sh" "${ELECTRON_STAGE}" "${OUT_ROOT}/cache" "${ELECTRON_ARCHIVE}"
+        ELECTRON_SOURCE=pinned-archive
     fi
+    ELECTRON_DIR="${ELECTRON_STAGE}"
     if ! command -v gcc >/dev/null 2>&1 && ! command -v cc >/dev/null 2>&1; then
-        echo "error: C compiler ('gcc' or 'cc') is required to build libvp_exec_shim.so for --with-electron" >&2
+        echo "error: C compiler ('gcc' or 'cc') is required to build libvp_exec_shim.so" >&2
         exit 1
     fi
-    echo "==> Embedding Electron runtime + isolated GUI closure from ${ELECTRON_DIR}..."
-    mkdir -p "${BUNDLE_DIR}/shell/electron/syslib"
-    cp -a "${ELECTRON_DIR}/." "${BUNDLE_DIR}/shell/electron/"
+    echo "==> Embedding Electron runtime and isolated GUI libraries..."
+    mkdir -p "${ELECTRON_STAGE}/syslib"
 
     # Co-locate a 230KB copy of private ld-linux inside shell/electron/ so dirname(/proc/self/exe)
     # resolves icudtl.dat, v8_context_snapshot.bin, and *.pak directly inside shell/electron/.
-    cp -L "${INTERP_PATH}" "${BUNDLE_DIR}/shell/electron/ld-linux-x86-64.so.2"
-    chmod 0755 "${BUNDLE_DIR}/shell/electron/ld-linux-x86-64.so.2"
+    stage_system_library "${INTERP_PATH}" shell/electron/ld-linux-x86-64.so.2
 
     CC_BIN="$(command -v gcc || command -v cc)"
     "${CC_BIN}" -O2 -shared -fPIC -Wall -Wextra \
@@ -237,13 +266,16 @@ if [[ -n "${ELECTRON_DIR}" ]]; then
 
     collect_electron_syslibs() {
         local elf="$1"
-        local line soname resolved
+        local line soname resolved dependencies
+        dependencies="$(LC_ALL=C LD_LIBRARY_PATH="${ELECTRON_DIR}" ldd "${elf}")"
         while IFS= read -r line; do
             if [[ "${line}" == *"=>"* ]]; then
                 soname="$(echo "${line}" | awk '{print $1}')"
-                resolved="$(echo "${line}" | awk '{print $3}')"
-                if [[ -z "${resolved}" || "${resolved}" == "not" || ! -r "${resolved}" ]]; then
-                    continue
+                resolved="${line#*=> }"
+                resolved="${resolved% \(0x*\)}"
+                if [[ "${resolved}" != /* || ! -r "${resolved}" ]]; then
+                    echo "error: Electron dependency ${soname} is unresolved for ${elf}" >&2
+                    exit 1
                 fi
                 if [[ "${soname}" == linux-vdso* || "${soname}" == ld-linux* ]]; then
                     continue
@@ -251,13 +283,15 @@ if [[ -n "${ELECTRON_DIR}" ]]; then
                 if [[ -f "${BUNDLE_DIR}/runtime/lib/${soname}" || -f "${BUNDLE_DIR}/shell/electron/${soname}" || -f "${BUNDLE_DIR}/shell/electron/syslib/${soname}" ]]; then
                     continue
                 fi
-                cp -L "${resolved}" "${BUNDLE_DIR}/shell/electron/syslib/${soname}"
-                chmod 0755 "${BUNDLE_DIR}/shell/electron/syslib/${soname}"
+                stage_system_library "${resolved}" "shell/electron/syslib/${soname}"
             fi
-        done < <(LD_LIBRARY_PATH="${ELECTRON_DIR}" ldd "${elf}" 2>/dev/null || true)
+        done <<< "${dependencies}"
     }
 
     collect_electron_syslibs "${ELECTRON_DIR}/electron"
+    for electron_lib in "${ELECTRON_DIR}"/*.so; do
+        collect_electron_syslibs "${electron_lib}"
+    done
 
     # Bundle Chromium Ozone X11/XCB & NSS runtime dlopen'd libraries (absent from static ldd).
     for extra_gui_so in \
@@ -268,8 +302,7 @@ if [[ -n "${ELECTRON_DIR}" ]]; then
         libsoftokn3.so libfreeblpriv3.so libnssckbi.so libnssdbm3.so libsqlite3.so.0; do
         resolved_gui="$(ldconfig -p 2>/dev/null | awk -v lib="${extra_gui_so}" '$1 == lib && $0 ~ /x86-64/ {print $NF; exit}')"
         if [[ -n "${resolved_gui}" && -r "${resolved_gui}" && ! -f "${BUNDLE_DIR}/runtime/lib/${extra_gui_so}" && ! -f "${BUNDLE_DIR}/shell/electron/syslib/${extra_gui_so}" ]]; then
-            cp -L "${resolved_gui}" "${BUNDLE_DIR}/shell/electron/syslib/${extra_gui_so}"
-            chmod 0755 "${BUNDLE_DIR}/shell/electron/syslib/${extra_gui_so}"
+            stage_system_library "${resolved_gui}" "shell/electron/syslib/${extra_gui_so}"
             collect_electron_syslibs "${resolved_gui}"
         fi
     done
@@ -278,8 +311,7 @@ if [[ -n "${ELECTRON_DIR}" ]]; then
         if [[ -r "${nss_extra}" ]]; then
             nss_base="$(basename -- "${nss_extra}")"
             if [[ ! -f "${BUNDLE_DIR}/shell/electron/syslib/${nss_base}" ]]; then
-                cp -L "${nss_extra}" "${BUNDLE_DIR}/shell/electron/syslib/${nss_base}"
-                chmod 0755 "${BUNDLE_DIR}/shell/electron/syslib/${nss_base}"
+                stage_system_library "${nss_extra}" "shell/electron/syslib/${nss_base}"
                 collect_electron_syslibs "${nss_extra}"
             fi
         fi
@@ -309,7 +341,7 @@ fi
 for extra_plug in "${EXTRA_PLUGINS[@]}"; do
     if [[ -f "${extra_plug}" && "${extra_plug}" == *.vpext ]]; then
         node "${REPO_ROOT}/packages/create-vp-plugin/bin/create-vp-plugin.mjs" \
-            unpack "${extra_plug}" --dest "${BUNDLE_DIR}/plugins" --overwrite
+            unpack "${extra_plug}" --dest "${BUNDLE_DIR}/plugins" --overwrite --host-version "${VERSION}"
     elif [[ -d "${extra_plug}" && -f "${extra_plug}/plugin.toml" ]]; then
         plug_name="$(basename -- "${extra_plug}")"
         rm -rf "${BUNDLE_DIR}/plugins/${plug_name}"
@@ -463,7 +495,11 @@ exit 2
 EOF
 chmod 0755 "${BUNDLE_DIR}/vplatform"
 
-# 6. Write deterministic runtime manifest.
+# 6. Record the exact distro packages and license files for copied system libraries.
+write_system_library_notices
+verify_system_library_notices "${BUNDLE_DIR}"
+
+# 7. Write deterministic runtime manifest.
 HOST_GLIBC_VER="$(ldd --version 2>&1 | awk 'NR==1')"
 {
     echo "# VPlatform High-Version Private Runtime Manifest"
@@ -471,11 +507,13 @@ HOST_GLIBC_VER="$(ldd --version 2>&1 | awk 'NR==1')"
     echo "source_date_epoch=${SOURCE_DATE_EPOCH}"
     echo "build_host_glibc=${HOST_GLIBC_VER}"
     echo "pt_interp=${INTERP_PATH}"
+    echo "electron_source=${ELECTRON_SOURCE}"
     echo ""
     echo "# SHA-256 inventory (sorted)"
     (
         cd "${BUNDLE_DIR}"
-        LC_ALL=C find bin runtime web shell -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum
+        find bin runtime web shell licenses "${SYSTEM_LIBRARY_MANIFEST}" -type f -print0 \
+            | LC_ALL=C sort -z | xargs -0 sha256sum
     )
 } > "${BUNDLE_DIR}/runtime-manifest.txt"
 

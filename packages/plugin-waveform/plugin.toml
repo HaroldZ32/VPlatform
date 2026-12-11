@@ -9,7 +9,7 @@ description = "Zero-privilege Waveform Control Protocol (WCP) bridge, VPW1 binar
 license = "MIT"
 
 [engines]
-vplatform = ">=0.1.0 <1.0.0"
+vplatform = ">=0.1.0, <1.0.0"
 
 [activation]
 events = ["onStartup", "onCommand:waveform.open", "onCommand:waveform.openTrace"]

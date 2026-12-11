@@ -32,7 +32,7 @@ env:
 jobs:
   release:
     name: Gate, Package, Verify & Publish Release
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
@@ -69,10 +69,12 @@ jobs:
           toolchain: 1.99.0
           components: rustfmt, clippy
 
-      - name: Install system build tools (mold, zstd)
+      - name: Install build and Electron runtime dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mold zstd
+          sudo apt-get install -y --no-install-recommends \
+            mold zstd unzip xvfb xauth fonts-dejavu-core fonts-noto-cjk gsettings-desktop-schemas \
+            libgtk-3-0t64 libnss3 libasound2t64 libgbm1 libxshmfence1 libxss1 libxtst6 libxcb-xkb1
 
       - name: Install cargo-deny and cargo-nextest
         uses: taiki-e/install-action@v2
@@ -101,6 +103,14 @@ jobs:
 
       - name: Run dual-host container acceptance matrix (CentOS 7.9 + Ubuntu 24.04)
         run: bash packaging/runtime/hostmatrix.sh
+
+      - name: Set up the minimum Node.js version for the standalone SDK
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22.13.0"
+
+      - name: Verify the unpacked runtime and offline SDK at its minimum Node.js version
+        run: bash packaging/runtime/verify-runtime.sh
 
       - name: Collect release artifacts & SHA256SUMS
         shell: bash

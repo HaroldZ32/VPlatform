@@ -271,3 +271,19 @@ export function satisfiesVersionReq(
       c.patch === version.patch,
   );
 }
+
+export function satisfiesHostVersionReq(
+  version: SemVer,
+  comparators: readonly VersionComparator[],
+): boolean {
+  if (satisfiesVersionReq(version, comparators)) return true;
+
+  const [tag, number] = version.prerelease;
+  const isReleaseCandidate =
+    version.prerelease.length === 2 && tag === 'rc' && number !== undefined && /^(0|[1-9]\d*)$/.test(number);
+  return (
+    isReleaseCandidate &&
+    comparators.every((comparator) => comparator.prerelease.length === 0) &&
+    satisfiesVersionReq({ ...version, prerelease: [] }, comparators)
+  );
+}
