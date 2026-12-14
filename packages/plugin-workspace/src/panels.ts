@@ -38,6 +38,7 @@ export type FilesTreeFlatRow =
     };
 
 export interface FilesPanelCallbacks {
+  readonly readOnly?: boolean;
   onOpenFile(filePath: string): void;
   onReload(): void;
   onExpandDir?(dirPath: string): void;
@@ -897,7 +898,7 @@ function ensureFilesScaffold(
   });
 
   root.addEventListener('keydown', (ev) => {
-    if (ev.target instanceof HTMLInputElement) return;
+    if (scaffold.callbacks.readOnly || ev.target instanceof HTMLInputElement) return;
     if (ev.key === 'F5') {
       ev.preventDefault();
       scaffold.callbacks.onReload();
@@ -949,14 +950,16 @@ export function renderFilesPanel(
 
   s.model = model;
   const dirName = model.rootDir ? (model.rootDir.split('/').filter(Boolean).pop() ?? model.rootDir) : '';
+  const summary = callbacks.readOnly ? 'loading project…' : `${model.filelistCount} in .f`;
   s.titleEl.textContent = model.rootDir
-    ? `${dirName} (${model.filelistCount} in .f)`
+    ? `${dirName} (${summary})`
     : 'No workspace open';
   s.titleEl.title = model.rootDir || '';
 
   const hasWorkspace = Boolean(model.rootDir);
-  s.newFileBtn.disabled = !hasWorkspace;
-  s.newDirBtn.disabled = !hasWorkspace;
+  s.reloadBtn.disabled = Boolean(callbacks.readOnly);
+  s.newFileBtn.disabled = !hasWorkspace || Boolean(callbacks.readOnly);
+  s.newDirBtn.disabled = !hasWorkspace || Boolean(callbacks.readOnly);
   s.collapseBtn.disabled = !hasWorkspace;
   s.filterBar.style.display = hasWorkspace ? '' : 'none';
   s.statusEl.textContent = s.uiState.statusMessage ?? '';

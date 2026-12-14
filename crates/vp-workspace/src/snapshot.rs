@@ -14,6 +14,7 @@ use crate::provenance::{ConfigSource, ProvenanceEntry};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 const IGNORED_TREE_DIRS: &[&str] = &[
@@ -369,6 +370,7 @@ pub struct WorkspaceSession {
     runtime_project_filelists: Option<Vec<String>>,
     runtime_target_filelists: BTreeMap<String, Vec<String>>,
     active_snapshot: TargetSnapshot,
+    tree: Arc<WorkspaceTree>,
     referenced_filelists: Vec<String>,
     watched_fingerprints: BTreeMap<String, AssetFingerprint>,
     rejected_config: Option<RejectedConfig>,
@@ -384,23 +386,36 @@ impl WorkspaceSession {
         runtime_variables: BTreeMap<String, String>,
         env: Env,
     ) -> Self {
+        Self::open_with_root(
+            start_dir,
+            requested_target,
+            runtime_variables,
+            env,
+            |_, _| {},
+        )
+    }
+
+    /// Allow read-only browsing of the discovered root while parsing filelists and libraries.
+    #[must_use]
+    pub fn open_with_root(
+        start_dir: &Path,
+        requested_target: Option<&str>,
+        runtime_variables: BTreeMap<String, String>,
+        env: Env,
+        on_root: impl FnOnce(&Path, Arc<WorkspaceTree>),
+    ) -> Self {
         let loaded = load_workspace_config(start_dir, &env);
+        on_root(
+            &loaded.root_dir,
+            Arc::new(WorkspaceTree::new(loaded.root_dir.clone())),
+        );
         let active_target = choose_target_name(&loaded, requested_target);
         let runtime_project_filelists = None;
         let runtime_target_filelists = BTreeMap::new();
-        let (active_snapshot, referenced_filelists) = build_target_snapshot_with_refs(
+        let built = build_target_snapshot_with_refs(
             &loaded,
             &active_target,
             &runtime_variables,
-            runtime_project_filelists.as_deref(),
-            &runtime_target_filelists,
-            &env,
-        );
-        let watched_fingerprints = collect_watched_fingerprints(
-            &loaded,
-            &active_target,
-            &active_snapshot,
-            &referenced_filelists,
             runtime_project_filelists.as_deref(),
             &runtime_target_filelists,
             &env,
@@ -413,9 +428,10 @@ impl WorkspaceSession {
             runtime_variables,
             runtime_project_filelists,
             runtime_target_filelists,
-            active_snapshot,
-            referenced_filelists,
-            watched_fingerprints,
+            active_snapshot: built.snapshot,
+            tree: Arc::new(built.tree),
+            referenced_filelists: built.referenced_filelists,
+            watched_fingerprints: built.watched_fingerprints,
             rejected_config: None,
         }
     }
@@ -469,7 +485,7 @@ impl WorkspaceSession {
     }
 
     fn rebuild_snapshot(&mut self) {
-        let (snap, refs) = build_target_snapshot_with_refs(
+        let built = build_target_snapshot_with_refs(
             &self.loaded,
             &self.active_target,
             &self.runtime_variables,
@@ -477,17 +493,10 @@ impl WorkspaceSession {
             &self.runtime_target_filelists,
             &self.env,
         );
-        self.active_snapshot = snap;
-        self.referenced_filelists = refs;
-        self.watched_fingerprints = collect_watched_fingerprints(
-            &self.loaded,
-            &self.active_target,
-            &self.active_snapshot,
-            &self.referenced_filelists,
-            self.runtime_project_filelists.as_deref(),
-            &self.runtime_target_filelists,
-            &self.env,
-        );
+        self.active_snapshot = built.snapshot;
+        self.tree = Arc::new(built.tree);
+        self.referenced_filelists = built.referenced_filelists;
+        self.watched_fingerprints = built.watched_fingerprints;
     }
 
     /// Reloads `vplatform.toml`, `.f / -F` filelists, and `.libdb`/constraint fingerprints from disk.
@@ -973,13 +982,18 @@ impl WorkspaceSession {
     /// `externalFiles` (`From filelist (N)`).
     #[must_use]
     pub fn list_files(&self, max_depth: usize) -> WorkspaceFilesListing {
-        list_workspace_files(&self.loaded.root_dir, &self.active_snapshot, max_depth)
+        self.tree.list_files(max_depth)
     }
 
     /// Lists direct children of a single directory inside the workspace (non-recursive, O(entries)).
     pub fn list_dir(&self, dir: Option<&Path>) -> Result<WorkspaceDirListing, String> {
-        let target = dir.unwrap_or(&self.loaded.root_dir);
-        list_dir_children(target, &self.loaded.root_dir, &self.active_snapshot)
+        self.tree.list_dir(dir)
+    }
+
+    /// Share immutable filelist membership with readers across snapshot changes.
+    #[must_use]
+    pub fn tree(&self) -> Arc<WorkspaceTree> {
+        Arc::clone(&self.tree)
     }
 }
 
@@ -1041,7 +1055,14 @@ pub fn build_target_snapshot(
         &BTreeMap::new(),
         env,
     )
-    .0
+    .snapshot
+}
+
+struct BuiltSnapshot {
+    snapshot: TargetSnapshot,
+    tree: WorkspaceTree,
+    referenced_filelists: Vec<String>,
+    watched_fingerprints: BTreeMap<String, AssetFingerprint>,
 }
 
 fn build_target_snapshot_with_refs(
@@ -1051,7 +1072,7 @@ fn build_target_snapshot_with_refs(
     runtime_project_filelists: Option<&[String]>,
     runtime_target_filelists: &BTreeMap<String, Vec<String>>,
     env: &Env,
-) -> (TargetSnapshot, Vec<String>) {
+) -> BuiltSnapshot {
     let root = &loaded.root_dir;
     let proj = &loaded.config.project;
     let target_cfg: TargetConfig = loaded
@@ -1158,6 +1179,7 @@ fn build_target_snapshot_with_refs(
 
     // Partition `sourceFiles` vs `externalFiles` (files outside canonical `root_dir`).
     let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| normalize_path(root));
+    let mut tree = WorkspaceTree::new(canon_root.clone());
     let mut source_files = Vec::with_capacity(parsed.source_files.len());
     let mut external_files = Vec::new();
     for src in parsed.source_files {
@@ -1166,6 +1188,7 @@ fn build_target_snapshot_with_refs(
         if !probe.starts_with(&canon_root) {
             external_files.push(s.clone());
         }
+        tree.insert(probe);
         source_files.push(s);
     }
 
@@ -1296,7 +1319,13 @@ fn build_target_snapshot_with_refs(
         hash_input.push(0xff);
     }
     snapshot.snapshot_id = sha256_hex(&hash_input);
-    (snapshot, referenced_filelists)
+    tree.external_files.clone_from(&snapshot.external_files);
+    BuiltSnapshot {
+        snapshot,
+        tree,
+        referenced_filelists,
+        watched_fingerprints: asset_fps,
+    }
 }
 
 fn has_explicit_filelists_config(loaded: &LoadedWorkspaceConfig, target_name: &str) -> bool {
@@ -1355,10 +1384,10 @@ fn discover_top_level_filelists(root: &Path) -> Vec<PathBuf> {
         .flatten()
         .map(|e| e.path())
         .filter(|p| {
-            p.is_file()
-                && p.extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("f"))
+            p.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("f"))
+                && p.is_file()
         })
         .map(|p| normalize_path(&p))
         .collect();
@@ -1368,29 +1397,47 @@ fn discover_top_level_filelists(root: &Path) -> Vec<PathBuf> {
 
 const MAX_SCAN_TREE_ENTRIES: usize = 10_000;
 
-fn build_filelist_sets(
-    root_dir: &Path,
-    snapshot: &TargetSnapshot,
-) -> (PathBuf, BTreeSet<PathBuf>, BTreeSet<PathBuf>) {
-    let canon_root = std::fs::canonicalize(root_dir).unwrap_or_else(|_| normalize_path(root_dir));
-    let mut file_set = BTreeSet::new();
-    let mut dir_set = BTreeSet::new();
-    for p in &snapshot.source_files {
-        let pb = PathBuf::from(p);
-        let canon = std::fs::canonicalize(&pb).unwrap_or_else(|_| normalize_path(&pb));
-        let mut cur = canon.parent();
-        while let Some(ancestor) = cur {
-            if !dir_set.insert(ancestor.to_path_buf()) {
-                break;
-            }
-            if ancestor == canon_root.as_path() {
-                break;
-            }
-            cur = ancestor.parent();
+/// Index paths once per snapshot. Read directory contents live on each expansion.
+#[derive(Debug)]
+pub struct WorkspaceTree {
+    root: PathBuf,
+    files: BTreeSet<PathBuf>,
+    dirs: BTreeSet<PathBuf>,
+    filelist_count: usize,
+    external_files: Vec<String>,
+}
+
+impl WorkspaceTree {
+    fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            files: BTreeSet::new(),
+            dirs: BTreeSet::new(),
+            filelist_count: 0,
+            external_files: Vec::new(),
         }
-        file_set.insert(canon);
     }
-    (canon_root, file_set, dir_set)
+
+    fn insert(&mut self, path: PathBuf) {
+        self.filelist_count += 1;
+        for ancestor in path.ancestors().skip(1) {
+            if !self.dirs.insert(ancestor.to_path_buf()) || ancestor == self.root {
+                break;
+            }
+        }
+        self.files.insert(path);
+    }
+
+    fn from_snapshot(root: &Path, snapshot: &TargetSnapshot) -> Self {
+        let mut tree =
+            Self::new(std::fs::canonicalize(root).unwrap_or_else(|_| normalize_path(root)));
+        for path in &snapshot.source_files {
+            let path = Path::new(path);
+            tree.insert(std::fs::canonicalize(path).unwrap_or_else(|_| normalize_path(path)));
+        }
+        tree.external_files.clone_from(&snapshot.external_files);
+        tree
+    }
 }
 
 fn sort_workspace_nodes(nodes: &mut [WorkspaceFileNode]) {
@@ -1408,29 +1455,36 @@ pub fn list_dir_children(
     root_dir: &Path,
     snapshot: &TargetSnapshot,
 ) -> Result<WorkspaceDirListing, String> {
-    let (canon_root, filelist_files, filelist_dirs) = build_filelist_sets(root_dir, snapshot);
-    let resolved_dir = if dir.is_absolute() {
-        dir.to_path_buf()
-    } else {
-        canon_root.join(dir)
-    };
-    let canon_dir = std::fs::canonicalize(&resolved_dir)
-        .map_err(|e| format!("cannot read directory '{}': {e}", resolved_dir.display()))?;
-    if !canon_dir.starts_with(&canon_root) {
-        return Err(format!(
-            "directory '{}' is outside workspace root",
-            canon_dir.display()
-        ));
-    }
-    if !canon_dir.is_dir() {
-        return Err(format!("not a directory: '{}'", canon_dir.display()));
-    }
+    WorkspaceTree::from_snapshot(root_dir, snapshot).list_dir(Some(dir))
+}
 
-    let entries = read_single_dir_nodes(&canon_dir, &filelist_files, &filelist_dirs);
-    Ok(WorkspaceDirListing {
-        dir: canon_dir.to_string_lossy().into_owned(),
-        entries,
-    })
+impl WorkspaceTree {
+    pub fn list_dir(&self, dir: Option<&Path>) -> Result<WorkspaceDirListing, String> {
+        let canon_root = &self.root;
+        let dir = dir.unwrap_or(canon_root);
+        let resolved_dir = if dir.is_absolute() {
+            dir.to_path_buf()
+        } else {
+            canon_root.join(dir)
+        };
+        let canon_dir = std::fs::canonicalize(&resolved_dir)
+            .map_err(|e| format!("cannot read directory '{}': {e}", resolved_dir.display()))?;
+        if !canon_dir.starts_with(canon_root) {
+            return Err(format!(
+                "directory '{}' is outside workspace root",
+                canon_dir.display()
+            ));
+        }
+        if !canon_dir.is_dir() {
+            return Err(format!("not a directory: '{}'", canon_dir.display()));
+        }
+
+        let entries = read_single_dir_nodes(&canon_dir, &self.files, &self.dirs);
+        Ok(WorkspaceDirListing {
+            dir: canon_dir.to_string_lossy().into_owned(),
+            entries,
+        })
+    }
 }
 
 fn read_single_dir_nodes(
@@ -1495,21 +1549,27 @@ pub fn list_workspace_files(
     snapshot: &TargetSnapshot,
     max_depth: usize,
 ) -> WorkspaceFilesListing {
-    let (canon_root, filelist_files, filelist_dirs) = build_filelist_sets(root_dir, snapshot);
-    let mut remaining = MAX_SCAN_TREE_ENTRIES;
-    let tree = scan_dir_tree(
-        &canon_root,
-        &filelist_files,
-        &filelist_dirs,
-        0,
-        max_depth.min(12),
-        &mut remaining,
-    );
-    WorkspaceFilesListing {
-        root_dir: snapshot.root_dir.clone(),
-        tree,
-        external_files: snapshot.external_files.clone(),
-        filelist_count: snapshot.source_files.len(),
+    WorkspaceTree::from_snapshot(root_dir, snapshot).list_files(max_depth)
+}
+
+impl WorkspaceTree {
+    #[must_use]
+    pub fn list_files(&self, max_depth: usize) -> WorkspaceFilesListing {
+        let mut remaining = MAX_SCAN_TREE_ENTRIES;
+        let tree = scan_dir_tree(
+            &self.root,
+            &self.files,
+            &self.dirs,
+            0,
+            max_depth.min(12),
+            &mut remaining,
+        );
+        WorkspaceFilesListing {
+            root_dir: self.root.to_string_lossy().into_owned(),
+            tree,
+            external_files: self.external_files.clone(),
+            filelist_count: self.filelist_count,
+        }
     }
 }
 
@@ -2133,6 +2193,17 @@ envMode = "host-clean"
         assert_eq!(removed.snapshot.filelists.len(), 1);
         assert!(removed.snapshot.filelists[0].ends_with("design.F"));
         assert_eq!(removed.snapshot.source_files.len(), 2);
+        let tb = session.list_dir(Some(proj.join("tb").as_path())).unwrap();
+        assert!(!tb.entries[0].in_filelist);
+        fs::write(proj.join("tb/new.sv"), "").unwrap();
+        assert_eq!(
+            session
+                .list_dir(Some(proj.join("tb").as_path()))
+                .unwrap()
+                .entries
+                .len(),
+            2
+        );
 
         // Regression (Codex #3): removing the last filelist persists `filelists = []` and MUST NOT
         // re-trigger top-level `.f`/`.F` autodiscovery after closing and reopening the workspace.

@@ -825,6 +825,7 @@ test('WorkspacePlugin workspace.reload refreshes currently expanded directories 
       if (val === '') this.children = [];
     }
     append(...nodes) {
+      for (const node of nodes) node.parentNode = this;
       this.children.push(...nodes);
     }
     replaceChildren(...nodes) {
@@ -856,6 +857,29 @@ test('WorkspacePlugin workspace.reload refreshes currently expanded directories 
     const panelFactories = new Map();
     let dirVersion = 1;
     let listDirCalls = 0;
+    const notifications = new Map();
+    class PreviewTransport extends Service {
+      constructor(ctx) {
+        super(ctx, 'transport');
+      }
+      onNotification(method, handler) {
+        notifications.set(method, handler);
+        return () => notifications.delete(method);
+      }
+      async request(method, params) {
+        assert.equal(params.snapshot_id, 'opening:/proj/next');
+        if (method === 'host/workspace.listFiles') {
+          assert.equal(params.max_depth, 0);
+          return {
+            rootDir: '/proj/next', filelistCount: 0, externalFiles: [],
+            tree: [{ name: 'src', path: '/proj/next/src', isDir: true, hasChildren: true }],
+          };
+        }
+        assert.equal(method, 'host/workspace.listDir');
+        assert.equal(params.dir, '/proj/next/src');
+        return { dir: params.dir, entries: [{ name: 'next.sv', path: params.dir + '/next.sv', isDir: false }] };
+      }
+    }
 
     class CmdSvc extends Service {
       constructor(ctx) {
@@ -983,6 +1007,7 @@ test('WorkspacePlugin workspace.reload refreshes currently expanded directories 
     await root.use(DiagSvc);
     await root.use(WsSvc);
 
+    await root.use(PreviewTransport);
     const fiber = root.use(WorkspacePlugin);
     await fiber;
     await new Promise((r) => setImmediate(r));
@@ -1005,6 +1030,15 @@ test('WorkspacePlugin workspace.reload refreshes currently expanded directories 
       'alu_v2.sv',
       'expanded directory must show refreshed children instead of appearing empty',
     );
+
+    // Browse a different folder before its snapshot arrives, without changing the active target.
+    notifications.get('workspace/opening')({ rootDir: '/proj/next', snapshotId: 'opening:/proj/next' });
+    await new Promise((r) => setImmediate(r));
+    const findRow = (el, path) => el.title === path ? el : el.children.map(c => findRow(c, path)).find(Boolean);
+    findRow(container, '/proj/next/src').dispatchEvent('click');
+    await new Promise((r) => setImmediate(r));
+    assert.ok(findRow(container, '/proj/next/src/next.sv'));
+    assert.equal(root.workspace.getActiveSnapshot().rootDir, '/proj/lazy');
 
     disposePanel?.();
     await fiber.dispose();

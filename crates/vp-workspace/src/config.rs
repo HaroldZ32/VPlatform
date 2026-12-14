@@ -296,10 +296,10 @@ fn has_direct_filelist(dir: &Path) -> bool {
     };
     entries.flatten().any(|e| {
         let p = e.path();
-        p.is_file()
-            && p.extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("f"))
+        p.extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("f"))
+            && p.is_file()
     })
 }
 

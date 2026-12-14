@@ -120,7 +120,11 @@ export class VEditEditorService extends Service implements EditorService {
     VEditPluginConfig;
   private readonly docs = new Map<string, InternalDoc>();
   private readonly externalWrites = new Set<string>();
-  private readonly saving = new Set<string>();
+  private readonly saving = new Map<string, {
+    doc: InternalDoc;
+    version: number;
+    result: Promise<EditorDocumentState>;
+  }>();
   private nextDocumentId = 0;
   private saveError: string | undefined;
   private readonly diagnosticsByUri = new Map<string, LspDiagnosticItem[]>();
@@ -391,24 +395,34 @@ export class VEditEditorService extends Service implements EditorService {
     if (!doc) {
       throw new Error(`Document not open in VEdit: '${uri}'`);
     }
-    if (this.externalWrites.has(uri) || this.saving.has(uri)) {
+    const pending = this.saving.get(uri);
+    if (this.externalWrites.has(uri) || (pending && pending.doc !== doc)) {
       throw new Error(`A write to '${doc.path}' is already in progress.`);
     }
+    if (pending?.version === doc.version) return pending.result;
+
+    // Repeated shortcuts share the same save. Queue newer requested snapshots in order.
     this.flushPendingDidChange(doc);
     const textWritten = doc.text;
+    const write = () => this.writeSnapshot(doc, textWritten);
+    const result = (pending ? pending.result.then(write) : write()).finally(() => {
+      if (this.saving.get(uri)?.result === result) this.saving.delete(uri);
+    });
+    this.saving.set(uri, { doc, version: doc.version, result });
+    return result;
+  }
+
+  private async writeSnapshot(doc: InternalDoc, textWritten: string): Promise<EditorDocumentState> {
+    const uri = doc.uri;
+    if (this.disposed || this.docs.get(uri) !== doc) return this.toState(doc);
     const io = this.getFsIo();
-    this.saving.add(uri);
-    try {
-      const current = await io.readText(doc.path);
-      if (this.disposed || this.docs.get(uri) !== doc) return this.toState(doc);
-      if (current.text !== doc.savedText || normalizeUri(current.uri || current.path) !== uri) {
-        throw new Error(`'${doc.path}' changed on disk. Keep your edits and reopen the file to reconcile them before saving.`);
-      }
-      await io.writeText(doc.path, textWritten);
-      doc.savedText = textWritten;
-    } finally {
-      this.saving.delete(uri);
+    const current = await io.readText(doc.path);
+    if (this.disposed || this.docs.get(uri) !== doc) return this.toState(doc);
+    if (current.text !== doc.savedText || normalizeUri(current.uri || current.path) !== uri) {
+      throw new Error(`'${doc.path}' changed on disk. Keep your edits and reopen the file to reconcile them before saving.`);
     }
+    await io.writeText(doc.path, textWritten);
+    doc.savedText = textWritten;
     if (this.disposed || this.docs.get(uri) !== doc) return this.toState(doc);
 
     const lsp = this.ctx.get('lsp');

@@ -321,6 +321,7 @@ export class WorkspaceClientService extends Service implements WorkspaceService 
       'host/workspace.open',
       {
         root_dir: rootDir,
+        preview: true,
         target_name: options?.targetName,
         variables: options?.variables ?? {},
       },
@@ -428,9 +429,9 @@ export class WorkspaceClientService extends Service implements WorkspaceService 
     const transport = this.getTransport();
     if (transport) {
       try {
-        return await transport.request<{ max_depth: number }, WorkspaceFilesListing>(
+        return await transport.request<{ max_depth: number; snapshot_id?: string }, WorkspaceFilesListing>(
           'host/workspace.listFiles',
-          { max_depth: maxDepth },
+          { max_depth: maxDepth, snapshot_id: maxDepth === 0 ? this.activeSnapshot?.snapshotId : undefined },
         );
       } catch (err) {
         if (!this.isMockMissingHandler(transport, err)) throw err;
@@ -452,9 +453,9 @@ export class WorkspaceClientService extends Service implements WorkspaceService 
     const targetDir = dirPath ?? this.activeSnapshot?.rootDir ?? '';
     if (transport) {
       try {
-        return await transport.request<{ dir?: string }, WorkspaceDirListing>(
+        return await transport.request<{ dir?: string; snapshot_id?: string }, WorkspaceDirListing>(
           'host/workspace.listDir',
-          dirPath ? { dir: dirPath } : {},
+          { dir: dirPath, snapshot_id: this.activeSnapshot?.snapshotId },
         );
       } catch (err) {
         if (!this.isMockMissingHandler(transport, err)) throw err;

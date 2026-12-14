@@ -395,19 +395,18 @@ async function main(): Promise<void> {
       openingPath = trimmed;
       workspaceStatusText = `Opening ${trimmed}...`;
       renderWelcomeState?.();
+      focusOrOpenPanel('vp-workspace-files');
       const opened = await ctx.workspace.openWorkspace(trimmed);
       const snap = opened.snapshot;
       applyProjectUi(snap, true);
       workspaceStatusText = `Workspace ready: ${snap.rootDir} | target=${snap.targetName} | files=${snap.sourceFiles.length} | top=${snap.topModule ?? '(auto)'}`;
-      cachedToolchains = await ctx.workspace.getAllToolchainStatuses();
       if (opened.configWarnings.length) {
         showToast(`Configuration warning: ${opened.configWarnings[0]!.code}. Check vplatform.toml.`, 7000, 'error');
       } else {
         showToast(`Opened workspace ${snap.rootDir} (${snap.sourceFiles.length} files)`);
       }
 
-      // Bring Files (left) and VEdit (center) into view, auto-opening the top or first HDL file if nothing is open yet!
-      focusOrOpenPanel('vp-workspace-files');
+      // Leave any file opened during project loading in focus.
       const editor = ctx.get('editor');
       if (editor && editor.getOpenDocuments().length === 0 && snap.sourceFiles.length > 0) {
         const preferred =

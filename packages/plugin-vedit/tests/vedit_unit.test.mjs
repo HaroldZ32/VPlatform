@@ -540,6 +540,42 @@ test('renderFallbackEditorPanel preserves textarea DOM identity and avoids reset
   }
 });
 
+test('overlapping saves share a write per revision and save only explicitly requested edits', async () => {
+  const path = '/proj/repeat.sv';
+  const files = new Map([[path, 'original']]);
+  const env = createMockKernelForEditor(files);
+  await env.init();
+  const fiber = env.root.use(VEditEditorService, { openPanelOnStart: false });
+  await fiber;
+  const { editor, command } = env.root;
+  const { uri } = await editor.openFile(path);
+  editor.updateBuffer(uri, 'first');
+  const first = editor.saveDocument(uri);
+  const repeat = command.executeCommand('editor.save');
+  editor.updateBuffer(uri, 'second');
+  const second = editor.saveDocument(path);
+  const again = editor.saveDocument(uri);
+  editor.updateBuffer(uri, 'unsaved');
+  const states = await Promise.all([first, repeat, second, again]);
+  assert.ok(states.every(state => state.isDirty));
+  assert.equal(files.get(path), 'second');
+  assert.equal(editor.getDocumentText(uri), 'unsaved');
+  assert.deepEqual(env.lspNotified.filter(n => n.method === 'textDocument/didSave')
+    .map(n => n.params.text), ['first', 'second']);
+
+  files.set(path, 'external edit');
+  const attempts = await Promise.allSettled([editor.saveDocument(uri), editor.saveDocument(path)]);
+  for (const result of attempts) {
+    assert.equal(result.status, 'rejected');
+    assert.match(result.reason.message, /changed on disk/);
+  }
+  assert.equal(files.get(path), 'external edit');
+  files.set(path, 'second');
+  assert.equal((await editor.saveDocument(uri)).isDirty, false);
+  await fiber.dispose();
+  await env.root.fiber.dispose();
+});
+
 test('saveDocument keeps document dirty and reports written snapshot if buffer changes mid-save', async () => {
   const files = new Map([['/proj/race.sv', 'module race; // v0\nendmodule\n']]);
   const env = createMockKernelForEditor(files);
