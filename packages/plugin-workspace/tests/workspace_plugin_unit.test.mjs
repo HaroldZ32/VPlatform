@@ -731,6 +731,27 @@ test('WorkspacePlugin multi-filelist commands forward import, reorder, and remov
   await root.fiber.dispose();
 });
 
+test('auto filelist rows reorder only discovered entry points, keeping -F includes nested', () => {
+  const entries = ['/proj/design.f', '/proj/test.F'];
+  const vm = buildProjectPanelViewModel({
+    rootDir: '/proj',
+    filelists: [entries[0], '/proj/sub/rtl.f', entries[1]],
+    autoFilelists: entries,
+    projectFilelists: [],
+    targetFilelists: [],
+    sourceFiles: [],
+    externalFiles: [],
+  }, []);
+
+  const rows = buildScopedFilelistRows(vm);
+  assert.deepEqual(rows.map(row => row.path), entries);
+  assert.equal(rows[0].scopeLabel, 'Auto');
+  assert.deepEqual(reorderScopedFilelist(rows[0], 1), {
+    scope: 'project',
+    nextPaths: [entries[1], entries[0]],
+  });
+});
+
 test('scoped filelist rows reorder only within their owning scope without leaking target filelists into project', () => {
   const vm = buildProjectPanelViewModel(
     {

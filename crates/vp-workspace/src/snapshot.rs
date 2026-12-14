@@ -53,7 +53,11 @@ pub struct TargetSnapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub top_module: Option<String>,
     pub param_overrides: BTreeMap<String, String>,
+    /// All parsed filelists, including recursive -f and -F includes.
     pub filelists: Vec<String>,
+    /// Entry points discovered in the project root when no scope specifies filelists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auto_filelists: Vec<String>,
     #[serde(default)]
     pub project_filelists: Vec<String>,
     #[serde(default)]
@@ -1098,13 +1102,19 @@ fn build_target_snapshot_with_refs(
             configured_fls.push(p);
         }
     }
-    if configured_fls.is_empty()
+    let auto_filelists = if configured_fls.is_empty()
         && runtime_project_filelists.is_none()
         && !runtime_target_filelists.contains_key(target_name)
         && !has_explicit_filelists_config(loaded, target_name)
     {
         configured_fls = discover_top_level_filelists(root);
-    }
+        configured_fls
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let mut libraries = crate::libraries::resolve_libraries(root, &target_cfg, &variables);
     let mut parsed = parse_with_libraries(&configured_fls, root, &variables, &libraries.hdl);
@@ -1223,6 +1233,7 @@ fn build_target_snapshot_with_refs(
             .into_iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect(),
+        auto_filelists,
         project_filelists,
         target_filelists,
         project_ui: ProjectUi {
@@ -1638,6 +1649,54 @@ mod tests {
     use std::collections::BTreeMap;
     use std::fs;
     use tempfile::TempDir;
+
+    #[test]
+    fn saving_top_preserves_discovered_filelist_entry_points_and_nested_paths() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("sub/inc")).unwrap();
+        fs::create_dir(root.join("inc")).unwrap();
+        fs::write(root.join("design.f"), "-F sub/rtl.f\n").unwrap();
+        fs::write(root.join("sub/rtl.f"), "+incdir+inc\ntop.sv\n").unwrap();
+        fs::write(root.join("sub/top.sv"), "module top; endmodule").unwrap();
+        fs::write(root.join("top.sv"), "module unrelated; endmodule").unwrap();
+
+        let env = Env::from_pairs([("HOME", root.to_str().unwrap())]);
+        let mut session = WorkspaceSession::open(root, None, BTreeMap::new(), env.clone());
+        let initial = session.active_snapshot().clone();
+        let path = |name: &str| root.join(name).to_string_lossy().into_owned();
+        assert_eq!(initial.auto_filelists, [path("design.f")]);
+        assert_eq!(initial.filelists, [path("design.f"), path("sub/rtl.f")]);
+        assert_eq!(initial.source_files, [path("sub/top.sv")]);
+        assert_eq!(initial.include_dirs, [path("sub/inc")]);
+
+        let saved = session
+            .save_project(crate::ProjectSettings {
+                snapshot_id: initial.snapshot_id,
+                target_name: initial.target_name,
+                kind: initial.kind,
+                top_module: "top".into(),
+                make_default: true,
+                project_filelists: initial.auto_filelists.clone(),
+                target_filelists: vec![],
+                lib_search_paths: vec![],
+                lib_names: vec![],
+                theme: "shenye".into(),
+                font_size: 13,
+                vnc_crisp: false,
+            })
+            .unwrap();
+        let reopened = WorkspaceSession::open(root, None, BTreeMap::new(), env);
+        for snapshot in [&saved.snapshot, reopened.active_snapshot()] {
+            assert_eq!(snapshot.top_module.as_deref(), Some("top"));
+            assert!(snapshot.auto_filelists.is_empty());
+            assert_eq!(snapshot.project_filelists, initial.auto_filelists);
+            assert!(snapshot.target_filelists.is_empty());
+            assert_eq!(snapshot.filelists, initial.filelists);
+            assert_eq!(snapshot.source_files, initial.source_files);
+            assert_eq!(snapshot.include_dirs, initial.include_dirs);
+        }
+    }
 
     #[test]
     fn auto_filelists_and_config_layers_hot_reload() {

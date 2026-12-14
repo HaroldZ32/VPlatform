@@ -62,7 +62,7 @@ export interface ScopedFilelistRow {
 export function buildScopedFilelistRows(
   model: Pick<
     ProjectPanelViewModel,
-    'filelists' | 'projectFilelists' | 'targetFilelists' | 'targetName'
+    'autoFilelists' | 'projectFilelists' | 'targetFilelists' | 'targetName'
   >,
 ): ScopedFilelistRow[] {
   const proj = model.projectFilelists ?? [];
@@ -89,12 +89,12 @@ export function buildScopedFilelistRows(
     );
     return rows;
   }
-  return model.filelists.map((p, idx) => ({
+  return model.autoFilelists.map((p, idx) => ({
     path: p,
     scope: 'project' as const,
     scopeLabel: 'Auto',
     indexInScope: idx,
-    scopeList: model.filelists,
+    scopeList: model.autoFilelists,
   }));
 }
 
@@ -1092,7 +1092,8 @@ export function renderProjectPanel(
   const flHeader = document.createElement('div');
   flHeader.className = 'vp-project-card-header';
   const flTitle = document.createElement('strong');
-  flTitle.textContent = `Filelists (${model.filelists.length})`;
+  const scopedRows = buildScopedFilelistRows(model);
+  flTitle.textContent = `Filelists (${scopedRows.length})`;
 
   const flControls = document.createElement('div');
   flControls.className = 'vp-project-card-actions';
@@ -1183,7 +1184,6 @@ export function renderProjectPanel(
     flCard.append(msgDiv);
   }
 
-  const scopedRows = buildScopedFilelistRows(model);
   if (scopedRows.length === 0) {
     const hint = document.createElement('div');
     hint.className = 'vp-project-empty-hint';

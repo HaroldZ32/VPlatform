@@ -137,7 +137,8 @@ export interface TargetSnapshot {
   readonly rootDir: string;
   readonly topModule?: string;
   readonly paramOverrides: Record<string, string>;
-  readonly filelists: string[];
+  readonly filelists: string[];       // 包含 -f / -F 递归引用的全部已解析列表
+  readonly autoFilelists?: string[];  // 未配置 filelists 时自动发现的根目录入口，供编辑和保存
   readonly projectFilelists?: string[];
   readonly targetFilelists?: string[];
   readonly defaultTarget?: string;

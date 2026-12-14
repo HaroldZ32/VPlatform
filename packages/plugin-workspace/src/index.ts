@@ -527,7 +527,6 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
       const fileName = row.node.name;
       const relPath = toRelPath(rootDir, filePath);
       const isFl = isFilelistFileName(fileName);
-      const alreadyImported = Boolean(snap?.filelists.includes(filePath));
 
       items.push({
         label: 'Open in Editor',
@@ -536,11 +535,13 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
 
       if (isFl) {
         items.push({ separator: true }, { sectionHeader: 'Project Filelist' });
-        if (alreadyImported) {
+        const isProject = snap?.projectFilelists?.includes(filePath) || snap?.autoFilelists?.includes(filePath);
+        const isTarget = snap?.targetFilelists?.includes(filePath);
+        if (isProject || isTarget) {
           items.push({
-            label: 'Remove from Project Filelists',
+            label: isProject ? 'Remove from Project Filelists' : 'Remove from Target Filelists',
             danger: true,
-            action: () => void removeFilelist(filePath, 'project', true).catch(() => {}),
+            action: () => void removeFilelist(filePath, isProject ? 'project' : 'target', true).catch(() => {}),
           });
         } else {
           items.push(

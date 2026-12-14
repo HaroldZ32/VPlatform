@@ -55,6 +55,7 @@ export interface ProjectPanelViewModel {
   readonly topModule: string;
   readonly targets: ReadonlyArray<WorkspaceTargetSummary>;
   readonly filelists: ReadonlyArray<string>;
+  readonly autoFilelists: ReadonlyArray<string>;
   readonly projectFilelists: ReadonlyArray<string>;
   readonly targetFilelists: ReadonlyArray<string>;
   readonly sourceCount: number;
@@ -253,6 +254,7 @@ export function buildProjectPanelViewModel(
       topModule: '',
       targets,
       filelists: [],
+      autoFilelists: [],
       projectFilelists: [],
       targetFilelists: [],
       sourceCount: 0,
@@ -282,6 +284,7 @@ export function buildProjectPanelViewModel(
     topModule: snapshot.topModule ?? '(auto)',
     targets,
     filelists: snapshot.filelists,
+    autoFilelists: snapshot.autoFilelists ?? [],
     projectFilelists: snapshot.projectFilelists ?? [],
     targetFilelists: snapshot.targetFilelists ?? [],
     sourceCount: snapshot.sourceFiles.length,

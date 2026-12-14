@@ -88,10 +88,10 @@ export function renderProjectSettings(dialog: HTMLElement, options: DialogOption
     return area;
   };
   const pick = options.pickFilelists && (() => options.pickFilelists!(snap.rootDir));
-  const shared = snap.projectFilelists ?? [];
+  const shared = snap.autoFilelists?.length ? snap.autoFilelists : snap.projectFilelists ?? [];
   const scoped = snap.targetFilelists ?? [];
   const projectFiles = list('projectFilelists', 'Shared filelists',
-    (shared.length || scoped.length ? shared : snap.filelists).map(relative), 'rtl/design.f', pick);
+    shared.map(relative), 'rtl/design.f', pick);
   const targetFiles = list('targetFilelists', 'Target filelists', scoped.map(relative), 'tb/sim.f', pick);
   const paths = list('libSearchPaths', 'Library search paths', snap.libSearchPaths ?? [],
     'libs/models\n$PDK_ROOT/cells', options.pickDirectory && (async () => {

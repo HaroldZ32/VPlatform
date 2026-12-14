@@ -120,7 +120,10 @@ export interface TargetSnapshot {
   readonly rootDir: string;
   readonly topModule?: string;
   readonly paramOverrides: Record<string, string>;
+  /** All parsed filelists, including recursive -f and -F includes. */
   readonly filelists: string[];
+  /** Root entry points discovered when neither scope specifies filelists. */
+  readonly autoFilelists?: string[];
   readonly projectFilelists?: string[];
   readonly targetFilelists?: string[];
   readonly projectUi?: Partial<ProjectUi>;
