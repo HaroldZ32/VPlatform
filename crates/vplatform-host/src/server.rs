@@ -306,7 +306,7 @@ impl HostServer {
                 (reply_opt(id, res), false)
             }
             "host/fs.readText" => {
-                let res = self.on_fs_read_text(&params);
+                let res = Self::on_fs_read_text(&params);
                 (reply_opt(id, res), false)
             }
             "host/fs.writeText" => {
@@ -882,7 +882,7 @@ impl HostServer {
         }))
     }
 
-    fn on_fs_read_text(&self, params: &Value) -> Result<Value, (i32, String)> {
+    fn on_fs_read_text(params: &Value) -> Result<Value, (i32, String)> {
         const MAX_TEXT_FILE_BYTES: u64 = 64 * 1024 * 1024;
         let raw_path = params
             .get("path")
@@ -2221,6 +2221,22 @@ fn run_control_loop(
     let abort_dispatch = Arc::new(AtomicBool::new(false));
     let reader_abort = Arc::clone(&abort_dispatch);
     let dispatcher_abort = Arc::clone(&abort_dispatch);
+    // Reading an editor buffer needs no session state. Keep a bounded lane available
+    // during long workspace scans without blocking the control reader or EOF handling.
+    let opening = Arc::new(AtomicBool::new(false));
+    let reader_opening = Arc::clone(&opening);
+    let (text_tx, text_rx) = mpsc::sync_channel::<Value>(8);
+    let text_sink = Arc::clone(&server.notify_sink);
+    thread::Builder::new()
+        .name("vp-open-text".into())
+        .spawn(move || {
+            for msg in text_rx {
+                let result = HostServer::on_fs_read_text(&msg["params"]);
+                if let Some(response) = reply_opt(msg.get("id").cloned(), result) {
+                    text_sink(response);
+                }
+            }
+        })?;
     // Keep reading while a sidecar request, PTY write, or response write waits in the dispatcher.
     thread::Builder::new()
         .name("vp-control-rx".to_string())
@@ -2230,6 +2246,22 @@ fn run_control_loop(
                     Ok(Some(frame)) => frame,
                     Ok(None) => break Ok(Instant::now() + Duration::from_millis(800)),
                     Err(error) => break Err(error),
+                };
+                let frame = match frame {
+                    MuxFrame::Control(msg)
+                        if reader_opening.load(Ordering::Acquire)
+                            && msg["method"] == "host/fs.readText"
+                            && msg["params"]["independent"] == true =>
+                    {
+                        match text_tx.try_send(msg) {
+                            Ok(()) => continue,
+                            Err(
+                                mpsc::TrySendError::Full(msg)
+                                | mpsc::TrySendError::Disconnected(msg),
+                            ) => MuxFrame::Control(msg),
+                        }
+                    }
+                    other => other,
                 };
                 match frames_tx.try_send(frame) {
                     Ok(()) => {}
@@ -2256,7 +2288,14 @@ fn run_control_loop(
                     }
                     match frame {
                         MuxFrame::Control(msg) => {
+                            let is_open = msg["method"] == "host/workspace.open";
+                            if is_open {
+                                opening.store(true, Ordering::Release);
+                            }
                             let (response, should_exit) = server.handle_message(msg);
+                            if is_open {
+                                opening.store(false, Ordering::Release);
+                            }
                             if let Some(response) = response
                                 && !dispatcher_abort.load(Ordering::SeqCst)
                             {

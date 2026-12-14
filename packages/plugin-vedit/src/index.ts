@@ -38,7 +38,7 @@ export { highlightSourceToHtml } from './syntaxHighlight.js';
 export { renderFallbackEditorPanel, type MonacoRuntimeAdapter } from './renderer.js';
 
 export interface FileBufferIO {
-  readText(pathOrUri: string): Promise<{ path: string; uri: string; text: string }>;
+  readText(pathOrUri: string, independent?: boolean): Promise<{ path: string; uri: string; text: string }>;
   writeText(pathOrUri: string, text: string): Promise<{ path: string; uri: string }>;
 }
 
@@ -217,10 +217,10 @@ export class VEditEditorService extends Service implements EditorService {
       throw new Error('HostTransport unavailable for file I/O');
     }
     return {
-      readText: async (pathOrUri) =>
-        transport.request<{ path: string }, { path: string; uri: string; text: string }>(
+      readText: async (pathOrUri, independent = false) =>
+        transport.request<{ path: string; independent: boolean }, { path: string; uri: string; text: string }>(
           'host/fs.readText',
-          { path: pathOrUri },
+          { path: pathOrUri, independent },
         ),
       writeText: async (pathOrUri, text) =>
         transport.request<{ path: string; text: string }, { path: string; uri: string }>(
@@ -276,7 +276,7 @@ export class VEditEditorService extends Service implements EditorService {
       return this.toState(existing);
     }
 
-    const loaded = await this.getFsIo().readText(filePath);
+    const loaded = await this.getFsIo().readText(filePath, true);
     const uri = normalizeUri(loaded.uri || loaded.path);
     if (this.externalWrites.has(uri)) {
       throw new Error(`Workspace replace is writing '${loaded.path}'. Try opening it again after it finishes.`);
@@ -483,10 +483,10 @@ export class VEditEditorService extends Service implements EditorService {
     for (const uri of uris) {
       const doc = this.docs.get(uri);
       if (doc && doc.savedText !== doc.text) {
-        throw new Error(`Save or close '${doc.path}' before applying workspace replace.`);
+        throw new Error(`Save or close '${doc.path}' before updating the file on disk.`);
       }
       if (this.externalWrites.has(uri) || this.saving.has(uri)) {
-        throw new Error(`Wait for the current write to '${fileUriToPath(uri)}' before applying workspace replace.`);
+        throw new Error(`Wait for the current write to '${fileUriToPath(uri)}' before updating the file on disk.`);
       }
     }
     for (const uri of uris) this.externalWrites.add(uri);
@@ -1028,14 +1028,12 @@ export class VEditEditorService extends Service implements EditorService {
   private focusEditorPanel(): void {
     const layout = this.ctx.get('layout');
     if (!layout) return;
-    if (layout.listPanels().some((p) => p.id === 'vp-vedit-editor')) {
-      layout.openPanel({
-        id: 'vp-vedit-editor',
-        title: 'VEdit',
-        component: 'vedit-editor',
-        location: 'center',
-      });
-    }
+    layout.openPanel({
+      id: 'vp-vedit-editor',
+      title: 'VEdit',
+      component: 'vedit-editor',
+      location: 'center',
+    });
   }
 
   private registerCommands(ctx: Context): void {

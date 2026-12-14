@@ -986,7 +986,10 @@ body,
 }
 
 .vp-vedit-highlight {
+  /* Paint tokens above the native selection. Hit testing stays on the textarea. */
+  z-index: 1;
   pointer-events: none;
+  user-select: none;
   color: var(--vp-text);
   background: transparent;
   overflow: hidden;
@@ -999,7 +1002,8 @@ body,
 }
 
 .vp-vedit-textarea::selection {
-  background: var(--vp-selection);
+  color: transparent;
+  background: color-mix(in srgb, var(--vp-accent) 36%, var(--vp-surface));
 }
 
 /* HDL Syntax Token Colors */
