@@ -76,6 +76,15 @@ pub fn parse_filelists(
     top_base: &Path,
     variables: &Variables,
 ) -> ParsedFilelists {
+    parse_with_libraries(filelists, top_base, variables, &[])
+}
+
+pub(crate) fn parse_with_libraries(
+    filelists: &[PathBuf],
+    top_base: &Path,
+    variables: &Variables,
+    libraries: &[PathBuf],
+) -> ParsedFilelists {
     let mut parser = Parser::new(normalize_path(top_base), variables);
     for fl in filelists {
         let abs_fl = resolve_against(&parser.top_base, &fl.to_string_lossy());
@@ -98,7 +107,14 @@ pub fn parse_filelists(
         let initial_base = parser.top_base.clone();
         parser.visit(&abs_fl, &initial_base, 0);
     }
-    parser.finish()
+    let named: Vec<_> = libraries
+        .iter()
+        .filter(|p| parser.source_seen.insert((*p).clone()))
+        .cloned()
+        .collect();
+    let mut result = parser.finish();
+    result.library_source_files.splice(..0, named);
+    result
 }
 
 /// Normalizes a path lexically (resolving `.` and `..` without touching the filesystem).
@@ -687,12 +703,12 @@ fn parse_flag_argument(line: &str) -> Option<FlagArgument<'_>> {
     None
 }
 
-struct ExpandedLine {
-    text: String,
-    missing: Vec<String>,
+pub(crate) struct ExpandedLine {
+    pub(crate) text: String,
+    pub(crate) missing: Vec<String>,
     referenced: Vec<(String, VariableLayer)>,
     substituted: bool,
-    invalid: Option<String>,
+    pub(crate) invalid: Option<String>,
 }
 
 impl ExpandedLine {
@@ -707,7 +723,7 @@ impl ExpandedLine {
     }
 }
 
-fn expand_line(text: &str, variables: &Variables) -> ExpandedLine {
+pub(crate) fn expand_line(text: &str, variables: &Variables) -> ExpandedLine {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut missing = Vec::new();

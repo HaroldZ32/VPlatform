@@ -38,7 +38,7 @@ export { highlightSourceToHtml } from './syntaxHighlight.js';
 export { renderFallbackEditorPanel, type MonacoRuntimeAdapter } from './renderer.js';
 
 export interface FileBufferIO {
-  readText(pathOrUri: string): Promise<{ path: string; uri: string; text: string }>;
+  readText(pathOrUri: string, independent?: boolean): Promise<{ path: string; uri: string; text: string }>;
   writeText(pathOrUri: string, text: string): Promise<{ path: string; uri: string }>;
 }
 
@@ -120,7 +120,11 @@ export class VEditEditorService extends Service implements EditorService {
     VEditPluginConfig;
   private readonly docs = new Map<string, InternalDoc>();
   private readonly externalWrites = new Set<string>();
-  private readonly saving = new Set<string>();
+  private readonly saving = new Map<string, {
+    doc: InternalDoc;
+    version: number;
+    result: Promise<EditorDocumentState>;
+  }>();
   private nextDocumentId = 0;
   private saveError: string | undefined;
   private readonly diagnosticsByUri = new Map<string, LspDiagnosticItem[]>();
@@ -217,10 +221,10 @@ export class VEditEditorService extends Service implements EditorService {
       throw new Error('HostTransport unavailable for file I/O');
     }
     return {
-      readText: async (pathOrUri) =>
-        transport.request<{ path: string }, { path: string; uri: string; text: string }>(
+      readText: async (pathOrUri, independent = false) =>
+        transport.request<{ path: string; independent: boolean }, { path: string; uri: string; text: string }>(
           'host/fs.readText',
-          { path: pathOrUri },
+          { path: pathOrUri, independent },
         ),
       writeText: async (pathOrUri, text) =>
         transport.request<{ path: string; text: string }, { path: string; uri: string }>(
@@ -276,7 +280,7 @@ export class VEditEditorService extends Service implements EditorService {
       return this.toState(existing);
     }
 
-    const loaded = await this.getFsIo().readText(filePath);
+    const loaded = await this.getFsIo().readText(filePath, true);
     const uri = normalizeUri(loaded.uri || loaded.path);
     if (this.externalWrites.has(uri)) {
       throw new Error(`Workspace replace is writing '${loaded.path}'. Try opening it again after it finishes.`);
@@ -336,6 +340,9 @@ export class VEditEditorService extends Service implements EditorService {
       this.activeUri = doc.uri;
     }
     this.rerender();
+    if (opts?.focus ?? true) {
+      scrollFallbackEditorToPosition(this.container, lspRange.start.line, lspRange.start.character);
+    }
   }
 
   updateBuffer(uriOrPath: string, text: string): EditorDocumentState {
@@ -388,24 +395,34 @@ export class VEditEditorService extends Service implements EditorService {
     if (!doc) {
       throw new Error(`Document not open in VEdit: '${uri}'`);
     }
-    if (this.externalWrites.has(uri) || this.saving.has(uri)) {
+    const pending = this.saving.get(uri);
+    if (this.externalWrites.has(uri) || (pending && pending.doc !== doc)) {
       throw new Error(`A write to '${doc.path}' is already in progress.`);
     }
+    if (pending?.version === doc.version) return pending.result;
+
+    // Repeated shortcuts share the same save. Queue newer requested snapshots in order.
     this.flushPendingDidChange(doc);
     const textWritten = doc.text;
+    const write = () => this.writeSnapshot(doc, textWritten);
+    const result = (pending ? pending.result.then(write) : write()).finally(() => {
+      if (this.saving.get(uri)?.result === result) this.saving.delete(uri);
+    });
+    this.saving.set(uri, { doc, version: doc.version, result });
+    return result;
+  }
+
+  private async writeSnapshot(doc: InternalDoc, textWritten: string): Promise<EditorDocumentState> {
+    const uri = doc.uri;
+    if (this.disposed || this.docs.get(uri) !== doc) return this.toState(doc);
     const io = this.getFsIo();
-    this.saving.add(uri);
-    try {
-      const current = await io.readText(doc.path);
-      if (this.disposed || this.docs.get(uri) !== doc) return this.toState(doc);
-      if (current.text !== doc.savedText || normalizeUri(current.uri || current.path) !== uri) {
-        throw new Error(`'${doc.path}' changed on disk. Keep your edits and reopen the file to reconcile them before saving.`);
-      }
-      await io.writeText(doc.path, textWritten);
-      doc.savedText = textWritten;
-    } finally {
-      this.saving.delete(uri);
+    const current = await io.readText(doc.path);
+    if (this.disposed || this.docs.get(uri) !== doc) return this.toState(doc);
+    if (current.text !== doc.savedText || normalizeUri(current.uri || current.path) !== uri) {
+      throw new Error(`'${doc.path}' changed on disk. Keep your edits and reopen the file to reconcile them before saving.`);
     }
+    await io.writeText(doc.path, textWritten);
+    doc.savedText = textWritten;
     if (this.disposed || this.docs.get(uri) !== doc) return this.toState(doc);
 
     const lsp = this.ctx.get('lsp');
@@ -483,10 +500,10 @@ export class VEditEditorService extends Service implements EditorService {
     for (const uri of uris) {
       const doc = this.docs.get(uri);
       if (doc && doc.savedText !== doc.text) {
-        throw new Error(`Save or close '${doc.path}' before applying workspace replace.`);
+        throw new Error(`Save or close '${doc.path}' before updating the file on disk.`);
       }
       if (this.externalWrites.has(uri) || this.saving.has(uri)) {
-        throw new Error(`Wait for the current write to '${fileUriToPath(uri)}' before applying workspace replace.`);
+        throw new Error(`Wait for the current write to '${fileUriToPath(uri)}' before updating the file on disk.`);
       }
     }
     for (const uri of uris) this.externalWrites.add(uri);
@@ -631,6 +648,7 @@ export class VEditEditorService extends Service implements EditorService {
 
   private showSaveError(error: unknown): void {
     this.saveError = error instanceof Error ? error.message : String(error);
+    this.ctx.get('activity')?.failure('VEdit', 'Save failed', error);
     this.rerender();
   }
 
@@ -1028,14 +1046,12 @@ export class VEditEditorService extends Service implements EditorService {
   private focusEditorPanel(): void {
     const layout = this.ctx.get('layout');
     if (!layout) return;
-    if (layout.listPanels().some((p) => p.id === 'vp-vedit-editor')) {
-      layout.openPanel({
-        id: 'vp-vedit-editor',
-        title: 'VEdit',
-        component: 'vedit-editor',
-        location: 'center',
-      });
-    }
+    layout.openPanel({
+      id: 'vp-vedit-editor',
+      title: 'VEdit',
+      component: 'vedit-editor',
+      location: 'center',
+    });
   }
 
   private registerCommands(ctx: Context): void {

@@ -419,3 +419,125 @@ fn host_workspace_lazy_dir_multi_filelist_and_fs_crud_e2e() {
     let status = child.wait().expect("wait child");
     assert!(status.success());
 }
+
+#[test]
+fn project_file_round_trip_keeps_sim_and_lint_libraries_separate() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    for (name, text) in [
+        ("rtl.f", "top.sv\n"),
+        ("sim.f", "tb.sv\n"),
+        ("top.sv", "module top; endmodule"),
+        ("tb.sv", "module tb; endmodule"),
+    ] {
+        fs::write(root.join(name), text).unwrap();
+    }
+    for sub in ["first", "second"] {
+        fs::create_dir(root.join(sub)).unwrap();
+        fs::write(root.join(sub).join("cells.lib"), "library (test) {}").unwrap();
+        fs::write(root.join(sub).join("cells.sv"), "module cells; endmodule").unwrap();
+    }
+    let config = root.join("vplatform.toml");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_vplatform-host"))
+        .arg("serve")
+        .env("HOME", root)
+        .env("PDK_TEST", "first")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut writer = BufWriter::new(child.stdin.take().unwrap());
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut id = 0;
+    let mut call = |method, params| {
+        id += 1;
+        send_req(
+            &mut writer,
+            &mut reader,
+            id,
+            method,
+            params,
+            &mut Vec::new(),
+        )
+    };
+    let open = call("host/workspace.open", json!({"root_dir":root}));
+    assert_eq!(
+        open["result"]["snapshot"]["filelists"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(!config.exists());
+    let imported = call("host/workspace.importFilelists", json!({"paths":["rtl.f"]}));
+    assert_eq!(
+        imported["result"]["snapshot"]["filelists"],
+        json!([root.join("rtl.f")])
+    );
+    let mut edit = json!({
+        "snapshotId": imported["result"]["snapshot"]["snapshotId"],
+        "targetName":"lint", "kind":"lint", "makeDefault":true, "topModule":"top",
+        "projectFilelists":["rtl.f"], "targetFilelists":[],
+        "libSearchPaths":["$PDK_TEST", "second"], "libNames":["cells","cells.lib"],
+        "theme":"bohe", "fontSize":16, "vncCrisp":false
+    });
+    let saved = call("host/workspace.saveProject", edit.clone());
+    let lint = &saved["result"]["snapshot"];
+    assert_eq!(
+        lint["libdbPaths"],
+        json!([root.join("first/cells.lib")]),
+        "{saved}"
+    );
+    assert_eq!(lint["librarySourceFiles"], json!([]));
+    assert!(
+        call("host/workspace.saveProject", edit.clone())
+            .get("error")
+            .is_some()
+    );
+
+    edit["snapshotId"] = lint["snapshotId"].clone();
+    edit["targetName"] = json!("sim");
+    edit["topModule"] = json!("tb");
+    edit["kind"] = json!("sim");
+    edit["makeDefault"] = json!(false);
+    edit["targetFilelists"] = json!(["sim.f"]);
+    edit["libSearchPaths"] = json!(["second"]);
+    edit["libNames"] = json!(["cells"]);
+    let sim = call("host/workspace.saveProject", edit.clone());
+    let sim = &sim["result"]["snapshot"];
+    assert_eq!(sim["topModule"], "tb");
+    assert_eq!(sim["libdbPaths"], json!([]));
+    assert_eq!(
+        sim["librarySourceFiles"],
+        json!([root.join("second/cells.sv")])
+    );
+    assert_eq!(
+        sim["filelists"],
+        json!([root.join("rtl.f"), root.join("sim.f")])
+    );
+    let reopened = call("host/workspace.open", json!({"root_dir":config}));
+    let snap = &reopened["result"]["snapshot"];
+    assert_eq!(snap["targetName"], "lint");
+    assert_eq!(snap["topModule"], "top");
+    assert_eq!(
+        snap["projectUi"],
+        json!({"theme":"bohe","fontSize":16,"vncCrisp":false})
+    );
+    assert_eq!(snap["libSearchPaths"], json!(["$PDK_TEST", "second"]));
+    assert_eq!(snap["libdbPaths"], lint["libdbPaths"]);
+    assert_eq!(snap["filelists"], lint["filelists"]);
+    let switched = call("host/workspace.switchTarget", json!({"target_name":"sim"}));
+    assert_eq!(&switched["result"]["snapshot"], sim);
+    edit["snapshotId"] = sim["snapshotId"].clone();
+    let external = fs::read_to_string(&config).unwrap() + "\n[editor]\ntab_width = 2\n";
+    fs::write(&config, &external).unwrap();
+    assert!(
+        call("host/workspace.saveProject", edit)
+            .get("error")
+            .is_some()
+    );
+    assert_eq!(fs::read_to_string(&config).unwrap(), external);
+    call("host/shutdown", json!({}));
+    drop(writer);
+    assert!(child.wait().unwrap().success());
+}

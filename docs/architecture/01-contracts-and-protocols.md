@@ -137,12 +137,22 @@ export interface TargetSnapshot {
   readonly rootDir: string;
   readonly topModule?: string;
   readonly paramOverrides: Record<string, string>;
-  readonly filelists: string[];
+  readonly filelists: string[];       // 包含 -f / -F 递归引用的全部已解析列表
+  readonly autoFilelists?: string[];  // 未配置 filelists 时自动发现的根目录入口，供编辑和保存
+  readonly projectFilelists?: string[];
+  readonly targetFilelists?: string[];
+  readonly defaultTarget?: string;
+  readonly projectTopModule?: string;
+  readonly targetTopModule?: string;
+  readonly projectUi?: { theme?: string; fontSize?: number; vncCrisp?: boolean };
+  readonly libSearchPaths?: string[];  // 当前 Target 的原始搜索路径，保留变量引用
+  readonly libNames?: string[];
+  readonly resolvedLibDirs?: string[]; // 展开后的有序搜索目录
   readonly sourceFiles: string[];      // 展开并去重保序的绝对路径列表
   readonly externalFiles: string[];    // 来自 .f 但位于 rootDir 之外的公共 IP（UI 归入 From filelist (N)）
   readonly includeDirs: string[];      // -I / +incdir+
   readonly libDirs?: readonly string[]; // -y
-  readonly librarySourceFiles?: readonly string[]; // -y / +libext+
+  readonly librarySourceFiles?: readonly string[]; // 指定的 HDL 模型及 -y / +libext+ 解析结果
   readonly defines: string[];          // -D / +define+（NAME 或 NAME=VALUE）
   readonly libdbPaths: string[];       // 可选 .lib / .libdb 路径
   readonly constraintPaths: string[];  // 可选 SGDC / SDC / UPF 约束文件路径
@@ -166,6 +176,7 @@ export interface ToolchainStatusItem {
 
 export interface WorkspaceService {
   getActiveSnapshot(): TargetSnapshot | undefined;
+  saveProject?(settings: ProjectSettings): Promise<WorkspaceOpenResult>;
   switchTarget(targetName: string): Promise<TargetSnapshot>;
   reload(): Promise<TargetSnapshot>;
   updateVariables(vars: Record<string, string>): Promise<TargetSnapshot>;
@@ -177,6 +188,8 @@ export interface WorkspaceService {
 }
 ```
 
+* `host/workspace.saveProject` 接收 [ProjectSettings](../../packages/contracts/src/types.ts)，校验当前快照、磁盘上的工程配置和 filelist，原子写入根目录 `vplatform.toml`，激活编辑的 Target 并返回新的工作区快照。已有的其他 Target 保留。库名按搜索路径顺序解析，HDL 模型进入 `librarySourceFiles`，单元库进入 `libdbPaths`。配置样例见 [README](../../README.md)。
+* 编辑器打开文件时可在 `host/fs.readText` 中指定 `independent: true`，允许读取结果在耗时的 `host/workspace.open` 之前返回。保存前的内容核对和写入仍走串行队列。
 * **Filelist 解析硬规则**：支持 `$NAME` / `${NAME}` / `$(NAME)` / `$$` / `~/` 展开（工程变量表 > OS 环境变量，`HOME` 始终取环境）；严格区分 **`-f`（相对顶层基准目录）** 与 **`-F`（相对当前子 `.f` 文件所在目录）**；嵌套深度上限 16 层并检测环链；不因缺失可选文件或工具报错阻塞，仅在文件**存在但不可读/语法损坏**时报错。
 * **解耦订阅机制**：`ctx.workspace` 变更时仅向总线广播 `'workspace/snapshotChanged'`，由所有感兴趣的引擎插件（如 `vp-plugin-vericore`、`vp-ext-cocotb`、`vp-ext-verilator`）各自消费翻译。
 
@@ -578,11 +591,20 @@ export interface AiHarnessService {
 
 ## 7. Cordis TypeScript 全局服务与事件声明合并总览（`@vplatform/contracts`）
 
+### 工作台日志和通知
+
+插件可直接使用 `ctx.logger('my-plugin').warn(message)`。要附带源码位置，请在 `plugin.toml` 的 `[services].consume` 或 Cordis 插件的 `inject` 中声明 `activity`，再调用 `ctx.activity.record({ source: 'my-plugin', level: 'error', message, span })`。坐标采用契约 2 的 `SourceSpan1Based`。相对路径在记录时按工程根目录解析。捕获异常可调用 `ctx.activity.failure(source, action, error, span)` 保存堆栈。
+
+`activity/changed` 合并同一轮写入，消费者通过 `ctx.activity.list()` 读取时间正序快照。Output 包含 debug、info、warn、error，铃铛显示后三类，警告和错误计入未读。内存保留最近 1,000 条，工作台在本地存储可用时保存最近约 100 万个序列化字符。Findings 的通知来自状态栏查询的前 500 条诊断，完整诊断仍由 Findings 分页展示。
+
+宿主通过 `host/daemon.stderr` 发送 `{ daemon_id, generation, text }`。每个受管进程每秒最多转发 50 行和一条限流提示，每行最多读取前 4,096 字节。日志只记录调用名称和错误上下文，插件应避免在消息中写入凭据、源文件正文或环境变量值。
+
 ```ts
 import 'cordis';
 
 declare module 'cordis' {
   interface Context {
+    activity: ActivityService;
     transport: HostTransport;            // Contract 0: 双通道零端口物理传输
     daemon: DaemonSupervisorService;     // Contract 0: 通用受管侧车监管器
     layout: LayoutService;               // Dockview 停靠/弹窗布局服务
@@ -601,6 +623,7 @@ declare module 'cordis' {
   }
 
   interface Events {
+    'activity/changed'(): void;
     'workspace/snapshotChanged'(snapshot: TargetSnapshot): void;
     'analysis/revisionChanged'(ev: {
       providerId: string;

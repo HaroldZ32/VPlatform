@@ -1,3 +1,4 @@
+import { createSourceSpan1Based } from '@vplatform/contracts';
 import type {
   DiscoveredPluginRecord,
   HostTransport,
@@ -18,7 +19,9 @@ import VcsPlugin from '@vplatform/plugin-vcs';
 import VEditEditorService from '@vplatform/plugin-vedit';
 import WaveformPlugin from '@vplatform/plugin-waveform';
 import WorkspacePlugin from '@vplatform/plugin-workspace';
+import { installActivity, LOG_PANEL } from './activity.js';
 import { ICONS } from './icons.js';
+import { renderProjectSettings } from './projectSettings.js';
 import {
   PRODUCT_THEMES,
   applyProductTheme,
@@ -67,6 +70,7 @@ const KNOWN_PANELS: ReadonlyArray<PanelSpec> = [
   { id: 'vp-ai-fixer-panel', title: 'AI Fixer', component: 'ai-fixer-panel', location: 'right' },
   { id: 'vp-chipinsight-findings', title: 'Findings', component: 'chipinsight-findings', location: 'bottom' },
   { id: 'vp-chipinsight-waivers', title: 'Waivers', component: 'chipinsight-waivers', location: 'bottom' },
+  LOG_PANEL,
   { id: 'vp-terminal-panel', title: 'Terminal', component: 'terminal-panel', location: 'bottom' },
   { id: 'vp-waveform-panel', title: 'Waveform', component: 'waveform-panel', location: 'bottom' },
 ];
@@ -94,27 +98,46 @@ async function main(): Promise<void> {
   const bridge: HostTransport = window.vplatformBridge ?? new InMemoryHostTransport();
   const initialCrisp = Boolean(window.vplatformBridge?.vncCrispDefault);
 
+  let activityStorage: Storage | undefined;
+  try { activityStorage = window.localStorage; } catch { /* Storage is optional. */ }
   const ctx = await createWorkbenchKernel({
+    activityStorage,
     transport: bridge,
     container: rootEl,
     vncCrisp: initialCrisp,
     pluginAssetUrl: window.vplatformPluginAssetUrl,
   });
 
+  installActivity(ctx);
+  window.addEventListener('error', ev => {
+    ctx.activity.failure('Renderer', 'Unhandled error', ev.error ?? ev.message);
+  });
+  window.addEventListener('unhandledrejection', ev => {
+    ctx.activity.failure('Renderer', 'Unhandled promise rejection', ev.reason);
+  });
+  window.addEventListener('pagehide', () => ctx.activity.flush());
+
+  const mount = async (id: string, start: () => PromiseLike<unknown>) => {
+    try { await start(); }
+    catch (error) { ctx.activity.failure(id, 'Built-in plugin activation failed', error); }
+  };
   // Mount in spatial order so VEdit establishes the center stage, then left/bottom dock cleanly around it.
-  await ctx.use(VEditEditorService);
-  await ctx.use(WorkspacePlugin);
-  await ctx.use(ChipInsightPlugin);
-  await ctx.use(SearchPlugin, { openPanelOnStart: true });
-  await ctx.use(VcsPlugin, { openPanelOnStart: true });
-  await ctx.use(TerminalPlugin, { openPanelOnStart: true, xtermAdapter: createXtermAdapter() });
-  await ctx.use(SchematicPlugin);
-  await ctx.use(WaveformPlugin);
-  await ctx.use(AiFixerPlugin);
-  await ctx.use(FimPlugin);
+  await mount('VEditEditorService', () => ctx.use(VEditEditorService));
+  await mount('WorkspacePlugin', () => ctx.use(WorkspacePlugin));
+  await mount('ChipInsightPlugin', () => ctx.use(ChipInsightPlugin));
+  await mount('SearchPlugin', () => ctx.use(SearchPlugin, { openPanelOnStart: true }));
+  await mount('VcsPlugin', () => ctx.use(VcsPlugin, { openPanelOnStart: true }));
+  await mount('TerminalPlugin', () => ctx.use(TerminalPlugin, { openPanelOnStart: true, xtermAdapter: createXtermAdapter() }));
+  await mount('SchematicPlugin', () => ctx.use(SchematicPlugin));
+  await mount('WaveformPlugin', () => ctx.use(WaveformPlugin));
+  await mount('AiFixerPlugin', () => ctx.use(AiFixerPlugin));
+  await mount('FimPlugin', () => ctx.use(FimPlugin));
+
+  ctx.layout.openPanel({ ...LOG_PANEL, params: { inactive: true } });
 
   let toastTimer: ReturnType<typeof setTimeout> | undefined;
   const showToast = (message: string, durationMs = 4000, kind: 'info' | 'error' = 'info'): void => {
+    ctx.activity.record({ source: 'Workbench', level: kind, message });
     if (!toastEl) return;
     toastEl.classList.toggle('vp-status-toast-error', kind === 'error');
     toastEl.textContent = message;
@@ -179,7 +202,7 @@ async function main(): Promise<void> {
       await ctx.pluginLoader.activateForWorkspace(rootDir);
       refreshPluginStatus();
     } catch (err) {
-      showToast(`Workspace plugin activation failed: ${err instanceof Error ? err.message : String(err)}`, 6000);
+      showToast(`Workspace plugin activation failed: ${err instanceof Error ? err.message : String(err)}`, 6000, 'error');
     }
   };
 
@@ -253,17 +276,36 @@ async function main(): Promise<void> {
     }
   };
 
+  let findingKeys = new Set<string>();
+  let findingRequest = 0;
   const refreshFindingsCounter = async (): Promise<void> => {
+    const request = ++findingRequest;
     if (!findingsStatusEl) return;
     try {
       const page = await ctx.diagnostics.queryDiagnostics({ offset: 0, limit: 500 });
+      if (request !== findingRequest) return;
+      const next = new Set<string>();
+      for (const item of page.items) {
+        if (item.waived_by || (item.severity !== 'Error' && item.severity !== 'Warning')) continue;
+        const key = JSON.stringify([item.providerId, item.id, item.severity, item.span, item.message]);
+        next.add(key);
+        if (!findingKeys.has(key)) ctx.activity.record({
+          source: item.providerId, level: item.severity === 'Error' ? 'error' : 'warn',
+          message: item.rule_id + ' · ' + item.message, span: item.span,
+        });
+      }
+      findingKeys = next;
+      if (page.total > page.items.length) ctx.activity.record({
+        source: 'Findings', level: 'info',
+        message: `Showing the first ${page.items.length} of ${page.total} diagnostics. Open Findings for the full list.`,
+      });
       const errCount = page.items.filter((i) => !i.waived_by && i.severity === 'Error').length;
       const warnCount = page.items.filter((i) => !i.waived_by && i.severity === 'Warning').length;
       findingsStatusEl.textContent = `● ${errCount}  ▲ ${warnCount}`;
       findingsStatusEl.classList.toggle('vp-status-has-err', errCount > 0);
       findingsStatusEl.classList.toggle('vp-status-has-warn', errCount === 0 && warnCount > 0);
     } catch {
-      findingsStatusEl.textContent = '● 0  ▲ 0';
+      if (request === findingRequest) findingsStatusEl.textContent = 'Findings unavailable';
     }
   };
 
@@ -305,20 +347,66 @@ async function main(): Promise<void> {
     input.select();
   };
 
+  let appliedUiKey = '';
+  function applyProjectUi(snap: TargetSnapshot, force = false): void {
+    const ui = snap.projectUi;
+    const key = JSON.stringify([snap.rootDir, ui]);
+    if (!force && appliedUiKey === key) return;
+    appliedUiKey = key;
+    activeTheme = applyProductTheme(ui?.theme ?? loadSavedThemeId(), false);
+    currentFontSize = applyUiFontSize(ui?.fontSize ?? loadSavedFontSize(), false);
+    ctx.layout.setVncCrispMode(ui?.vncCrisp ?? initialCrisp);
+  }
+
+  function projectSettings(focus?: unknown): void {
+    const snapshot = ctx.workspace.getActiveSnapshot();
+    if (!snapshot) {
+      showToast('Open a workspace folder before saving a project.');
+      return;
+    }
+    if (!overlayDialog || !overlayBackdrop) return;
+    overlayBackdrop.hidden = false;
+    renderProjectSettings(overlayDialog, {
+      snapshot,
+      ui: { theme: activeTheme.id, fontSize: currentFontSize, vncCrisp: ctx.layout.isVncCrispMode() },
+      pickFilelists: window.vplatformBridge?.openFilelistsDialog,
+      pickDirectory: window.vplatformBridge?.openFolderDialog,
+      cancel: closeOverlay,
+      onError: error => ctx.activity.failure('Project Settings', 'Could not update project', error),
+      save: async (settings) => {
+        if (!ctx.workspace.saveProject) throw new Error('Project settings require a newer workspace service.');
+        const result = await ctx.workspace.saveProject(settings);
+        closeOverlay();
+        updateStatusBar();
+        focusOrOpenPanel(focus === 'topModule' ? 'vp-chipinsight-hierarchy' : 'vp-workspace-project');
+        const warnings = result.snapshot.diagnostics.length;
+        showToast(`Saved vplatform.toml · ${result.snapshot.targetName}` +
+          (warnings ? ` · ${warnings} issue(s) in Project` : ''), 5000, warnings ? 'error' : 'info');
+      },
+    });
+    if (focus === 'topModule') overlayDialog.querySelector<HTMLInputElement>('[name=topModule]')?.select();
+  }
+
+  let openingPath: string | undefined;
   async function openWorkspacePath(targetPath: string): Promise<void> {
     const trimmed = targetPath.trim();
     if (!trimmed) return;
     try {
+      openingPath = trimmed;
       workspaceStatusText = `Opening ${trimmed}...`;
       renderWelcomeState?.();
+      focusOrOpenPanel('vp-workspace-files');
       const opened = await ctx.workspace.openWorkspace(trimmed);
       const snap = opened.snapshot;
+      applyProjectUi(snap, true);
       workspaceStatusText = `Workspace ready: ${snap.rootDir} | target=${snap.targetName} | files=${snap.sourceFiles.length} | top=${snap.topModule ?? '(auto)'}`;
-      cachedToolchains = await ctx.workspace.getAllToolchainStatuses().catch(() => []);
-      showToast(`Opened workspace ${snap.rootDir} (${snap.sourceFiles.length} files)`);
+      if (opened.configWarnings.length) {
+        showToast(`Configuration warning: ${opened.configWarnings[0]!.code}. Check vplatform.toml.`, 7000, 'error');
+      } else {
+        showToast(`Opened workspace ${snap.rootDir} (${snap.sourceFiles.length} files)`);
+      }
 
-      // Bring Files (left) and VEdit (center) into view, auto-opening the top or first HDL file if nothing is open yet!
-      focusOrOpenPanel('vp-workspace-files');
+      // Leave any file opened during project loading in focus.
       const editor = ctx.get('editor');
       if (editor && editor.getOpenDocuments().length === 0 && snap.sourceFiles.length > 0) {
         const preferred =
@@ -329,14 +417,17 @@ async function main(): Promise<void> {
               })
             : undefined) ?? snap.sourceFiles[0];
         if (preferred) {
-          await editor.openFile(preferred, { focus: true }).catch(() => {});
+          await editor.openFile(preferred, { focus: true }).catch(error =>
+            ctx.activity.failure('VEdit', 'Cannot open ' + preferred, error));
         }
       }
       updateStatusBar();
       void refreshFindingsCounter();
     } catch (err) {
       workspaceStatusText = `Open failed: ${err instanceof Error ? err.message : String(err)}`;
-      showToast(workspaceStatusText, 6000);
+      showToast(workspaceStatusText, 6000, 'error');
+    } finally {
+      if (openingPath === trimmed) openingPath = undefined;
     }
     renderWelcomeState?.();
   }
@@ -457,45 +548,35 @@ async function main(): Promise<void> {
     }
   };
 
-  const isFilelistPath = (filePath: string): boolean => /\.(f|fl|flist)$/i.test(filePath.trim());
+  // Editing a file must work without any workspace, including a broken project file.
+  async function openTextFile(filePath: string): Promise<boolean> {
+    try {
+      await ctx.editor.openFile(filePath, { focus: true });
+      updateStatusBar();
+      showToast(`Opened ${filePath.split('/').pop() ?? filePath}`);
+      return true;
+    } catch (err) {
+      showToast(`Failed to open file: ${err instanceof Error ? err.message : String(err)}`, 6000, 'error');
+      return false;
+    }
+  }
 
-  const promptOpenFile = async (): Promise<void> => {
-    const openTarget = async (filePath: string) => {
-      try {
-        if (isFilelistPath(filePath)) {
-          if (!ctx.workspace.getActiveSnapshot()) {
-            const slash = filePath.lastIndexOf('/');
-            if (slash > 0) await openWorkspacePath(filePath.slice(0, slash));
-          }
-          const already = ctx.workspace.getActiveSnapshot()?.filelists.includes(filePath);
-          if (!already && ctx.workspace.getActiveSnapshot()) {
-            await ctx.command
-              .executeCommand('workspace.importFilelists', [filePath], { scope: 'project', persist: true })
-              .catch(() => {});
-          }
-        }
-        await ctx.get('editor')?.openFile(filePath, { focus: true });
-        focusOrOpenPanel('vp-vedit-editor');
-        updateStatusBar();
-        showToast(
-          isFilelistPath(filePath)
-            ? `Opened & imported filelist ${filePath.split('/').pop() ?? filePath}`
-            : `Opened ${filePath.split('/').pop() ?? filePath}`,
-        );
-      } catch (err) {
-        showToast(`Failed to open file: ${err instanceof Error ? err.message : String(err)}`, 6000);
+  const promptOpenFile = async (asProject = false): Promise<void> => {
+    const open = async (path: string) => {
+      if (asProject && path.split('/').pop() !== 'vplatform.toml') {
+        showToast('Select the project root’s vplatform.toml file.', 5000, 'error');
+        return;
       }
+      if (await openTextFile(path) && asProject) await openWorkspacePath(path);
     };
     if (window.vplatformBridge?.openFileDialog) {
       const selected = await window.vplatformBridge.openFileDialog();
-      if (selected) await openTarget(selected);
+      if (selected) await open(selected);
       return;
     }
-    openPathPromptModal('Open HDL Source File', '/path/to/module.sv', (p) => {
-      void openTarget(p);
-    });
+    openPathPromptModal(asProject ? 'Open Project File' : 'Open File',
+      asProject ? '/path/to/vplatform.toml' : '/path/to/module.sv', path => { void open(path); });
   };
-
   const openQuickPicker = (mode: 'files' | 'commands'): void => {
     if (!overlayBackdrop || !overlayDialog) return;
     overlayDialog.innerHTML = '';
@@ -701,13 +782,13 @@ async function main(): Promise<void> {
   };
 
   const setTheme = (id: string): void => {
-    activeTheme = applyProductTheme(id);
+    activeTheme = applyProductTheme(id, !ctx.workspace.getActiveSnapshot());
     updateStatusBar();
     showToast(`Theme switched to ${activeTheme.name} (${activeTheme.zhName})`);
   };
 
   const adjustFontSize = (delta: number): void => {
-    currentFontSize = applyUiFontSize(delta === 0 ? 13 : currentFontSize + delta);
+    currentFontSize = applyUiFontSize(delta === 0 ? 13 : currentFontSize + delta, !ctx.workspace.getActiveSnapshot());
     showToast(`UI font size: ${currentFontSize}px`);
   };
 
@@ -726,11 +807,23 @@ async function main(): Promise<void> {
 
   // Register neutral workbench shell commands so zero-privilege plugins can invoke dialogs cleanly.
   ctx.command.registerCommand({
+    id: 'workbench.openTextFile',
+    title: 'Workbench: Open File',
+    category: 'Workbench',
+    handler: (path?: unknown) => typeof path === 'string' ? openTextFile(path) : promptOpenFile(),
+  });
+  ctx.command.registerCommand({
     id: 'workbench.openFolder',
     title: 'Workbench: Open Workspace Folder',
     category: 'Workbench',
     keybinding: 'Ctrl+Shift+O',
     handler: () => promptOpenFolder(),
+  });
+  ctx.command.registerCommand({
+    id: 'workbench.projectSettings',
+    title: 'Project Settings & Libraries',
+    category: 'Workbench',
+    handler: projectSettings,
   });
   ctx.command.registerCommand({
     id: 'workbench.pickFilelists',
@@ -748,7 +841,7 @@ async function main(): Promise<void> {
     title: 'Workbench: Import Project Filelist(s)',
     category: 'Workbench',
     keybinding: 'Ctrl+Shift+I',
-    handler: () => promptImportFilelists('project'),
+    handler: (scope?: unknown) => promptImportFilelists(scope === 'target' ? 'target' : 'project'),
   });
   ctx.command.registerCommand({
     id: 'workbench.resetLayout',
@@ -798,9 +891,12 @@ async function main(): Promise<void> {
         btn.append(sc);
       }
 
-      btn.addEventListener('click', () => {
+      btn.addEventListener('click', async () => {
         closeMenus();
-        void entry.action?.();
+        try { await entry.action?.(); }
+        catch (err) {
+          showToast(entry.label + ' failed · ' + (err instanceof Error ? err.message : String(err)), 6000, 'error');
+        }
       });
       menu.append(btn);
     }
@@ -815,6 +911,7 @@ async function main(): Promise<void> {
     const openPanelIds = new Set(ctx.layout.listPanels().map((p) => p.id));
     if (menuName === 'File') {
       return [
+        { label: 'Open Project File…', action: () => promptOpenFile(true) },
         { label: 'Open Folder…', shortcut: 'Ctrl+Shift+O', action: () => promptOpenFolder() },
         { label: 'Open File…', shortcut: 'Ctrl+O', action: () => promptOpenFile() },
         { label: 'Import Filelist(s)…', shortcut: 'Ctrl+Shift+I', action: () => promptImportFilelists('project') },
@@ -848,7 +945,7 @@ async function main(): Promise<void> {
         {
           label: 'Reload Workspace',
           action: async () => {
-            await ctx.command.executeCommand('workspace.reload').catch(() => {});
+            await ctx.command.executeCommand('workspace.reload');
             showToast('Workspace reloaded');
           },
         },
@@ -890,10 +987,12 @@ async function main(): Promise<void> {
 
     if (menuName === 'View') {
       return [
+        { label: 'Notifications', action: () => { document.getElementById('vp-bell')?.click(); } },
         ...KNOWN_PANELS.map((p) => ({
           label: `${p.title} (${p.location ?? 'center'})`,
+          shortcut: p.id === LOG_PANEL.id ? 'Ctrl+Shift+U' : undefined,
           checked: openPanelIds.has(p.id),
-          action: () => togglePanel(p.id),
+          action: () => p.id === LOG_PANEL.id ? focusOrOpenPanel(p.id) : togglePanel(p.id),
         })),
         { separator: true },
         ...PRODUCT_THEMES.map((t) => ({
@@ -924,6 +1023,7 @@ async function main(): Promise<void> {
         .listCommands()
         .filter(
           (c) =>
+            !c.id.startsWith('workbench.') &&
             !c.id.startsWith('workspace.') &&
             !c.id.startsWith('editor.') &&
             !c.id.startsWith('chipinsight.') &&
@@ -937,12 +1037,20 @@ async function main(): Promise<void> {
         );
       return [
         { label: 'Import Filelist(s)…', shortcut: 'Ctrl+Shift+I', action: () => promptImportFilelists('project') },
+        { label: 'Open Project File…', action: () => promptOpenFile(true) },
+        { label: 'Edit vplatform.toml…', action: async () => {
+          const path = openingPath ?? ctx.workspace.getActiveSnapshot()?.rootDir;
+          if (!path) return promptOpenFile();
+          await openTextFile(path.endsWith('/vplatform.toml') ? path : path.replace(/\/+$/, '') + '/vplatform.toml');
+        } },
+        { label: 'Set Top Module…', action: () => projectSettings('topModule') },
+        { label: 'Project Settings & Libraries…', action: projectSettings },
         { label: 'Inspect Project & Filelists', action: () => focusOrOpenPanel('vp-workspace-project') },
         { separator: true },
         {
           label: 'Refresh Analysis & Findings',
           action: async () => {
-            await ctx.command.executeCommand('chipinsight.refresh').catch(() => {});
+            await ctx.command.executeCommand('chipinsight.refresh');
             await refreshFindingsCounter();
             focusOrOpenPanel('vp-chipinsight-findings');
             showToast('Findings refreshed');
@@ -951,14 +1059,14 @@ async function main(): Promise<void> {
         {
           label: 'Check LibDB / Constraints Hot-Reload',
           action: async () => {
-            await ctx.command.executeCommand('workspace.checkHotReload').catch(() => {});
+            await ctx.command.executeCommand('workspace.checkHotReload');
             showToast('Hot-reload check completed');
           },
         },
         {
           label: 'Export SARIF 2.1.0 Report',
           action: async () => {
-            await ctx.command.executeCommand('chipinsight.exportSarif').catch(() => {});
+            await ctx.command.executeCommand('chipinsight.exportSarif');
             showToast('SARIF 2.1.0 export triggered');
           },
         },
@@ -1044,7 +1152,7 @@ async function main(): Promise<void> {
     };
 
     addToolBtn(leftGroup, ICONS.folderOpen, 'Open Folder', 'Open RTL Workspace Folder (Ctrl+Shift+O)', promptOpenFolder);
-    addToolBtn(leftGroup, ICONS.fileOpen, 'Open File', 'Open HDL File or Filelist (Ctrl+O)', promptOpenFile);
+    addToolBtn(leftGroup, ICONS.fileOpen, 'Open File', 'Open File (Ctrl+O)', () => promptOpenFile());
     addToolBtn(leftGroup, ICONS.filelist, 'Import .f', 'Import One or Multiple Project Filelists (Ctrl+Shift+I)', () =>
       promptImportFilelists('project'),
     );
@@ -1319,6 +1427,8 @@ async function main(): Promise<void> {
 
   // Reactive workbench bus subscriptions.
   ctx.on('workspace/snapshotChanged', (snapshot) => {
+    applyProjectUi(snapshot);
+    workspaceStatusText = `Workspace ready: ${snapshot.rootDir} | target=${snapshot.targetName} | files=${snapshot.sourceFiles.length} | top=${snapshot.topModule ?? '(auto)'}`;
     updateStatusBar();
     void activateWorkspacePlugins(snapshot.rootDir);
     void ctx.workspace.getAllToolchainStatuses().then((items) => {
@@ -1358,6 +1468,13 @@ async function main(): Promise<void> {
     if (ev.key === 'Escape') {
       closeMenus();
       closeOverlay();
+      return;
+    }
+    if (overlayDialog?.querySelector('.vp-project-settings')) {
+      if (mod && ev.key.toLowerCase() === 's') {
+        ev.preventDefault();
+        overlayDialog.querySelector('form')?.requestSubmit();
+      }
       return;
     }
     if (ev.key === 'F1') {
@@ -1419,6 +1536,7 @@ async function main(): Promise<void> {
   let connectionRevision = 0;
   const showDisconnected = (reason: string): void => {
     connectionRevision += 1;
+    ctx.activity.record({ source: 'Host', level: 'error', message: 'Disconnected · ' + reason });
     if (ipcEl) ipcEl.textContent = `IPC: disconnected — ${reason}`;
   };
   const initializeHost = async (): Promise<void> => {
@@ -1433,20 +1551,30 @@ async function main(): Promise<void> {
 
       const report = await bridge.request<
         { refresh: boolean },
-        { active: DiscoveredPluginRecord[] }
+        { active: DiscoveredPluginRecord[]; skipped?: { path: string; reason: string }[] }
       >('host/plugins.list', { refresh: true });
       if (revision !== connectionRevision) return;
+      for (const skipped of report.skipped ?? []) {
+        ctx.activity.record({ source: 'Plugin discovery', level: 'warn',
+          message: skipped.path + ' · ' + skipped.reason,
+          span: skipped.path.endsWith('/plugin.toml') ? createSourceSpan1Based({
+            file: skipped.path, start_line: 1, start_col: 1, end_line: 1, end_col: 1,
+          }) : undefined });
+      }
       ctx.pluginLoader.registerDiscovered(report.active);
       await ctx.pluginLoader.activateForEvent('onProfile:rtl-dev');
       for (const doc of ctx.get('editor')?.getOpenDocuments() ?? []) {
         await activateLanguagePlugins(doc.languageId);
       }
-      cachedToolchains = await ctx.workspace.getAllToolchainStatuses().catch(() => []);
+      cachedToolchains = await ctx.workspace.getAllToolchainStatuses();
       if (revision !== connectionRevision) return;
       refreshPluginStatus();
 
       const rootDir = ctx.workspace.getActiveSnapshot()?.rootDir ?? window.vplatformBridge?.initialWorkspace;
-      if (rootDir) await openWorkspacePath(rootDir);
+      if (rootDir) {
+        if (rootDir.split('/').pop() === 'vplatform.toml') await openTextFile(rootDir);
+        await openWorkspacePath(rootDir);
+      }
     } catch (err) {
       if (revision === connectionRevision) showDisconnected(err instanceof Error ? err.message : String(err));
     }

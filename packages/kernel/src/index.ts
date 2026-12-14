@@ -1,6 +1,7 @@
 import { Context } from 'cordis';
 import type { HostTransport } from '@vplatform/contracts';
 import { LayoutKernelService } from './layout.js';
+import { ActivityKernelService, observeDaemons } from './activity.js';
 import {
   createPluginModuleResolver,
   PluginLoaderKernelService,
@@ -34,6 +35,7 @@ export {
 } from './pluginLoader.js';
 
 export interface WorkbenchKernelOptions {
+  readonly activityStorage?: Pick<Storage, 'getItem' | 'setItem'>;
   readonly transport: HostTransport;
   readonly container?: HTMLElement;
   readonly vncCrisp?: boolean;
@@ -47,7 +49,9 @@ export interface WorkbenchKernelOptions {
 export async function createWorkbenchKernel(options: WorkbenchKernelOptions): Promise<Context> {
   const root = new Context();
 
+  await root.use(ActivityKernelService, { storage: options.activityStorage });
   await root.use(TransportService, options.transport);
+  observeDaemons(root);
   await root.use(DaemonClientService);
   await root.use(WorkspaceClientService);
   await root.use(LspRouterKernelService);

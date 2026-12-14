@@ -18,6 +18,7 @@ const EXT_TO_LANG = new Map<string, string>([
   ['.pyi', 'python'],
   ['.f', 'filelist'],
   ['.fl', 'filelist'],
+  ['.flist', 'filelist'],
   ['.sdc', 'tcl'],
   ['.sgdc', 'tcl'],
   ['.upf', 'tcl'],

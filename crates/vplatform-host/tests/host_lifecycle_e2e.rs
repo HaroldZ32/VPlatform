@@ -249,6 +249,63 @@ fn closing_piped_input_bounds_a_blocked_response_writer() {
 }
 
 #[test]
+fn editor_and_folder_reads_do_not_wait_for_background_analysis() {
+    let temp = tempdir().unwrap();
+    let script = temp.path().join("sidecar.py");
+    fs::write(&script, NDJSON_SIDECAR).unwrap();
+    let rtl = temp.path().join("rtl");
+    fs::create_dir(&rtl).unwrap();
+    fs::write(rtl.join("top.sv"), "module top; endmodule").unwrap();
+    fs::write(temp.path().join("top.f"), "rtl/top.sv\n").unwrap();
+    for mux in [false, true] {
+        let mut host = Host::new(mux);
+        let opened = host.call(
+            "host/workspace.open",
+            json!({"root_dir":temp.path(),"preview":true}),
+        );
+        let snapshot = &opened["result"]["snapshot"]["snapshotId"];
+        assert!(snapshot.is_string());
+        let preview = host.until(|value| value["method"] == "workspace/opening");
+        assert_eq!(
+            preview["params"]["rootDir"],
+            opened["result"]["snapshot"]["rootDir"]
+        );
+        let expired = host.call(
+            "host/workspace.listDir",
+            json!({"snapshot_id":preview["params"]["snapshotId"],"dir":rtl}),
+        );
+        assert_eq!(expired["error"]["code"], -32041);
+        host.start_daemon(&script, "workspace", "never");
+        let busy = host.send(
+            "host/daemon.request",
+            json!({"daemon_id":"workspace","method":"mock/readWorkspace"}),
+        );
+        host.until(|value| value["params"]["method"] == "mock/progress");
+        let read = host.send(
+            "host/fs.readText",
+            json!({"path":rtl.join("top.sv"),"independent":true}),
+        );
+        let root = host.send(
+            "host/workspace.listFiles",
+            json!({"snapshot_id":snapshot,"max_depth":0}),
+        );
+        let folder = host.send(
+            "host/workspace.listDir",
+            json!({"snapshot_id":snapshot,"dir":rtl}),
+        );
+        let before_analysis = |id| {
+            let response = host.until(|value| value["id"] == id || value["id"] == busy);
+            assert_eq!(response["id"], id, "read was blocked by analysis");
+            response["result"].clone()
+        };
+        assert_eq!(before_analysis(read)["text"], "module top; endmodule");
+        assert_eq!(before_analysis(root)["tree"][0]["inFilelist"], true);
+        assert_eq!(before_analysis(folder)["entries"][0]["inFilelist"], true);
+        host.close_within_second();
+    }
+}
+
+#[test]
 fn closing_connected_client_reaps_busy_daemon_and_other_groups() {
     let temp = tempdir().expect("temporary test directory");
     let script = temp.path().join("sidecar.py");
@@ -291,6 +348,25 @@ fn closing_connected_client_reaps_busy_daemon_and_other_groups() {
             );
         }
     }
+}
+
+#[test]
+fn daemon_stderr_is_bounded_and_identified_before_socket_connect() {
+    let temp = tempdir().unwrap();
+    let script = temp.path().join("logging.py");
+    fs::write(&script, format!(
+        "import sys\nprint('x' * 200000, file=sys.stderr)\nprint('error: design.f:42:3', file=sys.stderr)\nprint('API_KEY=fixture', file=sys.stderr)\n{NDJSON_SIDECAR}"
+    )).unwrap();
+    let mut host = Host::new(false);
+    let started = host.start_daemon(&script, "fixture", "never");
+    let next = || host.until(|value| value["method"] == "host/daemon.stderr")["params"].clone();
+    assert!(next()["text"].as_str().unwrap().len() < 4200);
+    let entry = next();
+    assert_eq!(entry["daemon_id"], "fixture");
+    assert_eq!(entry["generation"], started["generation"]);
+    assert_eq!(entry["text"], "error: design.f:42:3");
+    assert_eq!(next()["text"], "Sensitive daemon output <masked>");
+    host.close_within_second();
 }
 
 #[test]

@@ -5,6 +5,7 @@ import type {
   TargetSnapshot,
   WatchedAssetChange,
   WatchedAssetStatus,
+  WorkspaceDirListing,
   WorkspaceFileNode,
   WorkspaceFilelistScope,
   WorkspaceFilesListing,
@@ -90,6 +91,8 @@ function parentDirOf(filePath: string): string {
  */
 export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
   let latestListing: WorkspaceFilesListing | undefined;
+  let preview: Pick<TargetSnapshot, 'snapshotId' | 'rootDir'> | undefined;
+  const currentTree = () => preview ?? ctx.workspace.getActiveSnapshot();
   let loadedDirs = new Map<string, WorkspaceFileNode[]>();
   const inFlightDirs = new Set<string>();
   let latestDiagnostics: ReadonlyArray<EvaluatedDiagnostic> = [];
@@ -137,7 +140,7 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
   };
 
   const refreshListing = async (clearLazyCache = false): Promise<void> => {
-    const snap = ctx.workspace.getActiveSnapshot();
+    const snap = currentTree();
     if (!snap) {
       latestListing = undefined;
       loadedDirs.clear();
@@ -148,14 +151,20 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
     const expandedToRefresh =
       clearLazyCache && !rootChanged ? getExpandedDirsInContainer(filesContainer) : [];
     if (rootChanged) {
+      latestListing = undefined;
       loadedDirs = new Map<string, WorkspaceFileNode[]>();
       lastListingRootDir = snap.rootDir;
     }
     try {
       // Depth 0 reads ONLY the workspace root's direct children (1 readdir, 0 recursion).
       // Deeper directories are loaded lazily on demand when expanded via `listDir`.
-      const listing = await ctx.workspace.listFiles(0);
-      if (disposed) return;
+      const transport = ctx.get('transport');
+      const listing = preview && transport
+        ? await transport.request<unknown, WorkspaceFilesListing>('host/workspace.listFiles', {
+            snapshot_id: preview.snapshotId, max_depth: 0,
+          })
+        : await ctx.workspace.listFiles(0);
+      if (disposed || snap.snapshotId !== currentTree()?.snapshotId) return;
       latestListing = listing;
 
       // When invalidating the lazy cache for the SAME workspace root (e.g. `workspace.reload`
@@ -180,20 +189,20 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
           // Fallback when host lacks `listDir`: clear stale expanded flags so UI stays honest.
           missingDirs.push(...expandedToRefresh);
         }
-        if (!disposed) {
+        if (!disposed && snap.snapshotId === currentTree()?.snapshotId) {
           loadedDirs = nextLoaded;
           pruneExpandedDirsInContainer(filesContainer, missingDirs);
         }
       }
     } catch {
-      if (!disposed) {
+      if (!disposed && snap.snapshotId === currentTree()?.snapshotId) {
         latestListing = undefined;
       }
     }
   };
 
   const refreshSingleDir = async (dirPath: string): Promise<void> => {
-    const snap = ctx.workspace.getActiveSnapshot();
+    const snap = currentTree();
     if (!snap || disposed) return;
     if (dirPath === snap.rootDir) {
       await refreshListing(false);
@@ -210,14 +219,17 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
     markDirLoadingInContainer(filesContainer, dirPath, true);
     rerenderFilesPanel();
     try {
-      const res = await ctx.workspace.listDir(dirPath);
-      if (!disposed) {
+      const transport = ctx.get('transport');
+      const res = preview && transport
+        ? await transport.request<unknown, WorkspaceDirListing>('host/workspace.listDir', {
+            snapshot_id: preview.snapshotId, dir: dirPath,
+          })
+        : await ctx.workspace.listDir(dirPath);
+      if (!disposed && snap.snapshotId === currentTree()?.snapshotId) {
         loadedDirs.set(dirPath, res.entries);
       }
     } catch {
-      if (!disposed) {
-        loadedDirs.set(dirPath, []);
-      }
+      // Leave the directory retryable after a failed or superseded read.
     } finally {
       inFlightDirs.delete(dirPath);
       markDirLoadingInContainer(filesContainer, dirPath, false);
@@ -242,8 +254,9 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
     }
   };
 
-  const computeFilesViewModel = (): FilesTreeViewModel =>
-    buildFilesTreeViewModel(ctx.workspace.getActiveSnapshot(), latestListing, latestDiagnostics, {
+  const computeFilesViewModel = (): FilesTreeViewModel => preview
+    ? buildFilesTreeViewModel(undefined, latestListing, [], { loadedDirs })
+    : buildFilesTreeViewModel(ctx.workspace.getActiveSnapshot(), latestListing, latestDiagnostics, {
       loadedDirs,
       vcsByAbsPath,
     });
@@ -335,6 +348,12 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
     await transport.request('host/fs.delete', { path: targetPath });
     loadedDirs.delete(targetPath);
     await refreshSingleDir(parent);
+  };
+
+  const editFile = (filePath: string): void => {
+    const id = ctx.command.listCommands().some(c => c.id === 'workbench.openTextFile')
+      ? 'workbench.openTextFile' : 'editor.openFile';
+    void ctx.command.executeCommand(id, filePath).catch(() => {});
   };
 
   const importFilelists = async (
@@ -521,7 +540,6 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
       const fileName = row.node.name;
       const relPath = toRelPath(rootDir, filePath);
       const isFl = isFilelistFileName(fileName);
-      const alreadyImported = Boolean(snap?.filelists.includes(filePath));
 
       items.push({
         label: 'Open in Editor',
@@ -530,11 +548,13 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
 
       if (isFl) {
         items.push({ separator: true }, { sectionHeader: 'Project Filelist' });
-        if (alreadyImported) {
+        const isProject = snap?.projectFilelists?.includes(filePath) || snap?.autoFilelists?.includes(filePath);
+        const isTarget = snap?.targetFilelists?.includes(filePath);
+        if (isProject || isTarget) {
           items.push({
-            label: 'Remove from Project Filelists',
+            label: isProject ? 'Remove from Project Filelists' : 'Remove from Target Filelists',
             danger: true,
-            action: () => void removeFilelist(filePath, 'project', true).catch(() => {}),
+            action: () => void removeFilelist(filePath, isProject ? 'project' : 'target', true).catch(() => {}),
           });
         } else {
           items.push(
@@ -746,7 +766,7 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
     if (disposed || !filesContainer) return;
     renderFilesPanel(filesContainer, computeFilesViewModel(), {
       onOpenFile: (filePath) => {
-        void ctx.command.executeCommand('editor.openFile', filePath).catch(() => {});
+        editFile(filePath);
       },
       onReload: () => {
         void ctx.command.executeCommand('workspace.reload');
@@ -756,11 +776,12 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
           void refreshSingleDir(dirPath);
         }
       },
-      onCreateFile: createFileInDir,
-      onCreateFolder: createFolderInDir,
-      onRenamePath: renameEntry,
-      onDeletePath: deleteEntry,
-      onContextMenu: showFilesContextMenu,
+      readOnly: Boolean(preview),
+      onCreateFile: preview ? undefined : createFileInDir,
+      onCreateFolder: preview ? undefined : createFolderInDir,
+      onRenamePath: preview ? undefined : renameEntry,
+      onDeletePath: preview ? undefined : deleteEntry,
+      onContextMenu: preview ? undefined : showFilesContextMenu,
     });
   };
 
@@ -785,7 +806,14 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
       onOpenFolder: () => {
         void ctx.command.executeCommand('workbench.openFolder').catch(() => {});
       },
+      onProjectSettings: () => {
+        void ctx.command.executeCommand('workbench.projectSettings');
+      },
       onPromptImportFilelists: (scope) => {
+        if (ctx.command.listCommands().some(c => c.id === 'workbench.importFilelists')) {
+          void ctx.command.executeCommand('workbench.importFilelists', scope);
+          return;
+        }
         void promptImportFilelists(scope);
       },
       onImportFilelistPaths: async (paths, scope) => {
@@ -798,7 +826,7 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
         await setFilelists(paths, scope, true);
       },
       onOpenFile: (filePath) => {
-        void ctx.command.executeCommand('editor.openFile', filePath).catch(() => {});
+        editFile(filePath);
       },
       onFilelistContextMenu: showFilelistContextMenu,
     });
@@ -806,11 +834,17 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
 
   const syncAll = async (clearLazyCache = false): Promise<void> => {
     lastSyncedSnapshotId = ctx.workspace.getActiveSnapshot()?.snapshotId;
-    await Promise.all([refreshListing(clearLazyCache), refreshDiagnostics(), refreshWatchedAssets()]);
-    if (!disposed) {
+    // The file tree is usable before analysis and toolchain queries finish.
+    let listed = false;
+    const listing = refreshListing(clearLazyCache).then(() => {
+      listed = true;
       rerenderFilesPanel();
-      await rerenderProjectPanel();
-    }
+    });
+    const diagnostics = refreshDiagnostics().then(() => {
+      if (listed) rerenderFilesPanel();
+    });
+    await Promise.all([listing, diagnostics, refreshWatchedAssets()]);
+    if (!disposed) await rerenderProjectPanel();
   };
 
   // Commands (auto-disposed via Cordis Fiber LIFO cleanup on unmount).
@@ -1029,9 +1063,25 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
   }
 
   // Reactive subscriptions to neutral bus events (auto-unsubscribed on unmount).
+  const transport = ctx.get('transport');
+  if (transport) {
+    ctx.effect(() => transport.onNotification<Pick<TargetSnapshot, 'snapshotId' | 'rootDir'>>(
+      'workspace/opening', (root) => {
+        preview = root;
+        void refreshListing().then(rerenderFilesPanel);
+      },
+    ));
+    ctx.effect(() => transport.onNotification('host/transport.closed', () => {
+      if (!preview) return;
+      preview = undefined;
+      latestListing = undefined;
+      rerenderFilesPanel();
+    }));
+  }
   ctx.on('workspace/snapshotChanged', (snapshot: TargetSnapshot) => {
-    const rootChanged = lastListingRootDir !== snapshot.rootDir;
-    void syncAll(rootChanged);
+    const refreshExpanded = Boolean(preview) || lastListingRootDir !== snapshot.rootDir;
+    preview = undefined;
+    void syncAll(refreshExpanded);
   });
 
   ctx.on('workspace/assetsReloaded', (ev) => {

@@ -540,6 +540,42 @@ test('renderFallbackEditorPanel preserves textarea DOM identity and avoids reset
   }
 });
 
+test('overlapping saves share a write per revision and save only explicitly requested edits', async () => {
+  const path = '/proj/repeat.sv';
+  const files = new Map([[path, 'original']]);
+  const env = createMockKernelForEditor(files);
+  await env.init();
+  const fiber = env.root.use(VEditEditorService, { openPanelOnStart: false });
+  await fiber;
+  const { editor, command } = env.root;
+  const { uri } = await editor.openFile(path);
+  editor.updateBuffer(uri, 'first');
+  const first = editor.saveDocument(uri);
+  const repeat = command.executeCommand('editor.save');
+  editor.updateBuffer(uri, 'second');
+  const second = editor.saveDocument(path);
+  const again = editor.saveDocument(uri);
+  editor.updateBuffer(uri, 'unsaved');
+  const states = await Promise.all([first, repeat, second, again]);
+  assert.ok(states.every(state => state.isDirty));
+  assert.equal(files.get(path), 'second');
+  assert.equal(editor.getDocumentText(uri), 'unsaved');
+  assert.deepEqual(env.lspNotified.filter(n => n.method === 'textDocument/didSave')
+    .map(n => n.params.text), ['first', 'second']);
+
+  files.set(path, 'external edit');
+  const attempts = await Promise.allSettled([editor.saveDocument(uri), editor.saveDocument(path)]);
+  for (const result of attempts) {
+    assert.equal(result.status, 'rejected');
+    assert.match(result.reason.message, /changed on disk/);
+  }
+  assert.equal(files.get(path), 'external edit');
+  files.set(path, 'second');
+  assert.equal((await editor.saveDocument(uri)).isDirty, false);
+  await fiber.dispose();
+  await env.root.fiber.dispose();
+});
+
 test('saveDocument keeps document dirty and reports written snapshot if buffer changes mid-save', async () => {
   const files = new Map([['/proj/race.sv', 'module race; // v0\nendmodule\n']]);
   const env = createMockKernelForEditor(files);
@@ -939,4 +975,55 @@ test('patch approval rejects closed, reopened, and changed-then-restored documen
   assert.equal(await editing, 'rejected');
   assert.equal(editor.getDocumentText(path), originalText);
   await env.root.fiber.dispose();
+});
+
+test('standalone project and filelist buffers have syntax tokens without a workspace or language server', async () => {
+  const config = '[targets.lint]\ntop_module = "chip"\nlib_names = ["a.lib"]\n';
+  const env = createMockKernelForEditor(new Map([['/tmp/vplatform.toml', config]]));
+  await env.init();
+  await env.root.use(VEditEditorService, { openPanelOnStart: false });
+  const doc = await env.root.editor.openFile('/tmp/vplatform.toml');
+  assert.ok(env.panels.has('vp-vedit-editor'));
+  assert.equal(doc.languageId, 'toml');
+  const html = highlightSourceToHtml(config, doc.languageId);
+  assert.match(html, /vp-syn-keyword">\[targets.lint\]/);
+  assert.match(html, /vp-syn-preproc">top_module/);
+  assert.match(html, /vp-syn-string">"a.lib"/);
+  assert.match(highlightSourceToHtml('src/top.sv', detectLanguageId('rtl.flist')), /vp-syn-string/);
+  await env.root.fiber.dispose();
+});
+
+test('oversized RTL tokenizes visible blocks as the editor scrolls', async () => {
+  const { createHighlightOverlay } = await import('../dist/highlightOverlay.js');
+  const previousDocument = globalThis.document;
+  const previousObserver = globalThis.IntersectionObserver;
+  const nodes = [];
+  let notify;
+  try {
+    globalThis.document = { createElement: () => ({}) };
+    globalThis.IntersectionObserver = class {
+      constructor(callback) { notify = callback; }
+      observe(node) { nodes.push(node); }
+      disconnect() { nodes.length = 0; }
+    };
+    const pre = { append() {} };
+    const overlay = createHighlightOverlay(pre);
+    const line = 'wire selected_signal; // <html>\n';
+    overlay.update(line.repeat(6100), 'systemverilog');
+    assert.ok(nodes.length > 100);
+    const first = nodes[0];
+    const last = nodes.at(-1);
+    assert.ok(!first.innerHTML.includes('<span'));
+    notify([{ target: first, isIntersecting: true }]);
+    assert.match(first.innerHTML, /vp-syn-type">wire/);
+    assert.match(first.innerHTML, /&lt;html&gt;/);
+    notify([{ target: first, isIntersecting: false }, { target: last, isIntersecting: true }]);
+    assert.equal(first.textContent, line.repeat(32));
+    assert.match(last.innerHTML, /vp-syn-type">wire/);
+    overlay.clear();
+    assert.equal(nodes.length, 0);
+  } finally {
+    globalThis.document = previousDocument;
+    globalThis.IntersectionObserver = previousObserver;
+  }
 });

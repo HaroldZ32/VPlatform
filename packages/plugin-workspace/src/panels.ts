@@ -38,6 +38,7 @@ export type FilesTreeFlatRow =
     };
 
 export interface FilesPanelCallbacks {
+  readonly readOnly?: boolean;
   onOpenFile(filePath: string): void;
   onReload(): void;
   onExpandDir?(dirPath: string): void;
@@ -62,7 +63,7 @@ export interface ScopedFilelistRow {
 export function buildScopedFilelistRows(
   model: Pick<
     ProjectPanelViewModel,
-    'filelists' | 'projectFilelists' | 'targetFilelists' | 'targetName'
+    'autoFilelists' | 'projectFilelists' | 'targetFilelists' | 'targetName'
   >,
 ): ScopedFilelistRow[] {
   const proj = model.projectFilelists ?? [];
@@ -89,12 +90,12 @@ export function buildScopedFilelistRows(
     );
     return rows;
   }
-  return model.filelists.map((p, idx) => ({
+  return model.autoFilelists.map((p, idx) => ({
     path: p,
     scope: 'project' as const,
     scopeLabel: 'Auto',
     indexInScope: idx,
-    scopeList: model.filelists,
+    scopeList: model.autoFilelists,
   }));
 }
 
@@ -116,6 +117,7 @@ export interface ProjectPanelCallbacks {
   onCheckHotReload?(): void;
   onToggleAutoHotReload?(enabled: boolean): void;
   onOpenFolder?(): void;
+  onProjectSettings?(): void;
   onPromptImportFilelists?(scope: WorkspaceFilelistScope): void;
   onImportFilelistPaths?(paths: ReadonlyArray<string>, scope: WorkspaceFilelistScope): Promise<void>;
   onRemoveFilelist?(filePath: string, scope: WorkspaceFilelistScope): Promise<void>;
@@ -896,7 +898,7 @@ function ensureFilesScaffold(
   });
 
   root.addEventListener('keydown', (ev) => {
-    if (ev.target instanceof HTMLInputElement) return;
+    if (scaffold.callbacks.readOnly || ev.target instanceof HTMLInputElement) return;
     if (ev.key === 'F5') {
       ev.preventDefault();
       scaffold.callbacks.onReload();
@@ -948,14 +950,16 @@ export function renderFilesPanel(
 
   s.model = model;
   const dirName = model.rootDir ? (model.rootDir.split('/').filter(Boolean).pop() ?? model.rootDir) : '';
+  const summary = callbacks.readOnly ? 'loading project…' : `${model.filelistCount} in .f`;
   s.titleEl.textContent = model.rootDir
-    ? `${dirName} (${model.filelistCount} in .f)`
+    ? `${dirName} (${summary})`
     : 'No workspace open';
   s.titleEl.title = model.rootDir || '';
 
   const hasWorkspace = Boolean(model.rootDir);
-  s.newFileBtn.disabled = !hasWorkspace;
-  s.newDirBtn.disabled = !hasWorkspace;
+  s.reloadBtn.disabled = Boolean(callbacks.readOnly);
+  s.newFileBtn.disabled = !hasWorkspace || Boolean(callbacks.readOnly);
+  s.newDirBtn.disabled = !hasWorkspace || Boolean(callbacks.readOnly);
   s.collapseBtn.disabled = !hasWorkspace;
   s.filterBar.style.display = hasWorkspace ? '' : 'none';
   s.statusEl.textContent = s.uiState.statusMessage ?? '';
@@ -1075,6 +1079,14 @@ export function renderProjectPanel(
   reloadBtn.addEventListener('click', () => callbacks.onReload());
   targetBar.append(select, topImportBtn, reloadBtn);
   root.append(targetBar, targetError);
+  if (callbacks.onProjectSettings) {
+    const settings = document.createElement('button');
+    settings.type = 'button';
+    settings.className = 'vp-btn vp-btn-sm';
+    settings.textContent = 'Project Settings & Libraries…';
+    settings.addEventListener('click', callbacks.onProjectSettings);
+    root.append(settings);
+  }
 
   // ---------------- Dedicated Multi-Filelist Management Card ----------------
   const flCard = document.createElement('section');
@@ -1083,7 +1095,8 @@ export function renderProjectPanel(
   const flHeader = document.createElement('div');
   flHeader.className = 'vp-project-card-header';
   const flTitle = document.createElement('strong');
-  flTitle.textContent = `Filelists (${model.filelists.length})`;
+  const scopedRows = buildScopedFilelistRows(model);
+  flTitle.textContent = `Filelists (${scopedRows.length})`;
 
   const flControls = document.createElement('div');
   flControls.className = 'vp-project-card-actions';
@@ -1174,7 +1187,6 @@ export function renderProjectPanel(
     flCard.append(msgDiv);
   }
 
-  const scopedRows = buildScopedFilelistRows(model);
   if (scopedRows.length === 0) {
     const hint = document.createElement('div');
     hint.className = 'vp-project-empty-hint';

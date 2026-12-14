@@ -36,9 +36,15 @@ use vp_vcs::write::{
 use vp_wave::{
     ExternalBackendSpec, ScopePrefixMap, ValueFormat, ViewportLodRequest, WaveSessionManager,
 };
+use vp_workspace::snapshot::WorkspaceTree;
 use vp_workspace::{Env as WorkspaceEnv, FilelistScope, ResolutionStage, WorkspaceSession};
 
 const MAX_FIM_IN_FLIGHT: usize = 4;
+
+struct PublishedTree {
+    snapshot_id: String,
+    tree: Arc<WorkspaceTree>,
+}
 
 /// Core engine-neutral host state handling JSON-RPC requests over `stdin/stdout`.
 pub struct HostServer {
@@ -57,6 +63,7 @@ pub struct HostServer {
     wave: WaveSessionManager,
     next_wave_stream_id: AtomicU32,
     workspace: Option<WorkspaceSession>,
+    published_tree: Arc<Mutex<Option<PublishedTree>>>,
     search_replace: ReplaceSession,
     fim_settings: FimSettings,
     fim_generation: Arc<AtomicU64>,
@@ -124,6 +131,7 @@ impl HostServer {
             wave: WaveSessionManager::new(),
             next_wave_stream_id: AtomicU32::new(20_000),
             workspace: None,
+            published_tree: Arc::default(),
             search_replace: ReplaceSession::default(),
             fim_settings: FimSettings::disabled(),
             fim_generation: Arc::new(AtomicU64::new(0)),
@@ -269,6 +277,10 @@ impl HostServer {
                 let res = self.on_workspace_switch_target(&params);
                 (reply_opt(id, res), false)
             }
+            "host/workspace.saveProject" => {
+                let res = self.on_workspace_save_project(params);
+                (reply_opt(id, res), false)
+            }
             "host/workspace.reload" => {
                 let res = self.on_workspace_reload();
                 (reply_opt(id, res), false)
@@ -277,12 +289,8 @@ impl HostServer {
                 let res = self.on_workspace_update_variables(&params);
                 (reply_opt(id, res), false)
             }
-            "host/workspace.listFiles" => {
-                let res = self.on_workspace_list_files(&params);
-                (reply_opt(id, res), false)
-            }
-            "host/workspace.listDir" => {
-                let res = self.on_workspace_list_dir(&params);
+            "host/workspace.listFiles" | "host/workspace.listDir" => {
+                let res = Self::list_workspace(&self.published_tree, method, &params);
                 (reply_opt(id, res), false)
             }
             "host/workspace.importFilelists" => {
@@ -306,7 +314,7 @@ impl HostServer {
                 (reply_opt(id, res), false)
             }
             "host/fs.readText" => {
-                let res = self.on_fs_read_text(&params);
+                let res = Self::on_fs_read_text(&params);
                 (reply_opt(id, res), false)
             }
             "host/fs.writeText" => {
@@ -601,7 +609,20 @@ impl HostServer {
         }))
     }
 
+    fn publish_tree(&self, snapshot_id: &str, tree: Arc<WorkspaceTree>) {
+        *self
+            .published_tree
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(PublishedTree {
+            snapshot_id: snapshot_id.to_owned(),
+            tree,
+        });
+    }
+
     fn emit_workspace_snapshot(&self, snapshot: &vp_workspace::TargetSnapshot) {
+        if let Some(session) = &self.workspace {
+            self.publish_tree(&snapshot.snapshot_id, session.tree());
+        }
         if let Ok(params) = serde_json::to_value(snapshot) {
             (self.notify_sink)(json!({
                 "jsonrpc": "2.0",
@@ -631,15 +652,32 @@ impl HostServer {
             return Err((-32040, format!("workspace path does not exist: {root_dir}")));
         }
 
-        let session = WorkspaceSession::open(
+        let session = WorkspaceSession::open_with_root(
             path,
             target_name,
             runtime_vars,
             WorkspaceEnv::from_process(),
+            |root, tree| {
+                if params["preview"] != true
+                    || self
+                        .workspace
+                        .as_ref()
+                        .is_some_and(|ws| Path::new(&ws.active_snapshot().root_dir) == root)
+                {
+                    return;
+                }
+                let id = format!("opening:{}", root.display());
+                self.publish_tree(&id, tree);
+                (self.notify_sink)(json!({
+                    "jsonrpc": "2.0",
+                    "method": "workspace/opening",
+                    "params": {"rootDir": root, "snapshotId": id}
+                }));
+            },
         );
         let result = session.open_result();
-        self.emit_workspace_snapshot(&result.snapshot);
         self.workspace = Some(session);
+        self.emit_workspace_snapshot(&result.snapshot);
 
         serde_json::to_value(&result)
             .map_err(|e| (-32000, format!("failed to serialize workspace result: {e}")))
@@ -675,6 +713,18 @@ impl HostServer {
             .map_err(|e| (-32000, format!("failed to serialize workspace result: {e}")))
     }
 
+    fn on_workspace_save_project(&mut self, params: Value) -> Result<Value, (i32, String)> {
+        let edit = serde_json::from_value(params)
+            .map_err(|e| (-32602, format!("Invalid project settings: {e}")))?;
+        let session = self
+            .workspace
+            .as_mut()
+            .ok_or_else(|| (-32041, "no active workspace open".to_string()))?;
+        let result = session.save_project(edit).map_err(|e| (-32042, e))?;
+        self.emit_workspace_snapshot(&result.snapshot);
+        serde_json::to_value(result).map_err(|e| (-32000, e.to_string()))
+    }
+
     fn on_workspace_reload(&mut self) -> Result<Value, (i32, String)> {
         let session = self
             .workspace
@@ -706,33 +756,40 @@ impl HostServer {
             .map_err(|e| (-32000, format!("failed to serialize workspace result: {e}")))
     }
 
-    fn on_workspace_list_files(&self, params: &Value) -> Result<Value, (i32, String)> {
-        let max_depth = params
-            .get("max_depth")
-            .or_else(|| params.get("maxDepth"))
-            .and_then(Value::as_u64)
-            .map_or(8, |v| v as usize);
-        let session = self
-            .workspace
-            .as_ref()
-            .ok_or_else(|| (-32041, "no active workspace open".to_string()))?;
-        let listing = session.list_files(max_depth);
-        serde_json::to_value(&listing)
-            .map_err(|e| (-32000, format!("failed to serialize workspace files: {e}")))
-    }
-
-    fn on_workspace_list_dir(&self, params: &Value) -> Result<Value, (i32, String)> {
-        let session = self
-            .workspace
-            .as_ref()
-            .ok_or_else(|| (-32041, "no active workspace open".to_string()))?;
+    fn list_workspace(
+        published: &Mutex<Option<PublishedTree>>,
+        method: &str,
+        params: &Value,
+    ) -> Result<Value, (i32, String)> {
+        // Pin the requested snapshot, never holding the lock across filesystem I/O.
+        let tree = {
+            let guard = published.lock().unwrap_or_else(|e| e.into_inner());
+            let active = guard
+                .as_ref()
+                .ok_or_else(|| (-32041, "no active workspace open".to_string()))?;
+            if let Some(id) = params["snapshot_id"].as_str()
+                && id != active.snapshot_id
+            {
+                return Err((-32041, "workspace snapshot changed".to_string()));
+            }
+            Arc::clone(&active.tree)
+        };
+        if method == "host/workspace.listFiles" {
+            let max_depth = params
+                .get("max_depth")
+                .or_else(|| params.get("maxDepth"))
+                .and_then(Value::as_u64)
+                .map_or(8, |v| v as usize);
+            return serde_json::to_value(tree.list_files(max_depth))
+                .map_err(|e| (-32000, format!("failed to serialize workspace files: {e}")));
+        }
         let dir = params
             .get("dir")
             .or_else(|| params.get("path"))
             .and_then(Value::as_str)
             .map(resolve_file_uri_or_path)
             .transpose()?;
-        let listing = session.list_dir(dir.as_deref()).map_err(|e| (-32043, e))?;
+        let listing = tree.list_dir(dir.as_deref()).map_err(|e| (-32043, e))?;
         serde_json::to_value(&listing).map_err(|e| {
             (
                 -32000,
@@ -882,7 +939,7 @@ impl HostServer {
         }))
     }
 
-    fn on_fs_read_text(&self, params: &Value) -> Result<Value, (i32, String)> {
+    fn on_fs_read_text(params: &Value) -> Result<Value, (i32, String)> {
         const MAX_TEXT_FILE_BYTES: u64 = 64 * 1024 * 1024;
         let raw_path = params
             .get("path")
@@ -2221,6 +2278,26 @@ fn run_control_loop(
     let abort_dispatch = Arc::new(AtomicBool::new(false));
     let reader_abort = Arc::clone(&abort_dispatch);
     let dispatcher_abort = Arc::clone(&abort_dispatch);
+    // Bounded, read-only requests can bypass long analysis and VCS calls. Keep
+    // ordinary reads (including pre-save checks) ordered with writes in dispatch.
+    let (browse_tx, browse_rx) = mpsc::sync_channel::<Value>(8);
+    let browse_sink = Arc::clone(&server.notify_sink);
+    let published_tree = Arc::clone(&server.published_tree);
+    let browse_worker = thread::Builder::new()
+        .name("vp-browse".into())
+        .spawn(move || {
+            for msg in browse_rx {
+                let method = msg["method"].as_str().unwrap_or_default();
+                let result = if method == "host/fs.readText" {
+                    HostServer::on_fs_read_text(&msg["params"])
+                } else {
+                    HostServer::list_workspace(&published_tree, method, &msg["params"])
+                };
+                if let Some(response) = reply_opt(msg.get("id").cloned(), result) {
+                    browse_sink(response);
+                }
+            }
+        })?;
     // Keep reading while a sidecar request, PTY write, or response write waits in the dispatcher.
     thread::Builder::new()
         .name("vp-control-rx".to_string())
@@ -2230,6 +2307,25 @@ fn run_control_loop(
                     Ok(Some(frame)) => frame,
                     Ok(None) => break Ok(Instant::now() + Duration::from_millis(800)),
                     Err(error) => break Err(error),
+                };
+                let frame = match frame {
+                    MuxFrame::Control(msg)
+                        if (msg["method"] == "host/fs.readText"
+                            && msg["params"]["independent"] == true)
+                            || (msg["params"]["snapshot_id"].is_string()
+                                && (msg["method"] == "host/workspace.listDir"
+                                    || (msg["method"] == "host/workspace.listFiles"
+                                        && msg["params"]["max_depth"] == 0))) =>
+                    {
+                        match browse_tx.try_send(msg) {
+                            Ok(()) => continue,
+                            Err(
+                                mpsc::TrySendError::Full(msg)
+                                | mpsc::TrySendError::Disconnected(msg),
+                            ) => MuxFrame::Control(msg),
+                        }
+                    }
+                    other => other,
                 };
                 match frames_tx.try_send(frame) {
                     Ok(()) => {}
@@ -2263,7 +2359,8 @@ fn run_control_loop(
                                 write_response(&response)?;
                             }
                             if should_exit {
-                                break;
+                                // An explicit shutdown does not require the client to close stdin.
+                                return Ok(());
                             }
                         }
                         MuxFrame::Binary(frame) => {
@@ -2279,6 +2376,8 @@ fn run_control_loop(
                         }
                     }
                 }
+                // The input thread has closed both queues. Drain accepted reads on EOF.
+                drop(browse_worker.join());
                 Ok(())
             })();
             drop(finished_tx.send(ControlEnd::Dispatch(result)));

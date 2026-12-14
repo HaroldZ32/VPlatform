@@ -140,7 +140,7 @@ export function loadSavedThemeId(): string {
   }
 }
 
-export function applyProductTheme(themeId: string): ResolvedProductTheme {
+export function applyProductTheme(themeId: string, persist = true): ResolvedProductTheme {
   const theme = getThemeById(themeId);
   const root = document.documentElement;
   root.dataset.vpTheme = theme.id;
@@ -188,7 +188,7 @@ export function applyProductTheme(themeId: string): ResolvedProductTheme {
   }
 
   try {
-    window.localStorage.setItem(THEME_STORAGE_KEY, theme.id);
+    if (persist) window.localStorage.setItem(THEME_STORAGE_KEY, theme.id);
   } catch {
     // Ignore restricted storage.
   }
@@ -204,13 +204,13 @@ export function loadSavedFontSize(): number {
   }
 }
 
-export function applyUiFontSize(px: number): number {
+export function applyUiFontSize(px: number, persist = true): number {
   const clamped = Math.max(11, Math.min(18, Math.round(px)));
   const root = document.documentElement;
   root.style.setProperty('--vp-ui-font-size', `${clamped}px`);
   root.style.setProperty('--vp-code-font-size', `${clamped}px`);
   try {
-    window.localStorage.setItem(FONT_SIZE_STORAGE_KEY, String(clamped));
+    if (persist) window.localStorage.setItem(FONT_SIZE_STORAGE_KEY, String(clamped));
   } catch {
     // Ignore restricted storage.
   }

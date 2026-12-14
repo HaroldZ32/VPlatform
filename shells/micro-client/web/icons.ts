@@ -7,6 +7,7 @@ function svg(body: string): string {
 }
 
 export const ICONS = {
+  bell: svg('<path d="M5 10a7 7 0 0 1 14 0c0 5 2 6 2 7H3c0-1 2-2 2-7"/><path d="M10 20a2.4 2.4 0 0 0 4 0"/>'),
   folderOpen: svg(
     '<path d="M4 18.5V6.5A1.5 1.5 0 0 1 5.5 5H9l2 2h7.5A1.5 1.5 0 0 1 20 8.5v10a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 18.5z"/><path d="M12 16v-5.5"/><path d="M9.5 12.5 12 10l2.5 2.5"/>',
   ),

@@ -20,6 +20,51 @@ cd "vplatform-${version}-linux-x86_64"
 
 便携包附带 Electron、Rust 宿主和外部引擎适配层。项目所需的计算引擎和商业 EDA 工具可按需单独配置。无图形会话时可用 `./vplatform serve --stdio-mux` 连接远程客户端。用独立插件 SDK 开发扩展时，解压 `vplatform-sdk-<版本>.tar.gz`，按包内 `README-SDK.md` 使用 Node.js 22.13.0 或更新版本离线构建。
 
+## 工程导入与多 Target 设置
+
+用 **Open Folder** 选择工程根目录，再用 **Import .f** 选择共享 filelist。未指定 filelist 时会预览根目录的 `*.f` 和 `*.F`，第一次手动导入只保存选中的文件。已配置的工程可以用 **File → Open Project File…** 或 `./vplatform --workspace /path/to/vplatform.toml` 打开。**Ctrl+O** 单独编辑文件，无需加载工程，也不会自动导入 filelist。
+
+在 **Project → Project Settings & Libraries…** 中填写 Target 名称、用途、Top Module、共享和专属 filelist、库搜索路径和库名。每行一项，路径相对工程根目录。点击 **Save Project** 会同时保存当前主题、字号和 VNC Crisp 设置。用 **New Target** 新建另一套配置，工具栏可切换，勾选 **Open this target by default** 设置下次打开的默认项。**Hierarchy → Set Top…** 可直接设置当前 Target 的顶层模块，留空继承 `[project].top_module` 或交给分析引擎推断。生成层次树需要可用的分析引擎。
+
+根目录 `vplatform.toml` 示例
+
+```toml
+[project]
+default_target = "lint"
+filelists = ["rtl/design.f"]
+
+[targets.lint]
+kind = "lint"
+top_module = "soc_top"
+filelists = []
+lib_search_paths = ["libs/lint", "$PDK_ROOT/lib"]
+lib_names = ["stdcells.lib", "sram.libdb"]
+
+[targets.sim]
+kind = "sim"
+top_module = "tb_top"
+filelists = ["tb/sim.f"]
+lib_search_paths = ["libs/sim"]
+lib_names = ["stdcells.v", "sram.sv"]
+
+[ui]
+theme = "shenye"
+font_size = 13
+vnc_crisp = true
+```
+
+库按搜索路径顺序取第一个匹配项，未指定目录时在工程根目录查找。建议写完整文件名。省略后缀时，仿真优先查找 HDL 模型，其他用途优先查找单元库。未找到的库在 Project 面板报告。原有 `libdb_paths` 与 filelist 中的 `-y`、`+libext+` 保持有效。手工修改 TOML 后在 Project 面板点击 **Reload**。界面写入会重新格式化 TOML，请将需要保留的注释另行记录。
+
+---
+
+## 日志和通知
+
+按 **Ctrl+Shift+U** 或选择 **View → Output** 打开底部只读日志。可以按插件来源、级别和关键词筛选，展开 **Details** 查看错误堆栈，或用 **Copy** 复制当前筛选结果。**Follow** 控制是否跟随最新输出。
+
+右下角铃铛显示未读错误和警告的数量。点击事件会打开对应文件并定位到行列，点击 **Log** 会直接显示该条日志。缺少源码位置或文件已经移走时会定位到日志。**Mark all read** 保留历史，**Clear** 清空本机日志和通知。
+
+工作台最多保留最近 1,000 条记录，跨重启恢复受本地存储容量限制。导出前请检查日志中的工程路径和第三方工具输出。
+
 ## 核心架构特性
 
 * **引擎中立的 Cordis 微内核 + Dockview 多屏布局**：内核与 `@vplatform/contracts` 保持 **100% 引擎与厂商中立**；通过 `inject` 依赖拓扑与 `ctx.effect()` LIFO 逆序卸载实现零泄漏热插拔；通过 `Dockview` 原生支持多标签、分屏、折叠侧栏与多显示器 Popout 浮窗；通过声明式 `Profile` 按研发场景按需装配。

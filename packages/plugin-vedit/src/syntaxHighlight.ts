@@ -198,13 +198,13 @@ export function highlightSourceToHtml(source: string, languageId: string): strin
 
   if (lang === 'filelist') {
     const re =
-      /(?:\/\/|#)[^\n]*|\+[A-Za-z_][\w+-]*|\$\{[^}]+\}|\$\([^)]+\)|\$[A-Za-z_]\w*|-[fFyv]\b/g;
+      /(?:\/\/|#)[^\n]*|\+[A-Za-z_][\w+-]*|\$\{[^}]+\}|\$\([^)]+\)|\$[A-Za-z_]\w*|-[fFyv]\b|[^\s#]+\.(?:svh?|vh?|vhdl?|flist|fl|f)\b/gi;
     return highlightCodeWithRegex(source, re, (m) => {
       const t = m[0];
       if (t.startsWith('//') || t.startsWith('#')) return 'comment';
       if (t.startsWith('+') || t.startsWith('-')) return 'keyword';
       if (t.startsWith('$')) return 'preproc';
-      return undefined;
+      return 'string';
     });
   }
 
@@ -238,12 +238,13 @@ export function highlightSourceToHtml(source: string, languageId: string): strin
 
   if (lang === 'toml' || lang === 'json') {
     const re =
-      /#[^\n]*|"(?:\\.|[^"\\])*"|'(?:[^'\n])*'|\[+[^\]]+\]+|\b(?:true|false|null)\b|\b\d+(?:\.\d+)?\b/g;
+      /#[^\n]*|"(?:\\.|[^"\\])*"|'(?:[^'\n])*'|^[ \t]*\[\[?[^\]\n]+\]\]?|\b[\w.-]+(?=\s*=)|\b(?:true|false|null)\b|\b\d+(?:\.\d+)?\b/gm;
     return highlightCodeWithRegex(source, re, (m) => {
       const t = m[0];
       if (t.startsWith('#') && lang === 'toml') return 'comment';
       if (t.startsWith('"') || t.startsWith("'")) return 'string';
-      if (t.startsWith('[') && lang === 'toml') return 'keyword';
+      if (t.trimStart().startsWith('[') && lang === 'toml') return 'keyword';
+      if (lang === 'toml' && /^\s*=/.test(source.slice(m.index + t.length))) return 'preproc';
       if (t === 'true' || t === 'false' || t === 'null') return 'type';
       if (/^\d/.test(t)) return 'number';
       return undefined;

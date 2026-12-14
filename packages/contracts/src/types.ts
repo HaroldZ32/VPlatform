@@ -5,6 +5,31 @@
 import type { LspRange0Based, SourceSpan1Based } from './coords.js';
 
 export type Dispose = () => void;
+
+export interface ActivityInput {
+  readonly source: string;
+  readonly level: 'debug' | 'info' | 'warn' | 'error';
+  readonly message: string;
+  readonly detail?: string;
+  readonly span?: SourceSpan1Based;
+}
+
+export interface ActivityEntry extends ActivityInput {
+  readonly id: number;
+  readonly timestamp: number;
+  readonly unread: boolean;
+  readonly count: number;
+}
+
+export interface ActivityService {
+  record(input: ActivityInput): void;
+  failure(source: string, action: string, error: unknown, span?: SourceSpan1Based): void;
+  list(): readonly ActivityEntry[];
+  markRead(id?: number): void;
+  clear(): void;
+  flush(): void;
+}
+
 export type ExecEnvMode = 'platform-bundled' | 'host-clean';
 export type DaemonTransportKind = 'unix-socket' | 'stdio';
 export type DaemonFramingKind = 'jsonrpc-content-length' | 'ndjson' | 'raw-binary';
@@ -95,6 +120,24 @@ export interface SimVerificationSpec {
   readonly options?: Record<string, unknown>;
 }
 
+export interface ProjectUi {
+  readonly theme: string;
+  readonly fontSize: number;
+  readonly vncCrisp: boolean;
+}
+
+export interface ProjectSettings extends ProjectUi {
+  readonly snapshotId: string;
+  readonly targetName: string;
+  readonly kind: TargetKind;
+  readonly makeDefault: boolean;
+  readonly topModule: string;
+  readonly projectFilelists: string[];
+  readonly targetFilelists: string[];
+  readonly libSearchPaths: string[];
+  readonly libNames: string[];
+}
+
 export interface TargetSnapshot {
   readonly snapshotId: string;
   readonly targetName: string;
@@ -102,9 +145,20 @@ export interface TargetSnapshot {
   readonly rootDir: string;
   readonly topModule?: string;
   readonly paramOverrides: Record<string, string>;
+  /** All parsed filelists, including recursive -f and -F includes. */
   readonly filelists: string[];
+  /** Root entry points discovered when neither scope specifies filelists. */
+  readonly autoFilelists?: string[];
   readonly projectFilelists?: string[];
   readonly targetFilelists?: string[];
+  readonly projectUi?: Partial<ProjectUi>;
+  readonly defaultTarget?: string;
+  readonly targetTopModule?: string;
+  readonly projectTopModule?: string;
+  /** Ordered, unexpanded paths and names for the active target. */
+  readonly libSearchPaths?: string[];
+  readonly libNames?: string[];
+  readonly resolvedLibDirs?: string[];
   readonly sourceFiles: string[];
   readonly externalFiles: string[];
   readonly includeDirs: string[];
@@ -245,6 +299,7 @@ export interface WorkspaceService {
     rootDir: string,
     options?: { targetName?: string; variables?: Record<string, string> },
   ): Promise<WorkspaceOpenResult>;
+  saveProject?(settings: ProjectSettings): Promise<WorkspaceOpenResult>;
   switchTarget(targetName: string): Promise<TargetSnapshot>;
   reload(): Promise<TargetSnapshot>;
   updateVariables(vars: Record<string, string>): Promise<TargetSnapshot>;
