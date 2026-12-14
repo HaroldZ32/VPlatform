@@ -116,6 +116,7 @@ export interface ProjectPanelCallbacks {
   onCheckHotReload?(): void;
   onToggleAutoHotReload?(enabled: boolean): void;
   onOpenFolder?(): void;
+  onProjectSettings?(): void;
   onPromptImportFilelists?(scope: WorkspaceFilelistScope): void;
   onImportFilelistPaths?(paths: ReadonlyArray<string>, scope: WorkspaceFilelistScope): Promise<void>;
   onRemoveFilelist?(filePath: string, scope: WorkspaceFilelistScope): Promise<void>;
@@ -1075,6 +1076,14 @@ export function renderProjectPanel(
   reloadBtn.addEventListener('click', () => callbacks.onReload());
   targetBar.append(select, topImportBtn, reloadBtn);
   root.append(targetBar, targetError);
+  if (callbacks.onProjectSettings) {
+    const settings = document.createElement('button');
+    settings.type = 'button';
+    settings.className = 'vp-btn vp-btn-sm';
+    settings.textContent = 'Project Settings & Libraries…';
+    settings.addEventListener('click', callbacks.onProjectSettings);
+    root.append(settings);
+  }
 
   // ---------------- Dedicated Multi-Filelist Management Card ----------------
   const flCard = document.createElement('section');

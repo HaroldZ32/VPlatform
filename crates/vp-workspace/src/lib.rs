@@ -6,15 +6,16 @@
 pub mod config;
 pub mod env;
 pub mod filelist;
+mod libraries;
 pub mod provenance;
 pub mod secret;
 pub mod snapshot;
 
 pub use config::{
     ConfigWarning, EditorConfig, FimConfig, GeneratorSpec, LoadedWorkspaceConfig,
-    PROJECT_CONFIG_FILE, ProjectConfig, RootSource, SimVerificationSpec, TargetConfig, TargetKind,
-    UiConfig, WorkspaceConfig, discover_project_root, display_or_relative_path,
-    load_workspace_config, persist_filelists_to_toml,
+    PROJECT_CONFIG_FILE, ProjectConfig, ProjectSettings, RootSource, SimVerificationSpec,
+    TargetConfig, TargetKind, UiConfig, WorkspaceConfig, discover_project_root,
+    display_or_relative_path, load_workspace_config, persist_filelists_to_toml,
 };
 pub use env::{Env, VariableLayer, Variables, XdgDirs};
 pub use filelist::{

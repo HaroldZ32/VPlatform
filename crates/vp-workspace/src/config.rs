@@ -99,6 +99,8 @@ pub struct TargetConfig {
     pub filelists: Vec<String>,
     pub include_dirs: Vec<String>,
     pub defines: Vec<String>,
+    pub lib_search_paths: Vec<String>,
+    pub lib_names: Vec<String>,
     pub libdb_paths: Vec<String>,
     pub constraint_paths: Vec<String>,
     pub policy_paths: Vec<String>,
@@ -138,6 +140,7 @@ pub struct UiConfig {
     pub language: String,
     pub theme: String,
     pub vnc_crisp: bool,
+    pub font_size: u8,
 }
 
 impl Default for UiConfig {
@@ -146,6 +149,7 @@ impl Default for UiConfig {
             language: "zh-CN".to_string(),
             theme: "dark".to_string(),
             vnc_crisp: false,
+            font_size: 13,
         }
     }
 }
@@ -321,57 +325,131 @@ pub fn persist_filelists_to_toml(
     target_name: Option<&str>,
     filelists: &[String],
 ) -> Result<PathBuf, String> {
-    let cfg_path = root_dir.join(PROJECT_CONFIG_FILE);
-    let mut doc: toml::Table = if cfg_path.exists() {
-        let raw = std::fs::read_to_string(&cfg_path)
-            .map_err(|e| format!("failed to read '{}': {e}", cfg_path.display()))?;
-        toml::from_str::<toml::Table>(&raw)
-            .map_err(|e| format!("failed to parse '{}': {e}", cfg_path.display()))?
-    } else {
-        toml::Table::new()
+    update_project_file(root_dir, |doc| {
+        let table = filelist_table(doc, target_name)?;
+        table.insert("filelists".into(), strings(filelists));
+        Ok(())
+    })
+}
+
+fn strings(values: &[String]) -> toml::Value {
+    toml::Value::Array(values.iter().cloned().map(toml::Value::String).collect())
+}
+
+fn section<'a>(doc: &'a mut toml::Table, key: &str) -> Result<&'a mut toml::Table, String> {
+    doc.entry(key.to_owned())
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+        .as_table_mut()
+        .ok_or_else(|| format!("invalid table '{key}' in vplatform.toml"))
+}
+
+fn filelist_table<'a>(
+    doc: &'a mut toml::Table,
+    target: Option<&str>,
+) -> Result<&'a mut toml::Table, String> {
+    match target {
+        Some(name) => section(section(doc, "targets")?, name),
+        None => section(doc, "project"),
+    }
+}
+
+/// Only editable settings cross the workspace boundary. Never export the full merged config.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProjectSettings {
+    pub snapshot_id: String,
+    pub target_name: String,
+    pub kind: TargetKind,
+    pub make_default: bool,
+    pub top_module: String,
+    pub project_filelists: Vec<String>,
+    pub target_filelists: Vec<String>,
+    pub lib_search_paths: Vec<String>,
+    pub lib_names: Vec<String>,
+    pub theme: String,
+    pub font_size: u8,
+    pub vnc_crisp: bool,
+}
+
+impl ProjectSettings {
+    pub(crate) fn persist(&self, root: &Path, previous_default: &str) -> Result<PathBuf, String> {
+        if self.target_name.trim().is_empty()
+            || self.target_name.trim() != self.target_name
+            || self.target_name.chars().any(char::is_control)
+        {
+            return Err(
+                "Enter a target name without surrounding whitespace or control characters".into(),
+            );
+        }
+        if !(11..=18).contains(&self.font_size) || self.theme.trim().is_empty() {
+            return Err("Invalid UI font size or theme".into());
+        }
+        update_project_file(root, |doc| {
+            let project = section(doc, "project")?;
+            project.insert("filelists".into(), strings(&self.project_filelists));
+            let default = if self.make_default {
+                &self.target_name
+            } else {
+                previous_default
+            };
+            project.insert("default_target".into(), default.to_owned().into());
+            let target = filelist_table(doc, Some(&self.target_name))?;
+            target.insert(
+                "kind".into(),
+                toml::Value::try_from(self.kind).map_err(|e| e.to_string())?,
+            );
+            let top = self.top_module.trim();
+            if top.is_empty() {
+                target.remove("top_module");
+            } else {
+                target.insert("top_module".into(), top.into());
+            }
+            target.insert("filelists".into(), strings(&self.target_filelists));
+            target.insert("lib_search_paths".into(), strings(&self.lib_search_paths));
+            target.insert("lib_names".into(), strings(&self.lib_names));
+            let ui = section(doc, "ui")?;
+            ui.insert("theme".into(), self.theme.clone().into());
+            ui.insert("font_size".into(), i64::from(self.font_size).into());
+            ui.insert("vnc_crisp".into(), self.vnc_crisp.into());
+            Ok(())
+        })
+    }
+}
+
+fn update_project_file(
+    root: &Path,
+    update: impl FnOnce(&mut toml::Table) -> Result<(), String>,
+) -> Result<PathBuf, String> {
+    use std::io::Write;
+    let path = root.join(PROJECT_CONFIG_FILE);
+    let mut doc = match std::fs::read_to_string(&path) {
+        Ok(raw) => toml::from_str::<toml::Table>(&raw)
+            .map_err(|_| "Cannot edit invalid vplatform.toml".to_string())?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => toml::Table::new(),
+        Err(e) => return Err(format!("Cannot read '{}': {e}", path.display())),
     };
-
-    let arr = toml::Value::Array(
-        filelists
-            .iter()
-            .map(|p| toml::Value::String(p.clone()))
-            .collect(),
-    );
-
-    if let Some(target) = target_name {
-        let targets_val = doc
-            .entry("targets".to_string())
-            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
-        let targets_tbl = targets_val
-            .as_table_mut()
-            .ok_or_else(|| "invalid [targets] section in vplatform.toml".to_string())?;
-        let target_val = targets_tbl
-            .entry(target.to_string())
-            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
-        let target_tbl = target_val
-            .as_table_mut()
-            .ok_or_else(|| format!("invalid [targets.{target}] section in vplatform.toml"))?;
-        target_tbl.insert("filelists".to_string(), arr);
-    } else {
-        let project_val = doc
-            .entry("project".to_string())
-            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
-        let project_tbl = project_val
-            .as_table_mut()
-            .ok_or_else(|| "invalid [project] section in vplatform.toml".to_string())?;
-        project_tbl.insert("filelists".to_string(), arr);
+    update(&mut doc)?;
+    let serialized = toml::to_string_pretty(&doc).map_err(|e| e.to_string())?;
+    toml::from_str::<WorkspaceConfig>(&serialized).map_err(|_| {
+        "Invalid vplatform.toml settings. Fix the configuration before saving.".to_string()
+    })?;
+    let mut tmp = tempfile::NamedTempFile::new_in(root).map_err(|e| e.to_string())?;
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if !meta.is_file() || meta.permissions().readonly() {
+            return Err(format!(
+                "Cannot replace '{}': read-only or not a regular file",
+                path.display()
+            ));
+        }
+        tmp.as_file()
+            .set_permissions(meta.permissions())
+            .map_err(|e| e.to_string())?;
     }
-
-    let serialized = toml::to_string_pretty(&doc)
-        .map_err(|e| format!("failed to serialize vplatform.toml: {e}"))?;
-    let tmp_path = root_dir.join(format!(".vplatform.toml.tmp-{}", std::process::id()));
-    std::fs::write(&tmp_path, serialized.as_bytes())
-        .map_err(|e| format!("failed to write '{}': {e}", tmp_path.display()))?;
-    if let Err(err) = std::fs::rename(&tmp_path, &cfg_path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!("failed to commit '{}': {err}", cfg_path.display()));
-    }
-    Ok(cfg_path)
+    tmp.write_all(serialized.as_bytes())
+        .map_err(|e| e.to_string())?;
+    tmp.persist(&path)
+        .map_err(|e| format!("Cannot save '{}': {e}", path.display()))?;
+    Ok(path)
 }
 
 /// Loads user (`$XDG_CONFIG_HOME/vplatform/vplatform.toml`) and project (`<root>/vplatform.toml`)

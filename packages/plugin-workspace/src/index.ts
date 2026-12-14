@@ -337,6 +337,12 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
     await refreshSingleDir(parent);
   };
 
+  const editFile = (filePath: string): void => {
+    const id = ctx.command.listCommands().some(c => c.id === 'workbench.openTextFile')
+      ? 'workbench.openTextFile' : 'editor.openFile';
+    void ctx.command.executeCommand(id, filePath).catch(() => {});
+  };
+
   const importFilelists = async (
     paths: ReadonlyArray<string>,
     scope: WorkspaceFilelistScope = 'project',
@@ -746,7 +752,7 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
     if (disposed || !filesContainer) return;
     renderFilesPanel(filesContainer, computeFilesViewModel(), {
       onOpenFile: (filePath) => {
-        void ctx.command.executeCommand('editor.openFile', filePath).catch(() => {});
+        editFile(filePath);
       },
       onReload: () => {
         void ctx.command.executeCommand('workspace.reload');
@@ -785,7 +791,14 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
       onOpenFolder: () => {
         void ctx.command.executeCommand('workbench.openFolder').catch(() => {});
       },
+      onProjectSettings: () => {
+        void ctx.command.executeCommand('workbench.projectSettings');
+      },
       onPromptImportFilelists: (scope) => {
+        if (ctx.command.listCommands().some(c => c.id === 'workbench.importFilelists')) {
+          void ctx.command.executeCommand('workbench.importFilelists', scope);
+          return;
+        }
         void promptImportFilelists(scope);
       },
       onImportFilelistPaths: async (paths, scope) => {
@@ -798,7 +811,7 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
         await setFilelists(paths, scope, true);
       },
       onOpenFile: (filePath) => {
-        void ctx.command.executeCommand('editor.openFile', filePath).catch(() => {});
+        editFile(filePath);
       },
       onFilelistContextMenu: showFilelistContextMenu,
     });

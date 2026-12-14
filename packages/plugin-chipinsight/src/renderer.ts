@@ -599,12 +599,14 @@ export function renderFindingsPanel(
 // ---------------- Hierarchy Tree Panel ----------------
 
 export interface HierarchyPanelRenderModel {
+  readonly topModule?: string;
   readonly filterText: string;
   readonly activeHierPath?: string;
   readonly roots: ReadonlyArray<HierarchyTreeNodeView>;
 }
 
 export interface HierarchyPanelCallbacks {
+  onSetTop?(): void;
   onFilterChange(text: string): void;
   onSelectNode(node: HierarchyTreeNodeView): void;
   onOpenBlockSchematic(node: HierarchyTreeNodeView): void;
@@ -739,9 +741,17 @@ export function renderHierarchyPanel(
     s.filterInput.value = model.filterText;
   }
   s.treeSlot.innerHTML = '';
+  if (callbacks.onSetTop) {
+    const top = document.createElement('button');
+    top.className = 'vp-btn vp-btn-sm';
+    top.textContent = `Top: ${model.topModule ?? 'Auto'} · Set Top…`;
+    top.addEventListener('click', callbacks.onSetTop);
+    s.treeSlot.append(top);
+  }
   if (model.roots.length === 0) {
     const p = document.createElement('p');
-    p.textContent = 'No hierarchy available (load a workspace with an analysis provider).';
+    p.textContent = model.filterText ? 'No matching modules or instances.'
+      : 'No hierarchy available. Check the top module, filelists and analysis provider.';
     s.treeSlot.append(p);
     return;
   }

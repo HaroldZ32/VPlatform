@@ -766,6 +766,7 @@ test('adapter maps CI-VeriCore 0.1.0 RootCauseCluster, ConeGraph, VHDL configure
     missingVariables: [],
     diagnostics: [],
   });
+  assert.deepEqual(cfg.top_modules, ['soc_top']);
   assert.deepEqual(cfg.source_files, ['/proj/soc/rtl/top.sv', '/proj/soc/models/child.sv']);
   assert.deepEqual(cfg.vhdl_files, ['/proj/soc/rtl/sub.vhd', '/proj/soc/rtl/pkg.VHDL']);
   assert.equal(cfg.lib_dirs, undefined);

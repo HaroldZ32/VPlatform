@@ -419,11 +419,13 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
     renderHierarchyPanel(
       hierarchyContainer,
       {
+        topModule: ctx.get('workspace')?.getActiveSnapshot()?.topModule,
         filterText: hierarchyFilter,
         activeHierPath,
         roots,
       },
       {
+        onSetTop: () => { void ctx.command.executeCommand('workbench.projectSettings', 'topModule'); },
         onFilterChange: (text) => {
           hierarchyFilter = text;
           rerenderHierarchy();
@@ -590,7 +592,8 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
 
   const refreshHierarchy = async (gen: number): Promise<void> => {
     try {
-      const next = await ctx.hierarchy.getTree();
+      const top = ctx.get('workspace')?.getActiveSnapshot()?.topModule;
+      const next = await ctx.hierarchy.getTree(top);
       if (!disposed && gen === refreshGen) {
         hierarchyRaw = next;
       }

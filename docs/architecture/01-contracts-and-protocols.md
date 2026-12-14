@@ -138,11 +138,20 @@ export interface TargetSnapshot {
   readonly topModule?: string;
   readonly paramOverrides: Record<string, string>;
   readonly filelists: string[];
+  readonly projectFilelists?: string[];
+  readonly targetFilelists?: string[];
+  readonly defaultTarget?: string;
+  readonly projectTopModule?: string;
+  readonly targetTopModule?: string;
+  readonly projectUi?: { theme?: string; fontSize?: number; vncCrisp?: boolean };
+  readonly libSearchPaths?: string[];  // 当前 Target 的原始搜索路径，保留变量引用
+  readonly libNames?: string[];
+  readonly resolvedLibDirs?: string[]; // 展开后的有序搜索目录
   readonly sourceFiles: string[];      // 展开并去重保序的绝对路径列表
   readonly externalFiles: string[];    // 来自 .f 但位于 rootDir 之外的公共 IP（UI 归入 From filelist (N)）
   readonly includeDirs: string[];      // -I / +incdir+
   readonly libDirs?: readonly string[]; // -y
-  readonly librarySourceFiles?: readonly string[]; // -y / +libext+
+  readonly librarySourceFiles?: readonly string[]; // 指定的 HDL 模型及 -y / +libext+ 解析结果
   readonly defines: string[];          // -D / +define+（NAME 或 NAME=VALUE）
   readonly libdbPaths: string[];       // 可选 .lib / .libdb 路径
   readonly constraintPaths: string[];  // 可选 SGDC / SDC / UPF 约束文件路径
@@ -166,6 +175,7 @@ export interface ToolchainStatusItem {
 
 export interface WorkspaceService {
   getActiveSnapshot(): TargetSnapshot | undefined;
+  saveProject?(settings: ProjectSettings): Promise<WorkspaceOpenResult>;
   switchTarget(targetName: string): Promise<TargetSnapshot>;
   reload(): Promise<TargetSnapshot>;
   updateVariables(vars: Record<string, string>): Promise<TargetSnapshot>;
@@ -177,6 +187,8 @@ export interface WorkspaceService {
 }
 ```
 
+* `host/workspace.saveProject` 接收 [ProjectSettings](../../packages/contracts/src/types.ts)，校验当前快照、磁盘上的工程配置和 filelist，原子写入根目录 `vplatform.toml`，激活编辑的 Target 并返回新的工作区快照。已有的其他 Target 保留。库名按搜索路径顺序解析，HDL 模型进入 `librarySourceFiles`，单元库进入 `libdbPaths`。配置样例见 [README](../../README.md)。
+* 编辑器打开文件时可在 `host/fs.readText` 中指定 `independent: true`，允许读取结果在耗时的 `host/workspace.open` 之前返回。保存前的内容核对和写入仍走串行队列。
 * **Filelist 解析硬规则**：支持 `$NAME` / `${NAME}` / `$(NAME)` / `$$` / `~/` 展开（工程变量表 > OS 环境变量，`HOME` 始终取环境）；严格区分 **`-f`（相对顶层基准目录）** 与 **`-F`（相对当前子 `.f` 文件所在目录）**；嵌套深度上限 16 层并检测环链；不因缺失可选文件或工具报错阻塞，仅在文件**存在但不可读/语法损坏**时报错。
 * **解耦订阅机制**：`ctx.workspace` 变更时仅向总线广播 `'workspace/snapshotChanged'`，由所有感兴趣的引擎插件（如 `vp-plugin-vericore`、`vp-ext-cocotb`、`vp-ext-verilator`）各自消费翻译。
 

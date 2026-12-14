@@ -2,13 +2,13 @@
 //! bounded workspace file-tree listing, and stateful `WorkspaceSession`.
 
 use crate::config::{
-    ConfigWarning, GeneratorSpec, LoadedWorkspaceConfig, PROJECT_CONFIG_FILE, RootSource,
-    SimVerificationSpec, TargetConfig, TargetKind, display_or_relative_path, load_workspace_config,
-    persist_filelists_to_toml,
+    ConfigWarning, GeneratorSpec, LoadedWorkspaceConfig, PROJECT_CONFIG_FILE, ProjectSettings,
+    RootSource, SimVerificationSpec, TargetConfig, TargetKind, display_or_relative_path,
+    load_workspace_config, persist_filelists_to_toml,
 };
 use crate::env::{Env, Variables, XdgDirs};
 use crate::filelist::{
-    FilelistDiagnostic, normalize_define, normalize_path, parse_filelists, resolve_against,
+    FilelistDiagnostic, normalize_define, normalize_path, parse_with_libraries, resolve_against,
 };
 use crate::provenance::{ConfigSource, ProvenanceEntry};
 use serde::{Deserialize, Serialize};
@@ -29,6 +29,18 @@ const IGNORED_TREE_DIRS: &[&str] = &[
     "sim_build",
 ];
 
+/// Only explicitly configured preferences override the shell defaults.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectUi {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font_size: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vnc_crisp: Option<bool>,
+}
+
 /// Immutable Contract 1 `TargetSnapshot` serialized with exact camelCase keys matching
 /// `packages/contracts/src/types.ts`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -46,6 +58,20 @@ pub struct TargetSnapshot {
     pub project_filelists: Vec<String>,
     #[serde(default)]
     pub target_filelists: Vec<String>,
+    #[serde(default)]
+    pub project_ui: ProjectUi,
+    #[serde(default)]
+    pub default_target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_top_module: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_top_module: Option<String>,
+    #[serde(default)]
+    pub lib_search_paths: Vec<String>,
+    #[serde(default)]
+    pub lib_names: Vec<String>,
+    #[serde(default)]
+    pub resolved_lib_dirs: Vec<String>,
     pub source_files: Vec<String>,
     pub external_files: Vec<String>,
     pub include_dirs: Vec<String>,
@@ -261,7 +287,7 @@ fn collect_watched_fingerprints(
         .to_string_lossy()
         .into_owned();
     tracked.push((cfg_path, WatchedAssetKind::Config));
-    for p in &snapshot.lib_dirs {
+    for p in snapshot.lib_dirs.iter().chain(&snapshot.resolved_lib_dirs) {
         tracked.push((p.clone(), WatchedAssetKind::LibraryDir));
     }
     for p in &snapshot.library_source_files {
@@ -503,6 +529,53 @@ impl WorkspaceSession {
         self.open_result()
     }
 
+    /// Save a complete project edit in one write, then activate the edited target.
+    pub fn save_project(
+        &mut self,
+        mut edit: ProjectSettings,
+    ) -> Result<WorkspaceOpenResult, String> {
+        let root = &self.loaded.root_dir;
+        let path = root
+            .join(PROJECT_CONFIG_FILE)
+            .to_string_lossy()
+            .into_owned();
+        if edit.snapshot_id != self.active_snapshot.snapshot_id
+            || self.config_reload_rejected()
+            || self.watched_fingerprints.get(&path)
+                != Some(&fingerprint_asset(&path, WatchedAssetKind::Config))
+        {
+            return Err("Project changed. Reload before saving settings.".into());
+        }
+        if edit.target_name != self.active_target
+            && self.loaded.config.targets.contains_key(&edit.target_name)
+        {
+            return Err("Target already exists. Switch to that target to edit it.".into());
+        }
+        for entries in [&mut edit.project_filelists, &mut edit.target_filelists] {
+            let mut seen = BTreeSet::new();
+            for raw in entries.iter_mut() {
+                let file = resolve_against(root, raw);
+                if !file.is_file() {
+                    return Err(format!("Filelist does not exist: {raw}"));
+                }
+                *raw = display_or_relative_path(root, &file);
+            }
+            entries.retain(|s| seen.insert(s.clone()));
+        }
+        let default = if self.loaded.config.targets.is_empty() {
+            edit.target_name.as_str()
+        } else {
+            self.active_snapshot.default_target.as_str()
+        };
+        edit.persist(root, default)?;
+        self.runtime_project_filelists = None;
+        self.runtime_target_filelists.remove(&edit.target_name);
+        self.active_target = edit.target_name;
+        self.loaded = load_workspace_config(&self.start_dir, &self.env);
+        self.rebuild_snapshot();
+        Ok(self.open_result())
+    }
+
     /// Imports 1..N filelists into the project or active target (preserving order, deduplicated),
     /// optionally persisting to `<root>/vplatform.toml` with read-only session fallback.
     pub fn import_filelists(
@@ -540,22 +613,8 @@ impl WorkspaceSession {
         };
 
         let mut list = self.current_scope_filelists(target_scope.as_deref());
-        // If no explicit filelists were configured anywhere yet and we are importing into Project,
-        // seed with currently auto-discovered top-level *.f files so existing auto-detected filelists
-        // remain active alongside newly imported ones.
-        if target_scope.is_none()
-            && self.runtime_project_filelists.is_none()
-            && !has_explicit_filelists_config(&self.loaded, &self.active_target)
-            && list.is_empty()
-            && self
-                .current_scope_filelists(Some(&self.active_target))
-                .is_empty()
-        {
-            for auto_fl in discover_top_level_filelists(&root) {
-                list.push(display_or_relative_path(&root, &auto_fl));
-            }
-        }
-
+        // Auto-discovery previews the folder only. The first explicit import selects
+        // exactly the requested filelists, which may belong to different workflows.
         let mut seen: BTreeSet<PathBuf> = list
             .iter()
             .map(|raw| {
@@ -1047,7 +1106,10 @@ fn build_target_snapshot_with_refs(
         configured_fls = discover_top_level_filelists(root);
     }
 
-    let parsed = parse_filelists(&configured_fls, root, &variables);
+    let mut libraries = crate::libraries::resolve_libraries(root, &target_cfg, &variables);
+    let mut parsed = parse_with_libraries(&configured_fls, root, &variables, &libraries.hdl);
+    libraries.missing.extend(parsed.missing_variables);
+    parsed.diagnostics.extend(libraries.diagnostics);
 
     // Merge include dirs: project -> target -> filelists (deduplicated, preserving order).
     let mut include_dirs = Vec::new();
@@ -1133,11 +1195,27 @@ fn build_target_snapshot_with_refs(
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
 
+    let configured = |key: &str| {
+        loaded
+            .provenance
+            .iter()
+            .any(|entry| entry.key == key && entry.source != ConfigSource::Default)
+    };
+    let ui = &loaded.config.ui;
+    let mut libdb_paths = resolve_list(&proj.libdb_paths, &target_cfg.libdb_paths);
+    for file in libraries.cells {
+        if !libdb_paths.contains(&file) {
+            libdb_paths.push(file);
+        }
+    }
+
     let mut snapshot = TargetSnapshot {
         snapshot_id: String::new(),
         target_name: target_name.to_string(),
         kind: target_cfg.kind,
         root_dir: canon_root.to_string_lossy().into_owned(),
+        target_top_module: target_cfg.top_module.clone(),
+        project_top_module: proj.top_module.clone(),
         top_module: target_cfg.top_module.or_else(|| proj.top_module.clone()),
         param_overrides,
         filelists: parsed
@@ -1147,6 +1225,15 @@ fn build_target_snapshot_with_refs(
             .collect(),
         project_filelists,
         target_filelists,
+        project_ui: ProjectUi {
+            theme: configured("ui.theme").then(|| ui.theme.clone()),
+            font_size: configured("ui.font_size").then_some(ui.font_size),
+            vnc_crisp: configured("ui.vnc_crisp").then_some(ui.vnc_crisp),
+        },
+        default_target: choose_target_name(loaded, None),
+        lib_search_paths: target_cfg.lib_search_paths,
+        lib_names: target_cfg.lib_names,
+        resolved_lib_dirs: libraries.dirs,
         source_files,
         external_files,
         include_dirs,
@@ -1161,12 +1248,12 @@ fn build_target_snapshot_with_refs(
             .map(|path| path.to_string_lossy().into_owned())
             .collect(),
         defines,
-        libdb_paths: resolve_list(&proj.libdb_paths, &target_cfg.libdb_paths),
+        libdb_paths,
         constraint_paths: resolve_list(&proj.constraint_paths, &target_cfg.constraint_paths),
         policy_paths: resolve_list(&proj.policy_paths, &target_cfg.policy_paths),
         waiver_paths: resolve_list(&proj.waiver_paths, &target_cfg.waiver_paths),
         variables: effective_vars,
-        missing_variables: parsed.missing_variables,
+        missing_variables: libraries.missing.into_iter().collect(),
         diagnostics: parsed.diagnostics,
         generators: (!generators.is_empty()).then_some(generators),
         verification: (!verification.is_empty()).then_some(verification),

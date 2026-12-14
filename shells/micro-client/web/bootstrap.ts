@@ -19,6 +19,7 @@ import VEditEditorService from '@vplatform/plugin-vedit';
 import WaveformPlugin from '@vplatform/plugin-waveform';
 import WorkspacePlugin from '@vplatform/plugin-workspace';
 import { ICONS } from './icons.js';
+import { renderProjectSettings } from './projectSettings.js';
 import {
   PRODUCT_THEMES,
   applyProductTheme,
@@ -305,17 +306,63 @@ async function main(): Promise<void> {
     input.select();
   };
 
+  let appliedUiKey = '';
+  function applyProjectUi(snap: TargetSnapshot, force = false): void {
+    const ui = snap.projectUi;
+    const key = JSON.stringify([snap.rootDir, ui]);
+    if (!force && appliedUiKey === key) return;
+    appliedUiKey = key;
+    activeTheme = applyProductTheme(ui?.theme ?? loadSavedThemeId(), false);
+    currentFontSize = applyUiFontSize(ui?.fontSize ?? loadSavedFontSize(), false);
+    ctx.layout.setVncCrispMode(ui?.vncCrisp ?? initialCrisp);
+  }
+
+  function projectSettings(focus?: unknown): void {
+    const snapshot = ctx.workspace.getActiveSnapshot();
+    if (!snapshot) {
+      showToast('Open a workspace folder before saving a project.');
+      return;
+    }
+    if (!overlayDialog || !overlayBackdrop) return;
+    overlayBackdrop.hidden = false;
+    renderProjectSettings(overlayDialog, {
+      snapshot,
+      ui: { theme: activeTheme.id, fontSize: currentFontSize, vncCrisp: ctx.layout.isVncCrispMode() },
+      pickFilelists: window.vplatformBridge?.openFilelistsDialog,
+      pickDirectory: window.vplatformBridge?.openFolderDialog,
+      cancel: closeOverlay,
+      save: async (settings) => {
+        if (!ctx.workspace.saveProject) throw new Error('Project settings require a newer workspace service.');
+        const result = await ctx.workspace.saveProject(settings);
+        closeOverlay();
+        updateStatusBar();
+        focusOrOpenPanel(focus === 'topModule' ? 'vp-chipinsight-hierarchy' : 'vp-workspace-project');
+        const warnings = result.snapshot.diagnostics.length;
+        showToast(`Saved vplatform.toml · ${result.snapshot.targetName}` +
+          (warnings ? ` · ${warnings} issue(s) in Project` : ''), 5000, warnings ? 'error' : 'info');
+      },
+    });
+    if (focus === 'topModule') overlayDialog.querySelector<HTMLInputElement>('[name=topModule]')?.select();
+  }
+
+  let openingPath: string | undefined;
   async function openWorkspacePath(targetPath: string): Promise<void> {
     const trimmed = targetPath.trim();
     if (!trimmed) return;
     try {
+      openingPath = trimmed;
       workspaceStatusText = `Opening ${trimmed}...`;
       renderWelcomeState?.();
       const opened = await ctx.workspace.openWorkspace(trimmed);
       const snap = opened.snapshot;
+      applyProjectUi(snap, true);
       workspaceStatusText = `Workspace ready: ${snap.rootDir} | target=${snap.targetName} | files=${snap.sourceFiles.length} | top=${snap.topModule ?? '(auto)'}`;
       cachedToolchains = await ctx.workspace.getAllToolchainStatuses().catch(() => []);
-      showToast(`Opened workspace ${snap.rootDir} (${snap.sourceFiles.length} files)`);
+      if (opened.configWarnings.length) {
+        showToast(`Configuration warning: ${opened.configWarnings[0]!.code}. Check vplatform.toml.`, 7000, 'error');
+      } else {
+        showToast(`Opened workspace ${snap.rootDir} (${snap.sourceFiles.length} files)`);
+      }
 
       // Bring Files (left) and VEdit (center) into view, auto-opening the top or first HDL file if nothing is open yet!
       focusOrOpenPanel('vp-workspace-files');
@@ -337,6 +384,8 @@ async function main(): Promise<void> {
     } catch (err) {
       workspaceStatusText = `Open failed: ${err instanceof Error ? err.message : String(err)}`;
       showToast(workspaceStatusText, 6000);
+    } finally {
+      if (openingPath === trimmed) openingPath = undefined;
     }
     renderWelcomeState?.();
   }
@@ -457,45 +506,35 @@ async function main(): Promise<void> {
     }
   };
 
-  const isFilelistPath = (filePath: string): boolean => /\.(f|fl|flist)$/i.test(filePath.trim());
+  // Editing a file must work without any workspace, including a broken project file.
+  async function openTextFile(filePath: string): Promise<boolean> {
+    try {
+      await ctx.editor.openFile(filePath, { focus: true });
+      updateStatusBar();
+      showToast(`Opened ${filePath.split('/').pop() ?? filePath}`);
+      return true;
+    } catch (err) {
+      showToast(`Failed to open file: ${err instanceof Error ? err.message : String(err)}`, 6000, 'error');
+      return false;
+    }
+  }
 
-  const promptOpenFile = async (): Promise<void> => {
-    const openTarget = async (filePath: string) => {
-      try {
-        if (isFilelistPath(filePath)) {
-          if (!ctx.workspace.getActiveSnapshot()) {
-            const slash = filePath.lastIndexOf('/');
-            if (slash > 0) await openWorkspacePath(filePath.slice(0, slash));
-          }
-          const already = ctx.workspace.getActiveSnapshot()?.filelists.includes(filePath);
-          if (!already && ctx.workspace.getActiveSnapshot()) {
-            await ctx.command
-              .executeCommand('workspace.importFilelists', [filePath], { scope: 'project', persist: true })
-              .catch(() => {});
-          }
-        }
-        await ctx.get('editor')?.openFile(filePath, { focus: true });
-        focusOrOpenPanel('vp-vedit-editor');
-        updateStatusBar();
-        showToast(
-          isFilelistPath(filePath)
-            ? `Opened & imported filelist ${filePath.split('/').pop() ?? filePath}`
-            : `Opened ${filePath.split('/').pop() ?? filePath}`,
-        );
-      } catch (err) {
-        showToast(`Failed to open file: ${err instanceof Error ? err.message : String(err)}`, 6000);
+  const promptOpenFile = async (asProject = false): Promise<void> => {
+    const open = async (path: string) => {
+      if (asProject && path.split('/').pop() !== 'vplatform.toml') {
+        showToast('Select the project root’s vplatform.toml file.', 5000, 'error');
+        return;
       }
+      if (await openTextFile(path) && asProject) await openWorkspacePath(path);
     };
     if (window.vplatformBridge?.openFileDialog) {
       const selected = await window.vplatformBridge.openFileDialog();
-      if (selected) await openTarget(selected);
+      if (selected) await open(selected);
       return;
     }
-    openPathPromptModal('Open HDL Source File', '/path/to/module.sv', (p) => {
-      void openTarget(p);
-    });
+    openPathPromptModal(asProject ? 'Open Project File' : 'Open File',
+      asProject ? '/path/to/vplatform.toml' : '/path/to/module.sv', path => { void open(path); });
   };
-
   const openQuickPicker = (mode: 'files' | 'commands'): void => {
     if (!overlayBackdrop || !overlayDialog) return;
     overlayDialog.innerHTML = '';
@@ -701,13 +740,13 @@ async function main(): Promise<void> {
   };
 
   const setTheme = (id: string): void => {
-    activeTheme = applyProductTheme(id);
+    activeTheme = applyProductTheme(id, !ctx.workspace.getActiveSnapshot());
     updateStatusBar();
     showToast(`Theme switched to ${activeTheme.name} (${activeTheme.zhName})`);
   };
 
   const adjustFontSize = (delta: number): void => {
-    currentFontSize = applyUiFontSize(delta === 0 ? 13 : currentFontSize + delta);
+    currentFontSize = applyUiFontSize(delta === 0 ? 13 : currentFontSize + delta, !ctx.workspace.getActiveSnapshot());
     showToast(`UI font size: ${currentFontSize}px`);
   };
 
@@ -726,11 +765,23 @@ async function main(): Promise<void> {
 
   // Register neutral workbench shell commands so zero-privilege plugins can invoke dialogs cleanly.
   ctx.command.registerCommand({
+    id: 'workbench.openTextFile',
+    title: 'Workbench: Open File',
+    category: 'Workbench',
+    handler: (path?: unknown) => typeof path === 'string' ? openTextFile(path) : promptOpenFile(),
+  });
+  ctx.command.registerCommand({
     id: 'workbench.openFolder',
     title: 'Workbench: Open Workspace Folder',
     category: 'Workbench',
     keybinding: 'Ctrl+Shift+O',
     handler: () => promptOpenFolder(),
+  });
+  ctx.command.registerCommand({
+    id: 'workbench.projectSettings',
+    title: 'Project Settings & Libraries',
+    category: 'Workbench',
+    handler: projectSettings,
   });
   ctx.command.registerCommand({
     id: 'workbench.pickFilelists',
@@ -748,7 +799,7 @@ async function main(): Promise<void> {
     title: 'Workbench: Import Project Filelist(s)',
     category: 'Workbench',
     keybinding: 'Ctrl+Shift+I',
-    handler: () => promptImportFilelists('project'),
+    handler: (scope?: unknown) => promptImportFilelists(scope === 'target' ? 'target' : 'project'),
   });
   ctx.command.registerCommand({
     id: 'workbench.resetLayout',
@@ -815,6 +866,7 @@ async function main(): Promise<void> {
     const openPanelIds = new Set(ctx.layout.listPanels().map((p) => p.id));
     if (menuName === 'File') {
       return [
+        { label: 'Open Project File…', action: () => promptOpenFile(true) },
         { label: 'Open Folder…', shortcut: 'Ctrl+Shift+O', action: () => promptOpenFolder() },
         { label: 'Open File…', shortcut: 'Ctrl+O', action: () => promptOpenFile() },
         { label: 'Import Filelist(s)…', shortcut: 'Ctrl+Shift+I', action: () => promptImportFilelists('project') },
@@ -924,6 +976,7 @@ async function main(): Promise<void> {
         .listCommands()
         .filter(
           (c) =>
+            c.id !== 'workbench.projectSettings' && c.id !== 'workbench.openTextFile' &&
             !c.id.startsWith('workspace.') &&
             !c.id.startsWith('editor.') &&
             !c.id.startsWith('chipinsight.') &&
@@ -937,6 +990,14 @@ async function main(): Promise<void> {
         );
       return [
         { label: 'Import Filelist(s)…', shortcut: 'Ctrl+Shift+I', action: () => promptImportFilelists('project') },
+        { label: 'Open Project File…', action: () => promptOpenFile(true) },
+        { label: 'Edit vplatform.toml…', action: async () => {
+          const path = openingPath ?? ctx.workspace.getActiveSnapshot()?.rootDir;
+          if (!path) return promptOpenFile();
+          await openTextFile(path.endsWith('/vplatform.toml') ? path : path.replace(/\/+$/, '') + '/vplatform.toml');
+        } },
+        { label: 'Set Top Module…', action: () => projectSettings('topModule') },
+        { label: 'Project Settings & Libraries…', action: projectSettings },
         { label: 'Inspect Project & Filelists', action: () => focusOrOpenPanel('vp-workspace-project') },
         { separator: true },
         {
@@ -1044,7 +1105,7 @@ async function main(): Promise<void> {
     };
 
     addToolBtn(leftGroup, ICONS.folderOpen, 'Open Folder', 'Open RTL Workspace Folder (Ctrl+Shift+O)', promptOpenFolder);
-    addToolBtn(leftGroup, ICONS.fileOpen, 'Open File', 'Open HDL File or Filelist (Ctrl+O)', promptOpenFile);
+    addToolBtn(leftGroup, ICONS.fileOpen, 'Open File', 'Open File (Ctrl+O)', () => promptOpenFile());
     addToolBtn(leftGroup, ICONS.filelist, 'Import .f', 'Import One or Multiple Project Filelists (Ctrl+Shift+I)', () =>
       promptImportFilelists('project'),
     );
@@ -1319,6 +1380,8 @@ async function main(): Promise<void> {
 
   // Reactive workbench bus subscriptions.
   ctx.on('workspace/snapshotChanged', (snapshot) => {
+    applyProjectUi(snapshot);
+    workspaceStatusText = `Workspace ready: ${snapshot.rootDir} | target=${snapshot.targetName} | files=${snapshot.sourceFiles.length} | top=${snapshot.topModule ?? '(auto)'}`;
     updateStatusBar();
     void activateWorkspacePlugins(snapshot.rootDir);
     void ctx.workspace.getAllToolchainStatuses().then((items) => {
@@ -1358,6 +1421,13 @@ async function main(): Promise<void> {
     if (ev.key === 'Escape') {
       closeMenus();
       closeOverlay();
+      return;
+    }
+    if (overlayDialog?.querySelector('.vp-project-settings')) {
+      if (mod && ev.key.toLowerCase() === 's') {
+        ev.preventDefault();
+        overlayDialog.querySelector('form')?.requestSubmit();
+      }
       return;
     }
     if (ev.key === 'F1') {
@@ -1446,7 +1516,10 @@ async function main(): Promise<void> {
       refreshPluginStatus();
 
       const rootDir = ctx.workspace.getActiveSnapshot()?.rootDir ?? window.vplatformBridge?.initialWorkspace;
-      if (rootDir) await openWorkspacePath(rootDir);
+      if (rootDir) {
+        if (rootDir.split('/').pop() === 'vplatform.toml') await openTextFile(rootDir);
+        await openWorkspacePath(rootDir);
+      }
     } catch (err) {
       if (revision === connectionRevision) showDisconnected(err instanceof Error ? err.message : String(err));
     }

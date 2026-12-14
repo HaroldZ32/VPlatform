@@ -25,6 +25,7 @@ import type {
   ObjectAnchor,
   PatchSandboxVerifier,
   PatchVerificationBadge,
+  ProjectSettings,
   RootCauseCluster,
   SchematicChangeReason,
   SchematicDataProvider,
@@ -306,6 +307,29 @@ export class WorkspaceClientService extends Service implements WorkspaceService 
     return res;
   }
 
+  private async writeProject<T extends WorkspaceOpenResult | WorkspaceFilelistMutationResult>(
+    persist: boolean, write: () => Promise<T>,
+  ): Promise<T> {
+    const editor = this.ctx.get('editor');
+    if (!persist || !editor?.withExternalWrites || !this.activeSnapshot) return write();
+    const path = this.activeSnapshot.rootDir.replace(/\/+$/, '') + '/vplatform.toml';
+    return editor.withExternalWrites([path], async () => {
+      const value = await write();
+      return { value, modifiedPaths: 'persisted' in value && !value.persisted ? [] : [path] };
+    });
+  }
+
+  async saveProject(settings: ProjectSettings): Promise<WorkspaceOpenResult> {
+    const transport = this.getTransport();
+    if (!transport) throw new Error('HostTransport unavailable when saving project');
+    const res = await this.writeProject(true, () => transport.request<ProjectSettings, WorkspaceOpenResult>(
+      'host/workspace.saveProject', settings,
+    ));
+    this.targets = res.targets;
+    this.applySnapshot(res.snapshot);
+    return res;
+  }
+
   async switchTarget(targetName: string): Promise<TargetSnapshot> {
     const transport = this.getTransport();
     if (transport) {
@@ -423,14 +447,14 @@ export class WorkspaceClientService extends Service implements WorkspaceService 
     const transport = this.getTransport();
     if (transport) {
       try {
-        const res = await transport.request<
+        const res = await this.writeProject(options?.persist ?? true, () => transport.request<
           { paths: ReadonlyArray<string>; scope?: WorkspaceFilelistScope; persist?: boolean },
           WorkspaceFilelistMutationResult
         >('host/workspace.importFilelists', {
           paths,
           scope: options?.scope ?? 'project',
           persist: options?.persist ?? true,
-        });
+        }));
         if (res.targets) this.targets = res.targets;
         if (res.snapshot) this.applySnapshot(res.snapshot);
         return res;
@@ -459,14 +483,14 @@ export class WorkspaceClientService extends Service implements WorkspaceService 
     const transport = this.getTransport();
     if (transport) {
       try {
-        const res = await transport.request<
+        const res = await this.writeProject(options?.persist ?? true, () => transport.request<
           { path: string; scope?: WorkspaceFilelistScope; persist?: boolean },
           WorkspaceFilelistMutationResult
         >('host/workspace.removeFilelist', {
           path: filePath,
           scope: options?.scope ?? 'project',
           persist: options?.persist ?? true,
-        });
+        }));
         if (res.targets) this.targets = res.targets;
         if (res.snapshot) this.applySnapshot(res.snapshot);
         return res;
@@ -494,14 +518,14 @@ export class WorkspaceClientService extends Service implements WorkspaceService 
     const transport = this.getTransport();
     if (transport) {
       try {
-        const res = await transport.request<
+        const res = await this.writeProject(options?.persist ?? true, () => transport.request<
           { paths: ReadonlyArray<string>; scope?: WorkspaceFilelistScope; persist?: boolean },
           WorkspaceFilelistMutationResult
         >('host/workspace.setFilelists', {
           paths,
           scope: options?.scope ?? 'project',
           persist: options?.persist ?? true,
-        });
+        }));
         if (res.targets) this.targets = res.targets;
         if (res.snapshot) this.applySnapshot(res.snapshot);
         return res;

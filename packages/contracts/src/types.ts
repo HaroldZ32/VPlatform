@@ -95,6 +95,24 @@ export interface SimVerificationSpec {
   readonly options?: Record<string, unknown>;
 }
 
+export interface ProjectUi {
+  readonly theme: string;
+  readonly fontSize: number;
+  readonly vncCrisp: boolean;
+}
+
+export interface ProjectSettings extends ProjectUi {
+  readonly snapshotId: string;
+  readonly targetName: string;
+  readonly kind: TargetKind;
+  readonly makeDefault: boolean;
+  readonly topModule: string;
+  readonly projectFilelists: string[];
+  readonly targetFilelists: string[];
+  readonly libSearchPaths: string[];
+  readonly libNames: string[];
+}
+
 export interface TargetSnapshot {
   readonly snapshotId: string;
   readonly targetName: string;
@@ -105,6 +123,14 @@ export interface TargetSnapshot {
   readonly filelists: string[];
   readonly projectFilelists?: string[];
   readonly targetFilelists?: string[];
+  readonly projectUi?: Partial<ProjectUi>;
+  readonly defaultTarget?: string;
+  readonly targetTopModule?: string;
+  readonly projectTopModule?: string;
+  /** Ordered, unexpanded paths and names for the active target. */
+  readonly libSearchPaths?: string[];
+  readonly libNames?: string[];
+  readonly resolvedLibDirs?: string[];
   readonly sourceFiles: string[];
   readonly externalFiles: string[];
   readonly includeDirs: string[];
@@ -245,6 +271,7 @@ export interface WorkspaceService {
     rootDir: string,
     options?: { targetName?: string; variables?: Record<string, string> },
   ): Promise<WorkspaceOpenResult>;
+  saveProject?(settings: ProjectSettings): Promise<WorkspaceOpenResult>;
   switchTarget(targetName: string): Promise<TargetSnapshot>;
   reload(): Promise<TargetSnapshot>;
   updateVariables(vars: Record<string, string>): Promise<TargetSnapshot>;

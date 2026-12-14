@@ -269,6 +269,10 @@ impl HostServer {
                 let res = self.on_workspace_switch_target(&params);
                 (reply_opt(id, res), false)
             }
+            "host/workspace.saveProject" => {
+                let res = self.on_workspace_save_project(params);
+                (reply_opt(id, res), false)
+            }
             "host/workspace.reload" => {
                 let res = self.on_workspace_reload();
                 (reply_opt(id, res), false)
@@ -673,6 +677,18 @@ impl HostServer {
         self.emit_workspace_snapshot(&result.snapshot);
         serde_json::to_value(&result)
             .map_err(|e| (-32000, format!("failed to serialize workspace result: {e}")))
+    }
+
+    fn on_workspace_save_project(&mut self, params: Value) -> Result<Value, (i32, String)> {
+        let edit = serde_json::from_value(params)
+            .map_err(|e| (-32602, format!("Invalid project settings: {e}")))?;
+        let session = self
+            .workspace
+            .as_mut()
+            .ok_or_else(|| (-32041, "no active workspace open".to_string()))?;
+        let result = session.save_project(edit).map_err(|e| (-32042, e))?;
+        self.emit_workspace_snapshot(&result.snapshot);
+        serde_json::to_value(result).map_err(|e| (-32000, e.to_string()))
     }
 
     fn on_workspace_reload(&mut self) -> Result<Value, (i32, String)> {

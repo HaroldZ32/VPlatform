@@ -84,7 +84,8 @@ if (!process.env.VP_INITIAL_WORKSPACE && !process.env.VPLATFORM_INITIAL_WORKSPAC
     const resolved = path.resolve(arg);
     if (resolved === path.resolve(__dirname)) continue;
     try {
-      if (fs.statSync(resolved).isDirectory()) {
+      const stat = fs.statSync(resolved);
+      if (stat.isDirectory() || (stat.isFile() && path.basename(resolved) === 'vplatform.toml')) {
         process.env.VP_INITIAL_WORKSPACE = resolved;
         break;
       }
@@ -178,9 +179,10 @@ app.whenReady().then(async () => {
   ipcMain.handle('vp:dialog.openFile', async (ev) => {
     const win = BrowserWindow.fromWebContents(ev.sender) ?? mainWin;
     const res = await dialog.showOpenDialog(win, {
-      title: 'Open HDL Source or Filelist',
+      title: 'Open Project, HDL Source or Filelist',
       properties: ['openFile'],
       filters: [
+        { name: 'Project / HDL / Filelist', extensions: ['toml', 'sv', 'svh', 'svi', 'v', 'vh', 'vl', 'vhd', 'vhdl', 'f', 'F', 'fl', 'flist'] },
         { name: 'HDL Sources (*.sv *.v *.vhd *.vhdl)', extensions: ['sv', 'svh', 'svi', 'v', 'vh', 'vl', 'vhd', 'vhdl'] },
         { name: 'Filelists (*.f *.F *.fl *.flist)', extensions: ['f', 'F', 'fl', 'flist'] },
         { name: 'Constraints & Config (*.sdc *.sgdc *.tcl *.toml)', extensions: ['sdc', 'sgdc', 'tcl', 'upf', 'toml', 'py', 'scala'] },
