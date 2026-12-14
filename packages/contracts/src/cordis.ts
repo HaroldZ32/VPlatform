@@ -1,6 +1,7 @@
 import 'cordis';
 import type {
   ActiveInstanceContext,
+  ActivityService,
   AiHarnessService,
   CommandService,
   ConeSubgraph,
@@ -29,6 +30,7 @@ import type {
 
 declare module 'cordis' {
   interface Context {
+    activity: ActivityService;
     transport: HostTransport;
     daemon: DaemonSupervisorService;
     layout: LayoutService;
@@ -49,6 +51,7 @@ declare module 'cordis' {
   }
 
   interface Events {
+    'activity/changed'(): void;
     'workspace/snapshotChanged'(snapshot: TargetSnapshot): void;
     'workspace/assetsReloaded'(ev: {
       snapshotId: string;

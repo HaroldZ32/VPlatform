@@ -294,6 +294,25 @@ fn closing_connected_client_reaps_busy_daemon_and_other_groups() {
 }
 
 #[test]
+fn daemon_stderr_is_bounded_and_identified_before_socket_connect() {
+    let temp = tempdir().unwrap();
+    let script = temp.path().join("logging.py");
+    fs::write(&script, format!(
+        "import sys\nprint('x' * 200000, file=sys.stderr)\nprint('error: design.f:42:3', file=sys.stderr)\nprint('API_KEY=fixture', file=sys.stderr)\n{NDJSON_SIDECAR}"
+    )).unwrap();
+    let mut host = Host::new(false);
+    let started = host.start_daemon(&script, "fixture", "never");
+    let next = || host.until(|value| value["method"] == "host/daemon.stderr")["params"].clone();
+    assert!(next()["text"].as_str().unwrap().len() < 4200);
+    let entry = next();
+    assert_eq!(entry["daemon_id"], "fixture");
+    assert_eq!(entry["generation"], started["generation"]);
+    assert_eq!(entry["text"], "error: design.f:42:3");
+    assert_eq!(next()["text"], "Sensitive daemon output <masked>");
+    host.close_within_second();
+}
+
+#[test]
 fn daemon_round_trip_reconnects_after_a_failed_workspace_read() {
     let temp = tempdir().expect("temporary test directory");
     let script = temp.path().join("sidecar.py");

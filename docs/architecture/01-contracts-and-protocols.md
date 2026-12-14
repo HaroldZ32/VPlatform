@@ -591,11 +591,20 @@ export interface AiHarnessService {
 
 ## 7. Cordis TypeScript 全局服务与事件声明合并总览（`@vplatform/contracts`）
 
+### 工作台日志和通知
+
+插件可直接使用 `ctx.logger('my-plugin').warn(message)`。要附带源码位置，请在 `plugin.toml` 的 `[services].consume` 或 Cordis 插件的 `inject` 中声明 `activity`，再调用 `ctx.activity.record({ source: 'my-plugin', level: 'error', message, span })`。坐标采用契约 2 的 `SourceSpan1Based`。相对路径在记录时按工程根目录解析。捕获异常可调用 `ctx.activity.failure(source, action, error, span)` 保存堆栈。
+
+`activity/changed` 合并同一轮写入，消费者通过 `ctx.activity.list()` 读取时间正序快照。Output 包含 debug、info、warn、error，铃铛显示后三类，警告和错误计入未读。内存保留最近 1,000 条，工作台在本地存储可用时保存最近约 100 万个序列化字符。Findings 的通知来自状态栏查询的前 500 条诊断，完整诊断仍由 Findings 分页展示。
+
+宿主通过 `host/daemon.stderr` 发送 `{ daemon_id, generation, text }`。每个受管进程每秒最多转发 50 行和一条限流提示，每行最多读取前 4,096 字节。日志只记录调用名称和错误上下文，插件应避免在消息中写入凭据、源文件正文或环境变量值。
+
 ```ts
 import 'cordis';
 
 declare module 'cordis' {
   interface Context {
+    activity: ActivityService;
     transport: HostTransport;            // Contract 0: 双通道零端口物理传输
     daemon: DaemonSupervisorService;     // Contract 0: 通用受管侧车监管器
     layout: LayoutService;               // Dockview 停靠/弹窗布局服务
@@ -614,6 +623,7 @@ declare module 'cordis' {
   }
 
   interface Events {
+    'activity/changed'(): void;
     'workspace/snapshotChanged'(snapshot: TargetSnapshot): void;
     'analysis/revisionChanged'(ev: {
       providerId: string;

@@ -5,6 +5,31 @@
 import type { LspRange0Based, SourceSpan1Based } from './coords.js';
 
 export type Dispose = () => void;
+
+export interface ActivityInput {
+  readonly source: string;
+  readonly level: 'debug' | 'info' | 'warn' | 'error';
+  readonly message: string;
+  readonly detail?: string;
+  readonly span?: SourceSpan1Based;
+}
+
+export interface ActivityEntry extends ActivityInput {
+  readonly id: number;
+  readonly timestamp: number;
+  readonly unread: boolean;
+  readonly count: number;
+}
+
+export interface ActivityService {
+  record(input: ActivityInput): void;
+  failure(source: string, action: string, error: unknown, span?: SourceSpan1Based): void;
+  list(): readonly ActivityEntry[];
+  markRead(id?: number): void;
+  clear(): void;
+  flush(): void;
+}
+
 export type ExecEnvMode = 'platform-bundled' | 'host-clean';
 export type DaemonTransportKind = 'unix-socket' | 'stdio';
 export type DaemonFramingKind = 'jsonrpc-content-length' | 'ndjson' | 'raw-binary';

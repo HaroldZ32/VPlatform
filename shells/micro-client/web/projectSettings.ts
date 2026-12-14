@@ -7,6 +7,7 @@ interface DialogOptions {
   pickDirectory?: () => Promise<string | null>;
   save: (settings: ProjectSettings) => Promise<void>;
   cancel: () => void;
+  onError: (error: unknown) => void;
 }
 
 function entries(value: string): string[] {
@@ -32,6 +33,7 @@ export function renderProjectSettings(dialog: HTMLElement, options: DialogOption
   error.className = 'vp-target-error';
   error.hidden = true;
   const fail = (err: unknown) => {
+    options.onError(err);
     error.hidden = false;
     error.textContent = err instanceof Error ? err.message : String(err);
   };

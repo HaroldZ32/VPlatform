@@ -8,7 +8,7 @@ use crate::sys_unix::ensure_private_socket_dir;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -396,7 +396,7 @@ impl SupervisorState {
         );
         let stdio = socket_path.is_none();
         cmd.process_group(0)
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::piped())
             .stdin(if stdio { Stdio::piped() } else { Stdio::null() })
             .stdout(if stdio { Stdio::piped() } else { Stdio::null() });
         let group = self
@@ -426,6 +426,21 @@ impl SupervisorState {
         generation: u64,
         socket_path: Option<PathBuf>,
     ) -> RpcResult<Arc<ManagedDaemon>> {
+        // Drain before connecting. A daemon may fill its stderr pipe before binding its socket.
+        let stderr = group
+            .child
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stderr
+            .take();
+        if let Some(stderr) = stderr {
+            let notify = Arc::clone(&self.notify_sink);
+            let id = slot.spec.daemon_id.clone();
+            thread::Builder::new()
+                .name("vp-daemon-stderr".into())
+                .spawn(move || forward_stderr(stderr, &id, generation, &notify))
+                .map_err(thread_error)?;
+        }
         let (reader, writer) = self.connect(group, socket_path.as_deref()).map_err(|e| {
             (
                 -32003,
@@ -581,6 +596,68 @@ impl SupervisorState {
             "method": "host/daemon.statusChanged",
             "params": { "daemon_id": daemon_id, "generation": generation, "status": status },
         }));
+    }
+}
+
+fn forward_stderr(stderr: impl Read, id: &str, generation: u64, notify: &NotifySink) {
+    let mut reader = BufReader::new(stderr);
+    let mut line = Vec::new();
+    let mut window = Instant::now();
+    let mut sent = 0;
+    let emit = |text: &str| {
+        notify(json!({
+            "jsonrpc": "2.0", "method": "host/daemon.stderr",
+            "params": { "daemon_id": id, "generation": generation, "text": text }
+        }));
+    };
+    loop {
+        line.clear();
+        match reader.by_ref().take(4096).read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let truncated = line.len() == 4096 && !line.ends_with(b"\n");
+        if truncated && reader.skip_until(b'\n').is_err() {
+            break;
+        }
+        if window.elapsed() >= Duration::from_secs(1) {
+            window = Instant::now();
+            sent = 0;
+        }
+        // Keep draining noisy processes without flooding the control channel.
+        if sent >= 50 {
+            if sent == 50 {
+                emit("Warning: daemon stderr rate limited (50 lines/s)");
+                sent += 1;
+            }
+            continue;
+        }
+        let text = String::from_utf8_lossy(&line);
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        sent += 1;
+        let upper = text.to_ascii_uppercase();
+        let sensitive_field = text.match_indices(['=', ':']).any(|(i, _)| {
+            let name = text[..i].trim_end_matches([' ', '\t', '"', '\'']);
+            let field = name
+                .rsplit([' ', '\t', '"', '\'', ','])
+                .next()
+                .unwrap_or("");
+            vp_workspace::is_secret_name(field)
+        });
+        if sensitive_field
+            || upper.contains("AUTHORIZATION")
+            || upper.contains("BEARER ")
+            || upper.contains("LICENSE_FILE")
+        {
+            emit("Sensitive daemon output <masked>");
+        } else if truncated {
+            emit(&format!("{text} …"));
+        } else {
+            emit(text);
+        }
     }
 }
 

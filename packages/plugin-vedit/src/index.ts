@@ -336,6 +336,9 @@ export class VEditEditorService extends Service implements EditorService {
       this.activeUri = doc.uri;
     }
     this.rerender();
+    if (opts?.focus ?? true) {
+      scrollFallbackEditorToPosition(this.container, lspRange.start.line, lspRange.start.character);
+    }
   }
 
   updateBuffer(uriOrPath: string, text: string): EditorDocumentState {
@@ -631,6 +634,7 @@ export class VEditEditorService extends Service implements EditorService {
 
   private showSaveError(error: unknown): void {
     this.saveError = error instanceof Error ? error.message : String(error);
+    this.ctx.get('activity')?.failure('VEdit', 'Save failed', error);
     this.rerender();
   }
 

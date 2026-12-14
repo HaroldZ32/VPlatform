@@ -1,4 +1,5 @@
 import { Context, Fiber, Service, type Component } from 'cordis';
+import { sourcePoint } from './activity.js';
 import type {
   DiscoveredPluginRecord,
   PluginLoaderService,
@@ -189,6 +190,8 @@ export class PluginLoaderKernelService extends Service implements PluginLoaderSe
       const fiber = this.ctx[Context.root].use(component as Component, undefined);
       await fiber;
       this.activeFibers.set(id, fiber);
+      this.ctx.get('activity')?.record({ source: id, level: 'info',
+        message: 'Activated v' + rec.manifest.plugin.version, span: sourcePoint(rec.root_dir + '/plugin.toml') });
       this.statuses.set(id, {
         id: rec.id,
         version: rec.manifest.plugin.version,
@@ -196,6 +199,11 @@ export class PluginLoaderKernelService extends Service implements PluginLoaderSe
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      const frame = err instanceof Error && /app:\/\/plugins\/([^/]+)\/([\w./-]+):(\d+):(\d+)/.exec(err.stack ?? '');
+      const origin = frame && frame[1] === id && !frame[2]!.split('/').includes('..')
+        ? sourcePoint(rec.root_dir + '/' + frame[2], Number(frame[3]), Number(frame[4]))
+        : sourcePoint(rec.root_dir + '/plugin.toml');
+      this.ctx.get('activity')?.failure(id, 'Plugin activation failed', err, origin);
       this.statuses.set(id, {
         id: rec.id,
         version: rec.manifest.plugin.version,

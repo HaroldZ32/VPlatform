@@ -1,4 +1,5 @@
 import { Context, Service } from 'cordis';
+import { sourcePoint } from './activity.js';
 import { FLAG_END_OF_STREAM } from '@vplatform/contracts';
 import type {
   ActiveInstanceContext,
@@ -53,6 +54,7 @@ import type {
   WorkspaceFilelistMutationResult,
   WorkspaceFilelistScope,
   WorkspaceFilesListing,
+  WorkspaceConfigWarning,
   WorkspaceHotReloadResult,
   WorkspaceOpenResult,
   WorkspaceService,
@@ -89,8 +91,28 @@ export class TransportService extends Service implements HostTransport {
     this.mode = inner.mode;
   }
 
-  request<TParams, TResult>(method: string, params: TParams): Promise<TResult> {
-    return this.inner.request(method, params);
+  async request<TParams, TResult>(method: string, params: TParams): Promise<TResult> {
+    try {
+      const result = await this.inner.request<TParams, TResult>(method, params);
+      if (method.startsWith('host/workspace.')) {
+        const warnings = (result as { configWarnings?: WorkspaceConfigWarning[] })?.configWarnings;
+        for (const w of warnings ?? []) {
+          const pos = /line (\d+), column (\d+)/i.exec(w.message);
+          this.ctx.get('activity')?.record({ source: 'Configuration', level: 'warn',
+            message: w.code + ' · ' + w.message,
+            span: w.file ? sourcePoint(w.file, Number(pos?.[1] ?? 1), Number(pos?.[2] ?? 1)) : undefined });
+        }
+      }
+      return result;
+    } catch (err) {
+      // Never include RPC payloads, task arguments, environment or editor buffers.
+      const meta = params as { daemon_id?: string; owner_plugin_id?: string; method?: string };
+      const daemon = method.startsWith('host/daemon.') && meta?.daemon_id;
+      const source = daemon || (method === 'host/task.spawn' && meta?.owner_plugin_id) || 'Host';
+      const action = daemon && meta.method ? method + ' · ' + meta.method : method;
+      this.ctx.get('activity')?.failure(source, action, err);
+      throw err;
+    }
   }
 
   notify<TParams>(method: string, params: TParams): void {
@@ -235,6 +257,7 @@ export class WorkspaceClientService extends Service implements WorkspaceService 
   private activeSnapshot: TargetSnapshot | undefined;
   private targets: WorkspaceTargetSummary[] = [];
   private readonly statusProviders = new Map<string, () => Promise<ToolchainStatusItem[]>>();
+  private readonly reportedTools = new Map<string, string>();
 
   constructor(ctx: Context) {
     super(ctx, 'workspace');
@@ -626,8 +649,20 @@ export class WorkspaceClientService extends Service implements WorkspaceService 
 
   async getAllToolchainStatuses(): Promise<ToolchainStatusItem[]> {
     const results: ToolchainStatusItem[] = [];
-    for (const provider of this.statusProviders.values()) {
-      results.push(...(await provider()));
+    for (const [id, provider] of this.statusProviders) {
+      try {
+        results.push(...(await provider()));
+      } catch (err) {
+        this.ctx.get('activity')?.failure(id, 'Toolchain status failed', err);
+      }
+    }
+    for (const item of results) {
+      const key = item.providerId + '/' + item.tool;
+      const message = item.tool + ' · ' + (item.available ? item.source : 'unavailable') +
+        (item.note ? ' · ' + item.note : '');
+      if (this.reportedTools.get(key) === message) continue;
+      this.reportedTools.set(key, message);
+      this.ctx.get('activity')?.record({ source: item.providerId, level: item.available ? 'debug' : 'info', message });
     }
     return results;
   }
@@ -710,7 +745,12 @@ export class LspRouterKernelService extends Service implements LspRouterService 
   ): Promise<TResult | undefined> {
     const server = this.getActiveServer(languageId);
     if (!server) return undefined;
-    return server.request<TParams, TResult>(method, params);
+    try {
+      return await server.request<TParams, TResult>(method, params);
+    } catch (err) {
+      this.ctx.get('activity')?.failure(server.id, method, err);
+      throw err;
+    }
   }
 
   notify<TParams>(languageId: string, method: string, params: TParams): void {
@@ -812,7 +852,12 @@ export class HierarchyKernelService extends Service implements HierarchyService 
     );
     const primary = sorted[0];
     if (!primary) return [];
-    return primary.getTree(rootFilter);
+    try {
+      return await primary.getTree(rootFilter);
+    } catch (err) {
+      this.ctx.get('activity')?.failure(primary.id, 'Hierarchy failed', err);
+      throw err;
+    }
   }
 
   getActiveInstance(): ActiveInstanceContext | undefined {
@@ -855,12 +900,16 @@ export class DiagnosticKernelService extends Service implements DiagnosticServic
     );
     const clampedOffset = Math.max(0, query.offset);
     const clampedLimit = Math.max(0, query.limit);
+    const read = async (provider: DiagnosticProvider, offset: number, limit: number) => {
+      try {
+        return await provider.getDiagnostics({ ...query, offset, limit });
+      } catch (err) {
+        this.ctx.get('activity')?.failure(provider.id, 'Diagnostics failed', err);
+        throw err;
+      }
+    };
     if (selected.length === 1) {
-      const page = await selected[0]!.getDiagnostics({
-        ...query,
-        offset: clampedOffset,
-        limit: clampedLimit,
-      });
+      const page = await read(selected[0]!, clampedOffset, clampedLimit);
       return {
         total: page.total,
         items: page.items.slice(0, clampedLimit),
@@ -872,11 +921,7 @@ export class DiagnosticKernelService extends Service implements DiagnosticServic
     let remainingTake = clampedLimit;
     const items: EvaluatedDiagnostic[] = [];
     for (const p of selected) {
-      const page = await p.getDiagnostics({
-        ...query,
-        offset: remainingSkip,
-        limit: remainingTake,
-      });
+      const page = await read(p, remainingSkip, remainingTake);
       total += page.total;
       if (remainingSkip >= page.total) {
         remainingSkip -= page.total;
@@ -896,7 +941,12 @@ export class DiagnosticKernelService extends Service implements DiagnosticServic
     const out: RootCauseCluster[] = [];
     for (const p of this.providers.values()) {
       if (p.getRootCauseClusters) {
-        out.push(...(await p.getRootCauseClusters()));
+        try {
+          out.push(...(await p.getRootCauseClusters()));
+        } catch (err) {
+          this.ctx.get('activity')?.failure(p.id, 'Root cause analysis failed', err);
+          throw err;
+        }
       }
     }
     return out;
@@ -1330,6 +1380,12 @@ export class TaskClientService extends Service implements TaskService {
       if (settled || !resolveDone || !terminalEvent || (channel === 'binary' && !binaryEnded)) return;
       settled = true;
       cleanup();
+      const { state, exit_code, duration_ms } = terminalEvent;
+      const failed = state === 'failed' || state === 'timed_out' || (state === 'exited' && Boolean(exit_code));
+      this.ctx.get('activity')?.record({
+        source: spec.ownerPluginId, level: failed ? 'error' : 'info',
+        message: `${spec.label} · ${state} · exit ${exit_code ?? '—'} · ${duration_ms} ms`,
+      });
       resolveDone({
         taskId: terminalEvent.task_id,
         state: terminalEvent.state,
@@ -1494,14 +1550,20 @@ export class CommandKernelService extends Service implements CommandService {
   }
 
   async executeCommand<T = unknown>(id: string, ...args: unknown[]): Promise<T> {
-    await this.ctx.get('pluginLoader')?.activateForEvent(`onCommand:${id}`, {
-      skipPending: this.commands.has(id),
-    });
-    const cmd = this.commands.get(id);
-    if (!cmd) {
-      throw new Error(`Command not found: '${id}'`);
+    try {
+      await this.ctx.get('pluginLoader')?.activateForEvent(`onCommand:${id}`, {
+        skipPending: this.commands.has(id),
+      });
+      const cmd = this.commands.get(id);
+      if (!cmd) throw new Error(`Command not found: '${id}'`);
+      if (!id.startsWith('workbench.')) {
+        this.ctx.get('activity')?.record({ source: 'Command', level: 'debug', message: id });
+      }
+      return (await cmd.handler(...args)) as T;
+    } catch (err) {
+      this.ctx.get('activity')?.failure('Command', id, err);
+      throw err;
     }
-    return (await cmd.handler(...args)) as T;
   }
 
   listCommands(): ReadonlyArray<Omit<CommandRegistration, 'handler'>> {

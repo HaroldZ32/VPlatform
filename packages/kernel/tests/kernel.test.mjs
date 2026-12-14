@@ -158,6 +158,9 @@ test('Cordis kernel mounts external plugin, wires all neutral services, and LIFO
   const brokenStatus = ctx.pluginLoader.listStatuses().find((s) => s.id === 'vp-ext-broken');
   assert.equal(brokenStatus?.state, 'degraded');
   assert.match(brokenStatus?.error ?? '', /simulated plugin init failure/);
+  const failure = ctx.activity.list().find(e => e.source === 'vp-ext-broken' && e.level === 'error');
+  assert.match(failure.message, /simulated plugin init failure/);
+  assert.equal(failure.span.file, '/tmp/plugins/vp-ext-broken/plugin.toml');
 
   // 3. Unmounting plugin unwinds 100% of registered effects via Cordis Fiber LIFO disposal.
   await ctx.pluginLoader.unmountPlugin('vp-ext-synth');
