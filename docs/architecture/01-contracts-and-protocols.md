@@ -69,7 +69,7 @@ export interface DaemonLaunchSpec {
 export interface DaemonHandle {
   readonly daemonId: string;
   readonly pid: number;
-  request<TParams, TResult>(method: string, params: TParams): Promise<TResult>;
+  request<TParams, TResult>(method: string, params: TParams, options?: { timeoutMs: number }): Promise<TResult>;
   notify<TParams>(method: string, params: TParams): void;
   onNotification<TParams>(method: string, handler: (params: TParams) => void): Dispose;
   stop(): Promise<void>;
@@ -81,6 +81,8 @@ export interface DaemonSupervisorService {
   stop(daemonId: string): Promise<void>;
 }
 ```
+
+`DaemonHandle.request` 省略第三个参数时沿用 30 秒默认等待时间。传入非负整数 `timeoutMs` 时，宿主按接收顺序发送请求，异步等待回复，期间可以处理停止和文件操作。零表示等待到收到回复或会话关闭。等待超时只结束本次调用，不会取消引擎任务。每个进程最多同时保留 64 个待处理请求。
 
 * **设计价值**：任何有状态的常驻计算引擎插件（如 `vp-plugin-vericore`、`metals`、`ruff server`、或企业私有 `.fsdb` 侧车）均可声明 `multiplexed: true`，由宿主统一完成 0 端口 Unix Socket 绑定、`EPIPE` 容错、健康监控以及主窗口关闭时的 `EOF` 级联进程树回收。
 
@@ -395,6 +397,8 @@ export interface DiagnosticProvider {
   readonly id: string;
   readonly displayName: string;
   runAnalysis?(snapshot: TargetSnapshot): Promise<void>;
+  openSettings?(): Promise<void>;
+  getProgress?(): { snapshotId: string; running: boolean; message: string } | undefined;
   getDiagnostics(query: DiagnosticPageQuery): Promise<{ total: number; revision: number; items: EvaluatedDiagnostic[] }>;
   getRootCauseClusters?(): Promise<RootCauseCluster[]>;
   exportSarif?(outputPath?: string): Promise<unknown>;
@@ -434,6 +438,7 @@ export interface WaiverProvider {
 
 - 分页按稳定顺序返回过滤后的 `total`、`revision` 和 `items`。先应用 `include_waived`、`rule_id`、`hier_prefix` 等过滤条件，再按 `offset` 和 `limit` 切片。即使 `limit` 为零也应返回总数。一次分析的各页使用相同版本。
 - 每条结果的 `providerId` 等于注册 ID，`id` 在同一版本和提供方内唯一。使用绝对文件路径和 `createSourceSpan1Based`，行号及 UTF-8 字节列号均从 1 开始。支持豁免、根因簇或逻辑锥时，相应服务使用同一提供方 ID。
+- 可选的 `openSettings()` 由插件自行展示设置。提供方可实现 `getProgress()` 返回当前进度，并在变化时触发 `analysis/progressChanged`，参数为提供方 ID。ChipInsight 仅显示与当前目标对应的进度。
 - 支持执行的插件实现 `runAnalysis(snapshot)`。完成后先校验当前 `snapshotId`，再替换可查询的报告，并发布 `analysis/revisionChanged`，携带 `providerId`、`revision`、`snapshotId`、`activeFindings`、`waivedFindings` 和 `affectedUris`。执行失败或目标已切换时拒绝 Promise，避免发布过期报告。
 - 其他工具可调用 `chipinsight.open`、`chipinsight.showFile(path)`、`chipinsight.runAnalysis(providerId)`、`chipinsight.refresh` 和 `chipinsight.jumpToFinding(item)`。例如 `await ctx.command.executeCommand('chipinsight.showFile', path)`。可选联动应先通过 `ctx.command.listCommands()` 检查命令是否可用。
 
@@ -602,6 +607,21 @@ export interface AiHarnessService {
 ---
 
 ## 7. Cordis TypeScript 全局服务与事件声明合并总览（`@vplatform/contracts`）
+
+### 语言包与行内补全扩展
+
+语言插件可注入 `i18n`，调用 `ctx.i18n.registerMessages('zh-CN', { 'menu.file': '文件', 'vcs.history': '历史' })` 注册翻译，并用 `ctx.i18n.setLocale('zh-CN')` 切换。组件通过 `ctx.i18n.t('menu.file', 'File')` 读取文本，监听 `i18n/changed` 更新已挂载的控件。查找顺序为完整语言标签、基础语言、调用方提供的默认文案。第三个参数支持替换 `{count}` 等命名占位符。工作台当前只接入了部分文案。
+
+行内补全插件可注入 `editor`，使用 `ctx.editor.registerInlineCompletionProvider?.(async ({ uri, languageId, prefix, suffix }) => ...)` 返回待插入的字符串或 `undefined`。由 `ctx.editor.triggerInlineCompletion()` 请求当前窗格的补全。语言包和补全提供方都返回释放函数，卸载插件时也会清理。当前微端不加载 FIM 插件。
+
+插件可用 `ctx.editor.getActiveDocument?.()` 读取当前文档，并订阅 `editor/activeDocumentChanged` 跟踪切换和关闭。最后一个标签关闭时事件参数为 `undefined`。
+
+### SVN 版本和历史
+
+- `host/vcs.info` 可选 `local_versions: true` 让宿主返回工程目录的 `project_revision` 和可用的 `revision_range`。提供绝对路径 `local_file` 时，`revision` 和 `last_changed_rev` 属于该文件。工作台通过 `vcs/statusChanged.fileRevision` 发布当前文件的路径及两个修订号。
+- `host/vcs.log` 的 `active_file` 按文件所在工作副本解析并回传 `working_tree`、`path`。普通 `path` 可限定工程目录。`host/vcs.show` 可返回 `copy_sources`，按仓库路径索引来源路径及修订号。
+- `host/vcs.svnCompare` 可传 `file` 对象直接读取文件的两个端点。数字修订沿本地文件历史读取，`repositoryPath` 和 `copyFrom` 指定工程历史记录中的仓库路径。还可用 `BASE`、`HEAD`、`WORKING`、`EMPTY` 及左侧 `PREVIOUS`。仅工作文件端点可写。
+- `host/vcs.svnRoots` 有界扫描工作副本。`host/vcs.svnBrowse` 按无凭据 URL 查历史及只读文本。`host/vcs.diff` 的 `paths` 可导出指定文件补丁。宿主使用独立队列处理写操作、历史查询及本地状态读取，响应按 JSON-RPC 请求 ID 匹配。
 
 ### 工作台日志和通知
 

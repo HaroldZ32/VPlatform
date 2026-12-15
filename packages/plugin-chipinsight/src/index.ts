@@ -343,10 +343,15 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
   const renderReview = () => {
     if (!review || disposed) return;
     const snapshot = ctx.get('workspace')?.getActiveSnapshot();
+    const providers = ctx.diagnostics.listProviders();
+    const filter = store.getFilter();
+    const progress = providers.filter(p => !filter.providerIds?.length || filter.providerIds.includes(p.id))
+      .map(p => p.getProgress?.()).find(job => job && job.snapshotId === snapshot?.snapshotId);
     review({
       target: snapshot && [snapshot.targetName, snapshot.topModule].filter(Boolean).join(' · '),
-      providers: ctx.diagnostics.listProviders(), filter: store.getFilter(),
-      summary, selected, running: running?.providerId, notice: summaryError || runStatus,
+      providers, filter, summary, selected,
+      running: running?.providerId ?? (progress?.running ? 'background' : undefined),
+      notice: progress?.message || summaryError || runStatus,
       canWaive: Boolean(selected && canWaive(selected)),
       canInspect: Boolean(selected && canInspect(selected)),
     });
@@ -1394,6 +1399,13 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
         ctx.layout.openPanel(findingsPanel);
         void applyFilter(patch);
       },
+      settings: provider => {
+        void provider.openSettings?.().catch(error => {
+          runStatus = error instanceof Error ? error.message : String(error);
+          ctx.get('activity')?.failure('ChipInsight', 'Cannot open analysis settings', error);
+          renderReview();
+        });
+      },
       run: id => {
         void runAnalysis(id).catch(error => ctx.get('activity')?.failure('ChipInsight', 'Analysis failed', error));
       },
@@ -1470,6 +1482,7 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
     });
   });
 
+  ctx.on('analysis/progressChanged', renderReview);
   ctx.on('analysis/revisionChanged', (ev) => {
     observedRevisionEvents += 1;
     localRevision = Math.max(localRevision, ev.revision);

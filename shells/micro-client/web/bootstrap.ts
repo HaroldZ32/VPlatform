@@ -10,7 +10,6 @@ import type {
 import { InMemoryHostTransport, createWorkbenchKernel } from '@vplatform/kernel';
 import AiFixerPlugin from '@vplatform/plugin-ai-fixer';
 import ChipInsightPlugin from '@vplatform/plugin-chipinsight';
-import FimPlugin from '@vplatform/plugin-fim';
 import SchematicPlugin from '@vplatform/plugin-schematic';
 import SearchPlugin from '@vplatform/plugin-search';
 import TerminalPlugin from '@vplatform/plugin-terminal';
@@ -113,6 +112,7 @@ async function main(): Promise<void> {
     pluginAssetUrl: window.vplatformPluginAssetUrl,
   });
 
+  ctx.on('i18n/changed', locale => { document.documentElement.lang = locale; });
   installActivity(ctx);
   window.addEventListener('error', ev => {
     ctx.activity.failure('Renderer', 'Unhandled error', ev.error ?? ev.message);
@@ -136,7 +136,6 @@ async function main(): Promise<void> {
   await mount('SchematicPlugin', () => ctx.use(SchematicPlugin));
   await mount('WaveformPlugin', () => ctx.use(WaveformPlugin));
   await mount('AiFixerPlugin', () => ctx.use(AiFixerPlugin));
-  await mount('FimPlugin', () => ctx.use(FimPlugin));
 
   ctx.layout.openPanel({ ...LOG_PANEL, params: { inactive: true } });
 
@@ -156,7 +155,7 @@ async function main(): Promise<void> {
   let openMenuName: string | null = null;
   const closeMenus = (): void => {
     openMenuName = null;
-    document.querySelectorAll('.vp-dropdown-menu').forEach((el) => el.remove());
+    document.querySelectorAll('.vp-dropdown-menu:not(.vp-context-menu)').forEach((el) => el.remove());
     document.querySelectorAll('.vp-menu-trigger.vp-active').forEach((el) => el.classList.remove('vp-active'));
   };
 
@@ -314,7 +313,7 @@ async function main(): Promise<void> {
     }
   };
 
-  const openPathPromptModal = (title: string, placeholder: string, onSubmit: (val: string) => void): void => {
+  const openPathPromptModal = (title: string, placeholder: string, onSubmit: (val: string) => void, initial?: string): void => {
     if (!overlayBackdrop || !overlayDialog) return;
     overlayDialog.innerHTML = '';
     const hdr = document.createElement('div');
@@ -326,7 +325,7 @@ async function main(): Promise<void> {
     input.type = 'text';
     input.className = 'vp-modal-input';
     input.placeholder = placeholder;
-    input.value = ctx.workspace.getActiveSnapshot()?.rootDir ?? '';
+    input.value = initial ?? ctx.workspace.getActiveSnapshot()?.rootDir ?? '';
     const btns = document.createElement('div');
     btns.className = 'vp-modal-actions';
     const cancel = document.createElement('button');
@@ -430,6 +429,23 @@ async function main(): Promise<void> {
     }
     renderWelcomeState?.();
   }
+
+  const checkoutSvn = () => openPathPromptModal('SVN Checkout', 'Repository URL', url => {
+    const checkout = async (root: string) => {
+      try {
+        const params = { root, op: 'svn_checkout', target: url };
+        const result = await ctx.transport.request<typeof params, { requires_confirmation: boolean; prompt: string }>('host/vcs.write', params);
+        if (!result.requires_confirmation || !window.confirm([result.prompt, url, root].join('\n'))) return;
+        const response = await ctx.transport.request<Record<string, unknown>, {outcome: { success: boolean; stderr: string }}>(
+          'host/vcs.write', { ...params, confirmed: true });
+        if (!response.outcome.success) throw new Error(response.outcome.stderr);
+        await openWorkspacePath(root);
+      } catch (error) { showToast(String(error), 8000, 'error'); }
+    };
+    const pick = window.vplatformBridge?.openFolderDialog;
+    if (pick) void pick().then(dir => { if (dir) void checkout(dir); });
+    else openPathPromptModal('Checkout into an empty directory', 'Destination', dir => void checkout(dir), '');
+  }, '');
 
   const promptOpenFolder = async (): Promise<void> => {
     if (window.vplatformBridge?.openFolderDialog) {
@@ -799,6 +815,7 @@ async function main(): Promise<void> {
   };
 
   const resetDefaultLayout = (): void => {
+    for (const zone of ['left', 'bottom', 'right'] as const) ctx.layout.setZoneVisible(zone, true);
     focusOrOpenPanel('vp-vedit-editor');
     focusOrOpenPanel('vp-workspace-files');
     focusOrOpenPanel('vp-workspace-project');
@@ -918,10 +935,16 @@ async function main(): Promise<void> {
     if (menuName === 'File') {
       return [
         { label: 'Open Project File…', action: () => promptOpenFile(true) },
+        { label: 'SVN Checkout…', action: checkoutSvn },
         { label: 'Open Folder…', shortcut: 'Ctrl+Shift+O', action: () => promptOpenFolder() },
         { label: 'Open File…', shortcut: 'Ctrl+O', action: () => promptOpenFile() },
         { label: 'Import Filelist(s)…', shortcut: 'Ctrl+Shift+I', action: () => promptImportFilelists('project') },
         { label: 'Quick Open File…', shortcut: 'Ctrl+P', action: () => openQuickPicker('files') },
+        { label: 'Current File: Compare With SVN BASE', action: async () => { await ctx.command.executeCommand('vcs.activeBase'); } },
+        { label: 'Current File: SVN History', action: async () => {
+          focusOrOpenPanel('vp-vcs-panel');
+          await ctx.command.executeCommand('vcs.activeHistory');
+        } },
         { separator: true },
         {
           label: 'Save',
@@ -1028,6 +1051,13 @@ async function main(): Promise<void> {
 
     if (menuName === 'View') {
       return [
+        ...[
+          ['Split Right', 'Ctrl+Alt+H', 'splitRight'], ['Split Down', 'Ctrl+Shift+V', 'splitDown'],
+          ['Next Editor Group', 'F6', 'nextGroup'], ['Single Editor Group', '', 'singleGroup'],
+        ].map(([label, shortcut, command]) => ({ label: label!, shortcut, action: () => {
+          focusOrOpenPanel('vp-vedit-editor');
+          void ctx.command.executeCommand('editor.' + command);
+        } })),
         { label: 'Notifications', action: () => { document.getElementById('vp-bell')?.click(); } },
         ...KNOWN_PANELS.map((p) => ({
           label: `${p.title} (${p.location ?? 'center'})`,
@@ -1070,7 +1100,6 @@ async function main(): Promise<void> {
             !c.id.startsWith('terminal.') &&
             !c.id.startsWith('schematic.') &&
             !c.id.startsWith('waveform.') &&
-            !c.id.startsWith('fim.') &&
             !c.id.startsWith('ai.'),
         );
       return [
@@ -1148,7 +1177,9 @@ async function main(): Promise<void> {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'vp-menu-trigger';
-      btn.textContent = name;
+      const translate = () => { btn.textContent = ctx.i18n.t('menu.' + name.toLowerCase(), name); };
+      translate();
+      ctx.on('i18n/changed', translate);
       btn.addEventListener('click', (ev) => {
         ev.stopPropagation();
         if (openMenuName === name) {
@@ -1161,6 +1192,30 @@ async function main(): Promise<void> {
         showDropdownMenu(btn, getMenuItems(name));
       });
       menubarEl.append(btn);
+    }
+    for (const [zone, rect] of [['left', 'M4 4h4v12H4z'], ['bottom', 'M4 12h12v4H4z'], ['right', 'M12 4h4v12h-4z']] as const) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'vp-tool-btn vp-tool-btn-icon vp-layout-toggle';
+      button.innerHTML = `<svg width="18" height="18" viewBox="0 0 20 20" aria-hidden="true">
+        <rect x="2" y="2" width="16" height="16" rx="2" stroke="currentColor" fill="none"/>
+        <path d="${rect}" fill="currentColor"/></svg>`;
+      const sync = () => {
+        const visible = ctx.layout.isZoneVisible(zone);
+        const action = visible ? 'Hide' : 'Show';
+        button.title = ctx.i18n.t(`layout.${action.toLowerCase()}.${zone}`, `${action} ${zone} panel`);
+        button.setAttribute('aria-label', button.title);
+        button.setAttribute('aria-pressed', String(visible));
+      };
+      sync();
+      ctx.on('layout/visibilityChanged', sync);
+      ctx.on('i18n/changed', sync);
+      button.onclick = () => {
+        if (!ctx.layout.listPanels().some(panel => panel.location === zone)) {
+          focusOrOpenPanel({ left: 'vp-workspace-files', bottom: 'vp-chipinsight-findings', right: 'vp-chipinsight-review' }[zone]);
+        } else ctx.layout.setZoneVisible(zone, !ctx.layout.isZoneVisible(zone));
+      };
+      menubarEl.append(button);
     }
   }
 
@@ -1306,7 +1361,8 @@ async function main(): Promise<void> {
     helpBtn.innerHTML = ICONS.help;
     helpBtn.addEventListener('click', openHelpModal);
 
-    rightGroup.append(targetSelectEl, fontDown, fontUp, themeWrap, helpBtn);
+    rightGroup.append(targetSelectEl, fontDown, fontUp, themeWrap);
+    rightGroup.append(helpBtn);
     toolbarEl.append(leftGroup, centerGroup, rightGroup);
   }
 
@@ -1500,8 +1556,11 @@ async function main(): Promise<void> {
     const loc = ev.branch ? ` ${ev.branch}` : '';
     const rev = ev.revision ? ` @ ${ev.revision}` : '';
     const ch = ev.changeCount > 0 ? ` (${ev.changeCount})` : '';
-    vcsStatusEl.textContent = `${tag}:${loc}${rev}${ch}`;
+    const file = ev.fileRevision;
+    const versions = file ? ` · BASE ${file.base} · Changed ${file.changed}` : '';
+    vcsStatusEl.textContent = `${tag}:${loc}${rev}${ch}${versions}`;
     vcsStatusEl.title = `${tag} working tree: ${ev.workingTree ?? ''} (${ev.changeCount} change(s), ${ev.conflictCount} conflict(s))`;
+    if (file) vcsStatusEl.title += '\n' + file.path + versions;
   });
 
   // Global IDE keyboard shortcuts (matching VEdit USER_GUIDE.md).
@@ -1519,6 +1578,16 @@ async function main(): Promise<void> {
         overlayDialog.querySelector('form')?.requestSubmit();
       }
       return;
+    }
+    if ((ev.target instanceof Element && ev.target.closest('.vp-editor-group')) || ev.key === 'F6') {
+      const key = ev.key.toLowerCase();
+      const pane = ev.key === 'F6' ? 'nextGroup' : mod && ev.altKey && key === 'h' ? 'splitRight'
+        : mod && ev.shiftKey && key === 'v' ? 'splitDown' : mod && !ev.shiftKey && key === 'w' ? 'close' : '';
+      if (pane) {
+        ev.preventDefault();
+        void ctx.command.executeCommand('editor.' + pane);
+        return;
+      }
     }
     if (ev.key === 'F1') {
       ev.preventDefault();

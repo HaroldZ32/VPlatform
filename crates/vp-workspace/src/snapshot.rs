@@ -550,23 +550,59 @@ impl WorkspaceSession {
         self.open_result()
     }
 
-    /// Save a complete project edit in one write, then activate the edited target.
-    pub fn save_project(
-        &mut self,
-        mut edit: ProjectSettings,
-    ) -> Result<WorkspaceOpenResult, String> {
+    fn check_project_edit(&self, snapshot_id: &str) -> Result<(), String> {
         let root = &self.loaded.root_dir;
         let path = root
             .join(PROJECT_CONFIG_FILE)
             .to_string_lossy()
             .into_owned();
-        if edit.snapshot_id != self.active_snapshot.snapshot_id
+        if snapshot_id != self.active_snapshot.snapshot_id
             || self.config_reload_rejected()
             || self.watched_fingerprints.get(&path)
                 != Some(&fingerprint_asset(&path, WatchedAssetKind::Config))
         {
             return Err("Project changed. Reload before saving settings.".into());
         }
+        Ok(())
+    }
+
+    /// Project-wide overrides leave automatic and nested filelists untouched.
+    pub fn set_project_file(
+        &mut self,
+        snapshot_id: &str,
+        source: &str,
+        included: bool,
+    ) -> Result<WorkspaceOpenResult, String> {
+        self.check_project_edit(snapshot_id)?;
+        let root = &self.loaded.root_dir;
+        let file = resolve_against(root, source);
+        if !file.starts_with(root) || !file.is_file() || source.chars().any(char::is_control) {
+            return Err("Choose a file inside the workspace".into());
+        }
+        let path = display_or_relative_path(root, &file);
+        let project = &self.loaded.config.project;
+        let mut sources = project.source_files.clone();
+        let mut excluded = project.excluded_files.clone();
+        sources.retain(|p| resolve_against(root, p) != file);
+        excluded.retain(|p| resolve_against(root, p) != file);
+        if included {
+            sources.push(path);
+        } else {
+            excluded.push(path);
+        }
+        crate::config::persist_project_sources(root, &sources, &excluded)?;
+        self.loaded = load_workspace_config(&self.start_dir, &self.env);
+        self.rebuild_snapshot();
+        Ok(self.open_result())
+    }
+
+    /// Save a complete project edit in one write, then activate the edited target.
+    pub fn save_project(
+        &mut self,
+        mut edit: ProjectSettings,
+    ) -> Result<WorkspaceOpenResult, String> {
+        self.check_project_edit(&edit.snapshot_id)?;
+        let root = &self.loaded.root_dir;
         if edit.target_name != self.active_target
             && self.loaded.config.targets.contains_key(&edit.target_name)
         {
@@ -1190,7 +1226,17 @@ fn build_target_snapshot_with_refs(
     let mut tree = WorkspaceTree::new(canon_root.clone());
     let mut source_files = Vec::with_capacity(parsed.source_files.len());
     let mut external_files = Vec::new();
-    for src in parsed.source_files {
+    let excluded: BTreeSet<_> = proj
+        .excluded_files
+        .iter()
+        .map(|p| resolve_against(root, p))
+        .collect();
+    let mut known = BTreeSet::new();
+    let explicit = proj.source_files.iter().map(|p| resolve_against(root, p));
+    for src in parsed.source_files.into_iter().chain(explicit) {
+        if excluded.contains(&src) || !known.insert(src.clone()) {
+            continue;
+        }
         let s = src.to_string_lossy().into_owned();
         let probe = std::fs::canonicalize(&src).unwrap_or_else(|_| normalize_path(&src));
         if !probe.starts_with(&canon_root) {
@@ -1288,6 +1334,7 @@ fn build_target_snapshot_with_refs(
         library_source_files: parsed
             .library_source_files
             .into_iter()
+            .filter(|p| !excluded.contains(p))
             .map(|path| path.to_string_lossy().into_owned())
             .collect(),
         defines,
@@ -1718,6 +1765,34 @@ mod tests {
     use std::collections::BTreeMap;
     use std::fs;
     use tempfile::TempDir;
+
+    #[test]
+    fn project_sources_survive_reload_without_changing_filelists() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::write(root.join("design.f"), "top.sv\n").unwrap();
+        fs::write(root.join("top.sv"), "module top; endmodule").unwrap();
+        fs::write(root.join("other.sv"), "module other; endmodule").unwrap();
+        let env = Env::from_pairs([("HOME", root.to_str().unwrap())]);
+        let mut session = WorkspaceSession::open(root, None, BTreeMap::new(), env.clone());
+        let id = session.active_snapshot().snapshot_id.clone();
+        let added = session.set_project_file(&id, "other.sv", true).unwrap();
+        assert_eq!(added.snapshot.source_files.len(), 2);
+        assert!(session.set_project_file(&id, "top.sv", false).is_err());
+        session
+            .set_project_file(&added.snapshot.snapshot_id, "top.sv", false)
+            .unwrap();
+        let reopened = WorkspaceSession::open(root, None, BTreeMap::new(), env);
+        assert_eq!(
+            reopened.active_snapshot().source_files,
+            [root.join("other.sv").to_string_lossy()]
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("design.f")).unwrap(),
+            "top.sv\n"
+        );
+        assert!(root.join("top.sv").is_file());
+    }
 
     #[test]
     fn saving_top_preserves_discovered_filelist_entry_points_and_nested_paths() {

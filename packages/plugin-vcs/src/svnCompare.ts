@@ -21,6 +21,7 @@ export interface SvnComparisonResult {
 
 export interface SvnComparisonQuery {
   readonly root: string;
+  readonly file?: { repositoryPath?: string; copyFrom?: string };
   readonly from?: string;
   readonly to?: string;
   readonly path?: string;

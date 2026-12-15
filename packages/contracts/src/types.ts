@@ -69,7 +69,8 @@ export interface DaemonHandle {
   readonly generation?: number;
   /** Identifies the host session that assigned this process generation. */
   readonly hostSession?: string;
-  request<TParams, TResult>(method: string, params: TParams): Promise<TResult>;
+  /** Optional per-request reply deadline. Zero waits until the reply or session shutdown. */
+  request<TParams, TResult>(method: string, params: TParams, options?: { timeoutMs: number }): Promise<TResult>;
   notify<TParams>(method: string, params: TParams): void;
   onNotification<TParams>(method: string, handler: (params: TParams) => void): Dispose;
   stop(): Promise<void>;
@@ -125,6 +126,12 @@ export interface ProjectUi {
   readonly theme: string;
   readonly fontSize: number;
   readonly vncCrisp: boolean;
+}
+
+export interface ProjectFileEdit {
+  readonly snapshotId: string;
+  readonly sourcePath: string;
+  readonly included: boolean;
 }
 
 export interface ProjectSettings {
@@ -301,7 +308,7 @@ export interface WorkspaceService {
     rootDir: string,
     options?: { targetName?: string; variables?: Record<string, string> },
   ): Promise<WorkspaceOpenResult>;
-  saveProject?(settings: ProjectSettings): Promise<WorkspaceOpenResult>;
+  saveProject?(settings: ProjectSettings | ProjectFileEdit): Promise<WorkspaceOpenResult>;
   switchTarget(targetName: string): Promise<TargetSnapshot>;
   reload(): Promise<TargetSnapshot>;
   updateVariables(vars: Record<string, string>): Promise<TargetSnapshot>;
@@ -498,7 +505,13 @@ export interface EditorDocumentState extends EditorDocumentRevision {
   readonly activeRange?: LspRange0Based;
 }
 
+export type InlineCompletionProvider = (request: {
+  uri: string; languageId: string; prefix: string; suffix: string;
+}) => Promise<string | undefined>;
+
 export interface EditorService {
+  registerInlineCompletionProvider?(provider: InlineCompletionProvider): Dispose;
+  getActiveDocument?(): EditorDocumentState | undefined;
   openFile(filePath: string, opts?: { focus?: boolean }): Promise<EditorDocumentState>;
   openSpan(
     span: SourceSpan1Based | LspRange0Based,
@@ -574,6 +587,8 @@ export interface DiagnosticProvider {
   /** Re-analyze the active target and publish analysis/revisionChanged when results are ready.
    * Report-only providers can omit this operation. Reject on failure or a stale snapshot. */
   runAnalysis?(snapshot: TargetSnapshot): Promise<void>;
+  openSettings?(): Promise<void>;
+  getProgress?(): { snapshotId: string; running: boolean; message: string } | undefined;
   getDiagnostics(
     query: DiagnosticPageQuery,
   ): Promise<{ total: number; revision: number; items: EvaluatedDiagnostic[] }>;
@@ -863,6 +878,7 @@ export interface VcsStatusSummaryEvent {
   readonly workingTree: string | null;
   readonly branch: string | null;
   readonly revision?: string | null;
+  readonly fileRevision?: { path: string; base: string; changed: string };
   readonly changeCount: number;
   readonly conflictCount: number;
   readonly changedPaths?: ReadonlyMap<string, string> | Record<string, string>;
@@ -876,7 +892,18 @@ export interface PanelSpec {
   readonly params?: Record<string, unknown>;
 }
 
+export interface LocalizationService {
+  readonly locale: string;
+  setLocale(locale: string): void;
+  registerMessages(locale: string, messages: Readonly<Record<string, string>>): Dispose;
+  t(key: string, fallback: string, args?: Readonly<Record<string, string | number>>): string;
+}
+
+export type SidebarLocation = 'left' | 'right' | 'bottom';
+
 export interface LayoutService {
+  setZoneVisible(zone: SidebarLocation, visible: boolean): void;
+  isZoneVisible(zone: SidebarLocation): boolean;
   registerPanelComponent(
     component: string,
     factory: (container: HTMLElement, params?: Record<string, unknown>) => Dispose | void,

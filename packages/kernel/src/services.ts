@@ -27,6 +27,8 @@ import type {
   PatchSandboxVerifier,
   PatchVerificationBadge,
   ProjectSettings,
+  ProjectFileEdit,
+  LocalizationService,
   RootCauseCluster,
   SchematicChangeReason,
   SchematicDataProvider,
@@ -79,6 +81,42 @@ function trackEffect(ctx: Context, cleanup: () => void): Dispose {
     runOnce();
     cancelEffect();
   };
+}
+
+export class LocalizationKernelService extends Service implements LocalizationService {
+  private current = 'en';
+  private readonly bundles = new Set<{ locale: string; messages: Readonly<Record<string, string>> }>();
+
+  constructor(ctx: Context) { super(ctx, 'i18n'); }
+
+  get locale() { return this.current; }
+
+  setLocale(locale: string) {
+    const next = Intl.getCanonicalLocales(locale)[0] ?? 'en';
+    if (this.current === next) return;
+    this.current = next;
+    this.ctx[Context.root].emit('i18n/changed', next);
+  }
+
+  registerMessages(locale: string, messages: Readonly<Record<string, string>>) {
+    const entry = { locale: Intl.getCanonicalLocales(locale)[0] ?? 'en', messages };
+    this.bundles.add(entry);
+    this.ctx[Context.root].emit('i18n/changed', this.current);
+    return trackEffect(this.ctx, () => {
+      this.bundles.delete(entry);
+      this.ctx[Context.root].emit('i18n/changed', this.current);
+    });
+  }
+
+  t(key: string, fallback: string, args: Readonly<Record<string, string | number>> = {}) {
+    let text = fallback;
+    for (const locale of new Set([this.current.split('-')[0], this.current])) {
+      for (const entry of this.bundles) {
+        if (entry.locale === locale && Object.hasOwn(entry.messages, key)) text = entry.messages[key]!;
+      }
+    }
+    return text.replace(/\{(\w+)\}/g, (raw, name) => Object.hasOwn(args, name) ? String(args[name]) : raw);
+  }
 }
 
 // ---------------- Contract 0: Transport & Daemon ----------------
@@ -204,9 +242,14 @@ export class DaemonClientService extends Service implements DaemonSupervisorServ
       socketPath: started.socket_path,
       generation: instance.generation,
       hostSession: instance.host_session,
-      request: async <TParams, TResult>(method: string, params: TParams): Promise<TResult> => {
+      request: async <TParams, TResult>(method: string, params: TParams, options?: { timeoutMs: number }): Promise<TResult> => {
         checkCurrent();
-        const result = await transport.request<unknown, TResult>('host/daemon.request', { ...instance, method, params });
+        if (options && (!Number.isSafeInteger(options.timeoutMs) || options.timeoutMs < 0)) {
+          throw new Error('timeoutMs must be a non-negative integer');
+        }
+        const result = await transport.request<unknown, TResult>('host/daemon.request', {
+          ...instance, method, params, ...(options ? { timeout_ms: options.timeoutMs } : {}),
+        });
         checkCurrent();
         return result;
       },
@@ -345,10 +388,10 @@ export class WorkspaceClientService extends Service implements WorkspaceService 
     });
   }
 
-  async saveProject(settings: ProjectSettings): Promise<WorkspaceOpenResult> {
+  async saveProject(settings: ProjectSettings | ProjectFileEdit): Promise<WorkspaceOpenResult> {
     const transport = this.getTransport();
     if (!transport) throw new Error('HostTransport unavailable when saving project');
-    const res = await this.writeProject(true, () => transport.request<ProjectSettings, WorkspaceOpenResult>(
+    const res = await this.writeProject(true, () => transport.request<ProjectSettings | ProjectFileEdit, WorkspaceOpenResult>(
       'host/workspace.saveProject', settings,
     ));
     this.targets = res.targets;

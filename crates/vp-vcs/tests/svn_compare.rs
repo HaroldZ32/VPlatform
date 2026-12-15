@@ -189,3 +189,197 @@ fn actual_svn_content_added_deleted_conflict_and_history() {
     checked(&wc, "svn", &["resolve", "--accept", "working", file]);
     assert!(working().base.is_none());
 }
+
+#[test]
+fn local_project_file_revisions_and_copy_history() {
+    use vp_vcs::svn_compare::{FileHistory, compare_options};
+    if ["svn", "svnadmin"]
+        .iter()
+        .any(|cmd| Command::new(cmd).arg("--version").output().is_err())
+    {
+        return;
+    }
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let wc = root.join("wc");
+    checked(root, "svnadmin", &["create", "repo"]);
+    checked(
+        root,
+        "svn",
+        &["checkout", &format!("file://{}/repo", root.display()), "wc"],
+    );
+    let file = "old name.sv";
+    fs::write(wc.join(file), "first").unwrap();
+    checked(&wc, "svn", &["add", file]);
+    checked(&wc, "svn", &["commit", "-m", "first"]);
+    fs::write(wc.join("other"), "other").unwrap();
+    checked(&wc, "svn", &["add", "other"]);
+    checked(&wc, "svn", &["commit", "-m", "added other"]);
+    let has_version = Command::new("svnversion").arg("--version").output().is_ok();
+    if has_version {
+        assert_eq!(
+            vp_vcs::svn_range(&wc, &SystemRunner).as_deref(),
+            Some("r0–r2")
+        );
+    }
+    checked(&wc, "svn", &["update"]);
+    let info = vp_vcs::svn_local_info(&wc.join(file), true, &SystemRunner).unwrap();
+    assert_eq!(info.revision.as_deref(), Some("r2"));
+    assert_eq!(info.last_changed_rev.as_deref(), Some("r1"));
+    if has_version {
+        assert_eq!(vp_vcs::svn_range(&wc, &SystemRunner).as_deref(), Some("r2"));
+    }
+    fs::write(wc.join(file), "third").unwrap();
+    checked(&wc, "svn", &["commit", "-m", "third"]);
+    let compare = |path, from, to, options| {
+        compare_options(
+            &wc,
+            Some(path),
+            Some(from),
+            Some(to),
+            Some(&options),
+            &SystemRunner,
+        )
+        .unwrap()
+        .comparison
+        .unwrap()
+    };
+    let sparse = compare(file, "PREVIOUS", "r3", FileHistory::default());
+    assert_eq!(sparse.left.title, "r1");
+    assert_eq!(sparse.right.text, "third");
+    let equal = compare(file, "1", "2", FileHistory::default());
+    assert_eq!(equal.left.text, equal.right.text);
+    fs::write(wc.join(file), "pending").unwrap();
+    checked(&wc, "svn", &["changelist", "review", file]);
+    let status = vp_vcs::status_with(&wc, &SystemRunner);
+    assert_eq!(status.changes.len(), 1);
+    assert_eq!(status.changes[0].changelist.as_deref(), Some("review"));
+    assert!(
+        vp_vcs::svn::patch(&wc, &[file.to_string()], &SystemRunner)
+            .unwrap()
+            .contains("+pending")
+    );
+    checked(&wc, "svn", &["changelist", "--remove", file]);
+    let local = compare(file, "BASE", "WORKING", FileHistory::default());
+    assert_eq!(local.left.text, "third");
+    assert_eq!(local.right.text, "pending");
+    assert_eq!(local.path, Some(wc.join(file)));
+    let copy = "copy.sv";
+    checked(&wc, "svn", &["copy", file, copy]);
+    checked(&wc, "svn", &["commit", "-m", "copied", copy]);
+    let detail = vp_vcs::commit_detail_options(&wc, "4", &SystemRunner, false);
+    let (source, rev) = &detail.copy_sources["/copy.sv"];
+    assert_eq!(source, "/old name.sv");
+    let history = compare(
+        copy,
+        rev,
+        "4",
+        FileHistory {
+            repository_path: Some("/copy.sv".into()),
+            copy_from: Some(source.clone()),
+        },
+    );
+    assert_eq!(history.left.text, "third");
+    assert_eq!(history.right.text, "pending");
+    assert!(history.path.is_none());
+    assert_eq!(
+        compare(copy, "r1", "HEAD", FileHistory::default())
+            .left
+            .text,
+        "first"
+    );
+}
+
+#[test]
+fn repository_targets_and_local_versions_use_narrow_commands() {
+    use vp_vcs::runner::ensure_read_only;
+    use vp_vcs::write::{WriteOp, WriteRequest};
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join(".svn")).unwrap();
+    for bad in [
+        "file:///a?b",
+        "https://name:password@example.com/repo",
+        "ssh://unknown",
+        "--bad",
+    ] {
+        assert!(vp_vcs::svn::validate_url(bad).is_err());
+    }
+    assert!(ensure_read_only("svnversion", &["-n".into(), ".".into()]).is_ok());
+    assert!(ensure_read_only("svnversion", &["-n".into(), "..".into()]).is_err());
+    for op in [WriteOp::SvnSwitch, WriteOp::SvnMerge, WriteOp::SvnBranch] {
+        let mut request = WriteRequest::new(root.to_owned(), op);
+        request.target = Some("^/branches/test".into());
+        request.name = Some("https://example.org/trunk".into());
+        request.message = Some("test".into());
+        assert!(request.invocation().is_err());
+        request.confirmed = true;
+        assert!(request.invocation().is_ok());
+        for invalid in ["^/../trunk", "--config-dir", "file:///other"] {
+            request.target = Some(invalid.into());
+            assert!(request.invocation().is_err());
+        }
+    }
+}
+
+#[test]
+fn svn_directory_properties_commit_without_unselected_children() {
+    use vp_vcs::write::{SystemWriteRunner, WriteOp, WriteRequest};
+    use vp_vcs::{run_write_with, status};
+
+    if ["svn", "svnadmin"]
+        .iter()
+        .any(|cmd| Command::new(cmd).arg("--version").output().is_err())
+    {
+        eprintln!("svn and svnadmin are required for real SVN tests");
+        return;
+    }
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let wc = root.join("wc");
+    checked(root, "svnadmin", &["create", "repo"]);
+    checked(
+        root,
+        "svn",
+        &["checkout", &format!("file://{}/repo", root.display()), "wc"],
+    );
+    fs::create_dir(wc.join("rtl")).unwrap();
+    fs::write(wc.join("rtl/top.sv"), "initial").unwrap();
+    checked(&wc, "svn", &["add", "rtl"]);
+    checked(&wc, "svn", &["commit", "-m", "initial"]);
+    checked(&wc, "svn", &["update"]);
+
+    let ignore = |file: &str| {
+        fs::write(wc.join(file), "generated").unwrap();
+        let mut req = WriteRequest::new(&wc, WriteOp::SvnIgnore);
+        req.paths = vec![file.into()];
+        req.message =
+            Some(vp_vcs::svn::ignore_property(&wc, &req.paths, None, &SystemRunner).unwrap());
+        let result = run_write_with(&req, &SystemWriteRunner).unwrap();
+        assert!(result.success, "{}", result.stderr);
+    };
+    ignore("build.log");
+    let root_only = status(&wc);
+    assert_eq!(root_only.changes.len(), 1);
+    assert_eq!(root_only.changes[0].path, ".");
+
+    fs::create_dir(wc.join("untracked")).unwrap();
+    fs::write(wc.join("rtl/top.sv"), "pending").unwrap();
+    ignore("rtl/sim.log");
+    let mut commit = WriteRequest::new(&wc, WriteOp::SvnCommit);
+    commit.message = Some("ignore generated logs".into());
+    for dir in [".", "rtl"] {
+        let st = status(&wc);
+        assert!(st.changes.iter().any(|c| c.path == dir && c.is_directory));
+        let patch = vp_vcs::svn::patch(&wc, &[dir.into()], &SystemRunner).unwrap();
+        assert!(patch.contains("svn:ignore"));
+        assert!(!patch.contains("pending"));
+        commit.paths = vec![dir.into()];
+        let result = run_write_with(&commit, &SystemWriteRunner).unwrap();
+        assert!(result.success, "{}", result.stderr);
+        assert!(!status(&wc).changes.iter().any(|c| c.path == dir));
+    }
+    let remaining = status(&wc).changes;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].path, "rtl/top.sv");
+}

@@ -1,3 +1,6 @@
+import { BUILD, LINT, POLICY, RELOAD, STATUS, runJob, type FindingCounts } from './analysis.js';
+import { runtime, type PolicyResponse, type Runtime } from './policy.js';
+import { openPolicyDialog } from './settings.js';
 import { Context } from 'cordis';
 import { readModuleTree, traceDependencies } from './hierarchy.js';
 import type {
@@ -64,6 +67,9 @@ export interface VeriCorePluginConfig {
   readonly daemonId?: string;
   /** Optional large-file didChange debounce override in ms (defaults to 50ms). */
   readonly largeFileDebounceMs?: number;
+  /** Optional initial response budget. Analysis continues in the background. */
+  readonly waitMs?: number;
+  readonly pollIntervalMs?: number;
 }
 
 export interface VeriCoreRunFormalOptions {
@@ -75,7 +81,7 @@ export interface VeriCoreRunFormalOptions {
   readonly artifactDir?: string;
   readonly refuteCombLoops?: boolean;
   readonly autoOpenWaveform?: boolean;
-  /** Optional polling interval in ms when awaiting async formal jobs (defaults to 250ms). */
+  /** Optional polling interval in ms when awaiting async formal jobs (defaults to the workspace polling interval). */
   readonly pollIntervalMs?: number;
 }
 
@@ -122,6 +128,32 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
   let deadGeneration = 0;
   let launchRequested = false;
   let disposed = false;
+  let progress: {snapshotId: string; running: boolean; message: string} | undefined;
+  let policy: PolicyResponse | undefined;
+  let configureError: string | undefined;
+  let failedSnapshotId: string | undefined;
+  let dialog: HTMLDialogElement | undefined;
+  const setProgress = (snapshot: TargetSnapshot, message = '', running = false) => {
+    if (disposed || snapshot.snapshotId !== ctx.workspace.getActiveSnapshot()?.snapshotId) return;
+    progress = message ? { snapshotId: snapshot.snapshotId, running, message } : undefined;
+    ctx[Context.root].emit('analysis/progressChanged', PROVIDER_ID);
+  };
+  const readPolicy = async (d: DaemonHandle) => {
+    if (!extensions.has(POLICY)) return undefined;
+    const result = await d.request<{}, PolicyResponse>(POLICY, {});
+    if (d !== ownedHandle || disposed) throw new Error('Analysis daemon session changed');
+    return policy = result;
+  };
+  const runFull = async (d: DaemonHandle, snapshot: TargetSnapshot, method: string, params = {}) => {
+    const current = () => !disposed && ownedHandle === d && (d.generation === undefined || d.generation > deadGeneration);
+    const wait = extensions.has(STATUS) ? config.waitMs ?? policy?.policy?.analysis?.rpc_wait_ms ?? 0 : undefined;
+    const poll = config.pollIntervalMs ?? runtime(snapshot.rootDir).pollMs;
+    try {
+      return await runJob(d, method, params, wait, Math.max(10, poll), current, text => setProgress(snapshot, text, true));
+    } finally {
+      if (current()) setProgress(snapshot);
+    }
+  };
 
   const getSpanPathCtx = (): SpanFileResolutionContext | undefined => {
     const snap = ctx.workspace.getActiveSnapshot();
@@ -151,8 +183,11 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
     daemonDiagUnsub?.();
     daemonDiagUnsub = undefined;
     handle = undefined;
-    configuredSnapshotId = undefined;
+    configuredSnapshotId = failedSnapshotId = undefined;
     extensions.clear();
+    policy = progress = undefined;
+    dialog?.close();
+    if (!disposed) ctx[Context.root].emit('analysis/progressChanged', PROVIDER_ID);
     clearAnalysisCaches();
   };
 
@@ -237,13 +272,8 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
       if (!isCurrent() || isDead()) return undefined;
       started.notify('initialized', {});
       const snapshot = ctx.workspace.getActiveSnapshot();
-      const configured = snapshot ? await configureWorkspace(started, snapshot) : false;
-      if (!isCurrent() || isDead()) return undefined;
-
-      const exts = initRes?.capabilities?.experimental?.vericoreExtensions ?? [];
-      extensions = new Set(exts);
+      extensions = new Set(initRes?.capabilities?.experimental?.vericoreExtensions ?? []);
       documentHighlights = Boolean(initRes.capabilities?.documentHighlightProvider);
-
       daemonDiagUnsub = started.onNotification<unknown>(
         'textDocument/publishDiagnostics',
         (params) => {
@@ -255,12 +285,14 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
         },
       );
 
+      const configured = snapshot ? await configureWorkspace(started, snapshot) : false;
+      if (!isCurrent() || isDead()) return undefined;
       handle = started;
       if (configured && snapshot) {
         configuredSnapshotId = snapshot.snapshotId;
         if (ctx.workspace.getActiveSnapshot()?.snapshotId === snapshot.snapshotId) {
           lastSnapshotId = snapshot.snapshotId;
-          void emitRevisionChanged(snapshot.sourceFiles.map((file) => `file://${file}`));
+          void emitRevisionChanged(snapshot.sourceFiles.map((file) => `file://${file}`), configured);
         }
       }
       return started;
@@ -388,7 +420,6 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
     cachedClusterRev = targetRevision ?? lastRevision;
   };
 
-  type FindingCounts = { active_findings?: number; waived_findings?: number };
   const emitRevisionChanged = async (affectedUris: string[] = [], counts?: FindingCounts): Promise<void> => {
     const current = handle;
     if (disposed || !current) return;
@@ -412,12 +443,20 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
     }
   };
 
-  const configureWorkspace = async (d: DaemonHandle, snapshot: TargetSnapshot): Promise<boolean> => {
+  const configureWorkspace = async (d: DaemonHandle, snapshot: TargetSnapshot): Promise<FindingCounts | undefined> => {
     try {
-      const configureParams = buildConfigureParams(snapshot);
-      await d.request('vericore/workspace/configure', configureParams);
+      configuredSnapshotId = failedSnapshotId = configureError = undefined;
+      policy = undefined;
+      const configureParams = {
+        ...buildConfigureParams(snapshot),
+        ...(extensions.has(POLICY) ? { policy_path: snapshot.policyPaths[0] ?? null } : {}),
+        jobs: runtime(snapshot.rootDir).jobs,
+      };
+      setProgress(snapshot, 'Configuring workspace…', true);
+      await d.request('vericore/workspace/configure', configureParams, { timeoutMs: 0 });
+      await readPolicy(d);
       try {
-        await d.request('vericore/workspace/buildIndex', {});
+        return await runFull(d, snapshot, BUILD);
       } catch (buildErr) {
         const fallbackCache = isReadOnlyCacheError(buildErr)
           ? computeFallbackCacheDir(snapshot.rootDir, d.socketPath)
@@ -428,27 +467,34 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
         await d.request('vericore/workspace/configure', {
           ...configureParams,
           cache_dir: fallbackCache,
-        });
-        await d.request('vericore/workspace/buildIndex', {});
+        }, { timeoutMs: 0 });
+        return await runFull(d, snapshot, BUILD);
       }
-      return true;
-    } catch {
-      return false;
+    } catch (error) {
+      if (d === ownedHandle && !disposed) {
+        failedSnapshotId = snapshot.snapshotId;
+        configureError = error instanceof Error ? error.message : String(error);
+        setProgress(snapshot, configureError);
+      }
+      return undefined;
     }
   };
 
   const syncWorkspaceSnapshot = (snapshot: TargetSnapshot): Promise<void> => {
     lastSnapshotId = snapshot.snapshotId;
+    if (progress?.snapshotId !== lastSnapshotId) progress = undefined;
+    dialog?.close();
     clearAnalysisCaches();
     const revision = transportRevision;
     snapshotSync = snapshotSync.then(async () => {
       if (disposed || revision !== transportRevision || lastSnapshotId !== snapshot.snapshotId) return;
       const d = await ensureDaemon();
       if (!d || disposed || handle !== d || lastSnapshotId !== snapshot.snapshotId || configuredSnapshotId === snapshot.snapshotId) return;
+      if (failedSnapshotId === snapshot.snapshotId) return; // Retry on an explicit run, not during startup.
       const configured = await configureWorkspace(d, snapshot);
       if (!configured || disposed || handle !== d || lastSnapshotId !== snapshot.snapshotId) return;
       configuredSnapshotId = snapshot.snapshotId;
-      await emitRevisionChanged(snapshot.sourceFiles.map((file) => `file://${file}`));
+      await emitRevisionChanged(snapshot.sourceFiles.map((file) => `file://${file}`), configured);
     });
     return snapshotSync;
   };
@@ -503,7 +549,7 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
         note: tool.note,
       },
     ];
-    if (handle && extensions.has('vericore/workspace/toolchainStatus')) {
+    if (handle && !progress?.running && extensions.has('vericore/workspace/toolchainStatus')) {
       try {
         const extra = await handle.request<
           Record<string, never>,
@@ -543,7 +589,7 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
     triggerCharacters: ['.', ':'],
     request: async <TParams, TResult>(method: string, params: TParams): Promise<TResult> => {
       const d = await ensureDaemon();
-      if (!d || (method === 'textDocument/documentHighlight' && !documentHighlights)) {
+      if (progress?.running || !d || (method === 'textDocument/documentHighlight' && !documentHighlights)) {
         return undefined as TResult;
       }
       return d.request<TParams, TResult>(method, params);
@@ -578,7 +624,7 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
     if (!d || d !== handle || disposed) return undefined;
     const snapshot = ctx.workspace.getActiveSnapshot();
     if (snapshot && snapshot.snapshotId !== configuredSnapshotId) {
-      throw new Error('Workspace index unavailable for this target. Check the top module and filelists.');
+      throw new Error(configureError || 'Workspace index unavailable for this target. Check the top module and filelists.');
     }
     return d;
   };
@@ -600,7 +646,7 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
       return trace;
     },
     resolveSymbol: async (query) => {
-      const d = await ensureDaemon();
+      const d = await indexedDaemon();
       if (!d || !query.hierPath) return [];
       const res = await d.request<
         { hier_path: string },
@@ -615,10 +661,99 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
     },
   });
 
+  const policyPath = (snapshot: TargetSnapshot) => snapshot.policyPaths[0] ?? snapshot.rootDir.replace(/\/+$/, '') + '/.vericore.toml';
+  const activePolicy = async () => {
+    const snapshot = ctx.workspace.getActiveSnapshot();
+    if (!snapshot) throw new Error('Open a project to configure analysis.');
+    const d = await indexedDaemon();
+    if (!d || !extensions.has(POLICY) || !extensions.has(RELOAD)) {
+      throw new Error('Analysis settings require an engine with getPolicy and reloadConstraints.');
+    }
+    const check = () => {
+      if (disposed || handle !== d || ctx.workspace.getActiveSnapshot()?.snapshotId !== snapshot.snapshotId) {
+        throw new Error('Workspace or analysis daemon changed. Reopen settings.');
+      }
+    };
+    check();
+    return { snapshot, d, check };
+  };
+
+  const applySettings = (session: Awaited<ReturnType<typeof activePolicy>>, save?: {
+    text?: string; original?: string; prefs: Runtime; onWritten(text: string): void;
+  }) => {
+    const { d, snapshot, check } = session;
+    const run = snapshotSync.then(async () => {
+      check();
+      const path = policyPath(snapshot);
+      const editor = ctx.get('editor');
+      const previous = runtime(snapshot.rootDir);
+      if (save?.text !== undefined) {
+        const text = save.text;
+        const write = async () => {
+          check();
+          if (save.original === undefined) {
+            await ctx.transport.request('host/fs.createFile', { path, content: text });
+          } else {
+            await ctx.transport.request('host/fs.writeText', { path, text, expected_text: save.original });
+          }
+          save.onWritten(text);
+          return { value: undefined, modifiedPaths: [path] };
+        };
+        if (editor?.withExternalWrites) await editor.withExternalWrites([path], write);
+        else await write();
+      }
+      try {
+        check();
+        let counts: FindingCounts | undefined;
+        if (save && previous.jobs !== save.prefs.jobs) {
+          await d.request('vericore/workspace/configure', { jobs: save.prefs.jobs }, { timeoutMs: 0 });
+          counts = await runFull(d, snapshot, BUILD);
+        } else if (!save || save.text !== undefined) {
+          counts = await runFull(d, snapshot, RELOAD, { policy_path: snapshot.policyPaths[0] ?? null,
+            waiver_path: snapshot.waiverPaths[0], sgdc_files: snapshot.constraintPaths });
+        }
+        check();
+        await readPolicy(d);
+        check();
+        if (save) runtime(snapshot.rootDir, save.prefs);
+        if (counts) await emitRevisionChanged(snapshot.sourceFiles.map(file => 'file://' + file), counts);
+      } catch (error) {
+        if (save?.text === undefined) throw error;
+        const detail = error instanceof Error ? error.message : String(error);
+        throw new Error('File saved, but analysis could not apply settings. ' + detail);
+      }
+    });
+    snapshotSync = run.catch(() => {});
+    return run;
+  };
+
+  const openSettings = async () => {
+    if (dialog?.open) { dialog.focus(); return; }
+    const session = await activePolicy();
+    const { snapshot, d, check } = session;
+    const path = policyPath(snapshot);
+    const original = await ctx.transport.request<Record<string, unknown>, { text: string; path: string } | null>(
+      'host/fs.readText', { path, optional: true });
+    const model = await readPolicy(d);
+    check();
+    if (!model?.policy || !Array.isArray(model.rules)) throw new Error('Missing engine rule catalog');
+    if (dialog?.open) { dialog.focus(); return; }
+    const options = {
+      path, model, original: original?.text, runtime: runtime(snapshot.rootDir),
+      reload: () => applySettings(session),
+      save: (text: string | undefined, prefs: Runtime) => applySettings(session, {
+        text, original: options.original, prefs, onWritten: value => { options.original = value; },
+      }),
+    };
+    dialog = openPolicyDialog(options);
+  };
+
   // 4. DiagnosticProvider.
   ctx.diagnostics.registerProvider({
     id: PROVIDER_ID,
     displayName: 'CI-VeriCore RTL Lint',
+    getProgress: () => progress,
+    openSettings: () => openSettings(),
     runAnalysis(snapshot) {
       const session = transportRevision;
       const checkTarget = () => {
@@ -634,14 +769,36 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
         checkTarget();
         if (!d) throw new Error('CI-VeriCore daemon unavailable. Check the workspace toolchain.');
         let counts: FindingCounts | undefined;
-        if (configuredSnapshotId === snapshot.snapshotId) {
-          counts = await d.request<Record<string, never>, FindingCounts>('vericore/workspace/buildIndex', {});
-        } else if (!(await configureWorkspace(d, snapshot))) {
-          throw new Error('Failed to configure and build target');
+        if (configuredSnapshotId !== snapshot.snapshotId) {
+          counts = await configureWorkspace(d, snapshot);
+          if (!counts) throw new Error(configureError || 'Failed to build target');
+          checkTarget();
+          if (handle !== d) throw new Error('Analysis daemon restarted');
+          configuredSnapshotId = snapshot.snapshotId;
+        } else if (policy?.policy?.profile !== 'LINT_FUNCTIONAL_RTL') {
+          counts = await runFull(d, snapshot, extensions.has(LINT) ? LINT : BUILD);
+        }
+        if (policy?.policy?.profile === 'LINT_FUNCTIONAL_RTL') {
+          checkTarget();
+          setProgress(snapshot);
+          if (!commandSvc) throw new Error('Formal analysis requires the command service');
+          const result = await commandSvc.executeCommand('vericore.runFormal') as VeriCoreRunFormalResult;
+          checkTarget();
+          if (handle !== d) throw new Error('Analysis daemon restarted');
+          const report = result.report;
+          if (!result.ok || result.state !== 'completed' || !report) {
+            throw new Error(result.reason || report?.notes?.[0] || 'Formal analysis ' + result.state);
+          }
+          const verdicts = new Map<string, number>();
+          for (const item of report.results ?? []) {
+            const key = item.verdict ?? 'unknown';
+            verdicts.set(key, (verdicts.get(key) ?? 0) + 1);
+          }
+          const summary = Array.from(verdicts, ([key, count]) => count + ' ' + key).join(', ');
+          setProgress(snapshot, ['Formal', report.module_name, report.status, summary, report.notes?.[0]].filter(Boolean).join(' · '));
         }
         checkTarget();
         if (handle !== d) throw new Error('Analysis daemon restarted');
-        configuredSnapshotId = snapshot.snapshotId;
         lastSnapshotId = snapshot.snapshotId;
         await emitRevisionChanged(snapshot.sourceFiles.map(file => `file://${file}`), counts);
       });
@@ -649,7 +806,7 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
       return run;
     },
     getDiagnostics: async (query: DiagnosticPageQuery) => {
-      const d = await ensureDaemon();
+      const d = await indexedDaemon();
       if (!d) return { total: 0, revision: lastRevision, items: [] };
       const res = await d.request<
         Record<string, unknown>,
@@ -693,13 +850,13 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
       };
     },
     getRootCauseClusters: async () => {
-      const d = await ensureDaemon();
+      const d = await indexedDaemon();
       if (!d) return [];
       await ensureClusterIndex(d);
       return mapRootCauseClusters(cachedRawClusters, cachedIndexToDiagId);
     },
     exportSarif: async (outputPath?: string) => {
-      const d = await ensureDaemon();
+      const d = await indexedDaemon();
       if (!d) return undefined;
       return d.request('vericore/analysis/exportSarif', outputPath ? { output_path: outputPath } : {});
     },
@@ -710,12 +867,12 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
     id: PROVIDER_ID,
     formatLabel: '.vcw.toml',
     list: async () => {
-      const d = await ensureDaemon();
+      const d = await indexedDaemon();
       if (!d) return { waivers: [], usages: [] };
       return d.request('vericore/waiver/list', {});
     },
     add: async (entry: WaiverEntry) => {
-      const d = await ensureDaemon();
+      const d = await indexedDaemon();
       if (!d) return { ok: false, active_findings: 0, waived_findings: 0 };
       const res = await d.request<
         WaiverEntry,
@@ -725,7 +882,7 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
       return res;
     },
     remove: async (id: string) => {
-      const d = await ensureDaemon();
+      const d = await indexedDaemon();
       if (!d) return { removed: false, active_findings: 0 };
       const res = await d.request<{ id: string }, { removed: boolean; active_findings: number }>(
         'vericore/waiver/remove',
@@ -735,7 +892,7 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
       return res;
     },
     audit: async () => {
-      const d = await ensureDaemon();
+      const d = await indexedDaemon();
       if (!d) {
         return {
           total_findings: 0,
@@ -747,7 +904,7 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
       return d.request('vericore/waiver/audit', {});
     },
     promote: async (prefix: string, outputPath?: string) => {
-      const d = await ensureDaemon();
+      const d = await indexedDaemon();
       if (!d) return [];
       const res = await d.request<
         { prefix: string; output_path?: string },
@@ -761,7 +918,7 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
   ctx.schematic.registerDataProvider({
     id: PROVIDER_ID,
     getModuleBlockGraph: async (moduleName: string) => {
-      const d = await ensureDaemon();
+      const d = await indexedDaemon();
       if (!d) {
         return { providerId: PROVIDER_ID, revision: lastRevision, nodes: [], edges: [] };
       }
@@ -798,7 +955,7 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
       };
     },
     getConeForDiagnostic: async (diagnosticId: string) => {
-      const d = await ensureDaemon();
+      const d = await indexedDaemon();
       if (!d) {
         return {
           providerId: PROVIDER_ID,
@@ -832,7 +989,7 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
       return mapConeSubgraph(cone as never, lastRevision, diagnosticId, getSpanPathCtx());
     },
     traceFanIn: async (anchor, opts) => {
-      const d = await ensureDaemon();
+      const d = await indexedDaemon();
       if (!d || !extensions.has('vericore/analysis/getConeOfInfluence')) {
         return { providerId: PROVIDER_ID, revision: lastRevision, nodes: [], edges: [] };
       }
@@ -849,7 +1006,7 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
       return mapConeSubgraph(cone as never, lastRevision, undefined, getSpanPathCtx());
     },
     traceFanOut: async (anchor, opts) => {
-      const d = await ensureDaemon();
+      const d = await indexedDaemon();
       if (!d || !extensions.has('vericore/analysis/getConeOfInfluence')) {
         return { providerId: PROVIDER_ID, revision: lastRevision, nodes: [], edges: [] };
       }
@@ -888,7 +1045,7 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
     displayName: 'CI-VeriCore Sandbox',
     languageIds: ['systemverilog', 'verilog', 'vhdl'],
     verifyPatch: async ({ uri, proposedText, targetRuleIds }) => {
-      const d = await ensureDaemon();
+      const d = await indexedDaemon();
       if (!d) {
         return {
           verifierId: PROVIDER_ID,
@@ -970,6 +1127,13 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
   // 8. Optional Tier-3 Auto-Formal command (`vericore/analysis/runFormal` -> WCP counterexample jump).
   const commandSvc = ctx.get('command');
   if (commandSvc) {
+    const add = (id: string, title: string, handler: () => Promise<unknown>) => {
+      const unregister = commandSvc.registerCommand({ id, title, category: 'VeriCore', handler });
+      ctx.effect(() => unregister);
+    };
+    add('vericore.settings', 'CI-VeriCore: Analysis Settings', openSettings);
+    add('vericore.getPolicy', 'CI-VeriCore: Read Effective Rules', async () => readPolicy((await activePolicy()).d));
+    add('vericore.reloadPolicy', 'CI-VeriCore: Reload Project Policy', async () => applySettings(await activePolicy()));
     const disposeFormalCmd = commandSvc.registerCommand({
       id: 'vericore.runFormal',
       title: 'Run CI-VeriCore Auto-Formal',
@@ -1015,57 +1179,42 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
           };
         }
 
-        // Always submit with `wait: false` so long-running formal runs neither block the
-        // vericore-cli LSP thread nor trip DaemonSupervisor's 30s single-RPC timeout; when
-        // caller wants completion (`wait !== false`), poll `{ job_id }` until terminal state.
+        const target = ctx.workspace.getActiveSnapshot();
+        const prefs = runtime(target?.rootDir ?? '');
         const shouldWait = opts.wait !== false;
         const rpcParams: Record<string, unknown> = {
-          module: moduleName,
-          wait: false,
+          module: moduleName, wait: false,
+          max_depth: opts.maxDepth ?? prefs.maxDepth,
+          timeout_sec: opts.timeoutSec ?? prefs.timeoutSec,
+          max_mem_mb: opts.maxMemMb ?? prefs.maxMemMb,
         };
-        if (typeof opts.maxDepth === 'number') rpcParams.max_depth = opts.maxDepth;
-        if (typeof opts.timeoutSec === 'number') rpcParams.timeout_sec = opts.timeoutSec;
-        if (typeof opts.maxMemMb === 'number') rpcParams.max_mem_mb = opts.maxMemMb;
         if (opts.artifactDir) rpcParams.artifact_dir = opts.artifactDir;
         if (typeof opts.refuteCombLoops === 'boolean') {
           rpcParams.refute_comb_loops = opts.refuteCombLoops;
         }
 
         let snap = await d.request<Record<string, unknown>, RawFormalJobSnapshot>(
-          'vericore/analysis/runFormal',
-          rpcParams,
+          'vericore/analysis/runFormal', rpcParams, { timeoutMs: 0 },
         );
 
         if (shouldWait && snap.job_id) {
-          const pollMs = Math.max(10, opts.pollIntervalMs ?? 250);
-          // Formal runs run two subprocess phases (frontend + solver), so allow 2x timeout + grace.
-          const configuredTimeoutSec = Math.max(1, opts.timeoutSec ?? 30);
-          const deadlineMs = Date.now() + (configuredTimeoutSec * 2 + 15) * 1000;
-          while (
-            !disposed &&
-            (snap.state === 'queued' || snap.state === 'running') &&
-            Date.now() < deadlineMs
-          ) {
-            await new Promise((resolve) => setTimeout(resolve, pollMs));
-            if (disposed) break;
-            snap = await d.request<{ job_id: string }, RawFormalJobSnapshot>(
-              'vericore/analysis/runFormal',
-              { job_id: snap.job_id },
-            );
+          const pollMs = Math.max(10, opts.pollIntervalMs ?? prefs.pollMs);
+          const start = Date.now();
+          const id = snap.job_id;
+          try {
+            while (snap.state === 'queued' || snap.state === 'running') {
+              if (target) setProgress(target, 'Formal · ' + moduleName + ' · ' + snap.state + ' · ' +
+                Math.floor((Date.now() - start) / 1000) + ' s', true);
+              await new Promise(resolve => setTimeout(resolve, pollMs));
+              if (disposed || d !== handle || target?.snapshotId !== ctx.workspace.getActiveSnapshot()?.snapshotId) {
+                throw new Error('Formal analysis session changed');
+              }
+              snap = await d.request('vericore/analysis/runFormal', { job_id: id });
+              if (snap.job_id !== id) throw new Error('Unexpected formal job ID');
+            }
+          } finally {
+            if (target && d === handle) setProgress(target);
           }
-        }
-
-        if (shouldWait && (snap.state === 'queued' || snap.state === 'running')) {
-          return {
-            ok: false,
-            jobId: snap.job_id,
-            moduleName: snap.module_name,
-            state: 'timed_out',
-            report: snap.report,
-            traceSpecs: [],
-            waveformOpened: false,
-            reason: `Formal job '${snap.job_id}' did not reach a terminal state before polling deadline`,
-          };
         }
 
         const traceSpecs = mapFormalReportToTraceSpecs(snap, getSpanPathCtx());

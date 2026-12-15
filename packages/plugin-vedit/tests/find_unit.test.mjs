@@ -55,6 +55,9 @@ function fixture(text, selected, transport) {
   };
   let changed;
   let preview;
+  let focusEditor;
+  let moveCursor;
+  const revealed = [];
   const editor = {
     getModel: () => model,
     getSelection: () => monaco.Selection.fromRange(selection),
@@ -65,7 +68,10 @@ function fixture(text, selected, transport) {
     }),
     onDidChangeModelContent(cb) { changed = cb; },
     onDidScrollChange() {}, onDidDispose() {}, onDidChangeModel() {},
-    focus() {}, pushUndoStop() {}, revealRangeInCenterIfOutsideViewport() {},
+    onDidFocusEditorText(cb) { focusEditor = cb; },
+    onDidChangeCursorSelection(cb) { moveCursor = cb; },
+    focus() { focusEditor?.(); }, pushUndoStop() {},
+    revealRangeInCenterIfOutsideViewport(r) { revealed.push(offset(r.getStartPosition())); },
     executeEdits(_, edits) {
       for (const edit of edits.toReversed()) {
         text = text.slice(0, offset(edit.range.getStartPosition())) + edit.text + text.slice(offset(edit.range.getEndPosition()));
@@ -80,7 +86,18 @@ function fixture(text, selected, transport) {
   const input = (name, value) => { const el = controls.get(name); el.value = value; el.oninput?.(); };
   const key = (key, shiftKey = false) => bar.onkeydown({ key, shiftKey, target: controls.get('Find'),
     preventDefault() {}, stopPropagation() {} });
-  return { search, key, model, controls, input, click: name => controls.get(name).onclick(),
+  const caret = at => {
+    editor.focus();
+    selection = range(at, at);
+    moveCursor?.();
+  };
+  return { search, key, model, controls, input, revealed, caret,
+    type(at, value) {
+      caret(at);
+      editor.executeEdits('type', [{ range: selection, text: value }]);
+      caret(at + value.length);
+    },
+    selection: () => [offset(selection.getStartPosition()), offset(selection.getEndPosition())], click: name => controls.get(name).onclick(),
     preview: () => preview, count: () => bar.children[0].children[6].textContent };
 }
 
@@ -144,4 +161,47 @@ test('scoped host regex preview uses live selected text and correct offsets. Dis
   assert.deepEqual(f.preview(), ['中文 out1 out2', '中文 in1 out2']);
   assert.equal(f.count(), '1 / 1');
   assert.equal(f.model.getValue(), '中文 out1 out2');
+});
+
+test('typing below Find results updates counts without scrolling or stealing the caret on close', async () => {
+  const f = fixture('hit hit\nother', [0, 3]);
+  f.search.open(false);
+  await tick();
+  assert.deepEqual(f.revealed, [0]);
+  f.type(13, ' hit');
+  await new Promise(resolve => setTimeout(resolve, 120));
+  assert.match(f.count(), /\/ 3$/);
+  assert.deepEqual(f.revealed, [0]);
+  f.key('Escape');
+  assert.deepEqual(f.selection(), [17, 17]);
+});
+
+test('Next and Previous resume from the editing caret after a passive refresh', async () => {
+  const f = fixture('hit\nline\nhit\nhit', [0, 3]);
+  f.search.open(false);
+  await tick();
+  f.type(4, 'x');
+  await f.search.move(1);
+  assert.deepEqual(f.revealed, [0, 10]);
+  f.caret(8);
+  await f.search.move(-1);
+  assert.deepEqual(f.revealed, [0, 10, 0]);
+  f.key('Escape');
+  assert.deepEqual(f.selection(), [0, 3]);
+});
+
+test('returning to the editor prevents a late regex response from navigating', async () => {
+  const pending = Promise.withResolvers();
+  const f = fixture('hit\nline', [0, 3], {
+    mode: 'micro-client-stdio', request: () => pending.promise,
+  });
+  f.search.open(false);
+  f.click('Regular expression');
+  f.caret(8);
+  pending.resolve([[0, 3, null]]);
+  await tick();
+  assert.equal(f.count(), '1 / 1');
+  assert.deepEqual(f.revealed, []);
+  f.click('Close');
+  assert.deepEqual(f.selection(), [8, 8]);
 });

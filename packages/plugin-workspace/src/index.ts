@@ -97,6 +97,7 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
   const inFlightDirs = new Set<string>();
   let latestDiagnostics: ReadonlyArray<EvaluatedDiagnostic> = [];
   let vcsByAbsPath = new Map<string, string>();
+  let vcsRoot: string | undefined;
   let watchedAssets: ReadonlyArray<WatchedAssetStatus> = [];
   let lastHotReloadChanges: ReadonlyArray<WatchedAssetChange> = [];
   let autoHotReloadEnabled = false;
@@ -539,12 +540,25 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
       const filePath = row.node.path;
       const fileName = row.node.name;
       const relPath = toRelPath(rootDir, filePath);
+      const vcsPath = toRelPath(vcsRoot ?? rootDir, filePath);
       const isFl = isFilelistFileName(fileName);
 
       items.push({
         label: 'Open in Editor',
         action: () => void ctx.command.executeCommand('editor.openFile', filePath).catch(() => {}),
       });
+
+      if (snap && ctx.workspace.saveProject) {
+        const included = snap.sourceFiles.includes(filePath) || !!snap.librarySourceFiles?.includes(filePath);
+        const label = included ? 'Remove from Project' : 'Add to Project';
+        items.push({
+          label, tooltip: 'Update project sources in vplatform.toml. The file stays on disk.',
+          action: () => void ctx.workspace.saveProject!({
+            snapshotId: snap.snapshotId, sourcePath: filePath, included: !included,
+          }).then(() => refreshSingleDir(parentDirOf(filePath)))
+            .catch(error => ctx.get('activity')?.failure('Files', label, error)),
+        });
+      }
 
       if (isFl) {
         items.push({ separator: true }, { sectionHeader: 'Project Filelist' });
@@ -614,7 +628,7 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
               component: 'vcs-panel',
               location: 'left',
             });
-            void ctx.command.executeCommand('vcs.diff', relPath).catch(() => {});
+            void ctx.command.executeCommand('vcs.diff', vcsPath).catch(() => {});
           },
         },
         {
@@ -626,7 +640,7 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
               component: 'vcs-panel',
               location: 'left',
             });
-            void ctx.command.executeCommand('vcs.fileHistory', relPath).catch(() => {});
+            void ctx.command.executeCommand('vcs.fileHistory', vcsPath).catch(() => {});
           },
         },
         {
@@ -638,7 +652,7 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
               component: 'vcs-panel',
               location: 'left',
             });
-            void ctx.command.executeCommand('vcs.blame', relPath).catch(() => {});
+            void ctx.command.executeCommand('vcs.blame', vcsPath).catch(() => {});
           },
         },
         { separator: true },
@@ -1107,6 +1121,7 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
         }
       }
     }
+    vcsRoot = root;
     vcsByAbsPath = next;
     rerenderFilesPanel();
   });

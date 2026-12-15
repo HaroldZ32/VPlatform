@@ -16,6 +16,7 @@ import {
   DiagnosticKernelService,
   HierarchyKernelService,
   LspRouterKernelService,
+  LocalizationKernelService,
   SchematicKernelService,
   SourceMapKernelService,
   TaskClientService,
@@ -49,6 +50,7 @@ export interface WorkbenchKernelOptions {
 export async function createWorkbenchKernel(options: WorkbenchKernelOptions): Promise<Context> {
   const root = new Context();
 
+  await root.use(LocalizationKernelService);
   await root.use(ActivityKernelService, { storage: options.activityStorage });
   await root.use(TransportService, options.transport);
   observeDaemons(root);

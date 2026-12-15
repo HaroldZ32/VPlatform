@@ -1,6 +1,8 @@
+import { FileSelection, fileQuery, revisionMenu, type HistoryFile } from './svnHistory.js';
+import { action, ask, browseRepository, fileActions, showPatch } from './svnActions.js';
 import { Context } from 'cordis';
 import { openSvnComparison, type SvnComparisonQuery, type SvnComparisonResult } from './svnCompare.js';
-import type { ContextMenuItem } from '@vplatform/contracts';
+import type { ContextMenuItem, TargetSnapshot } from '@vplatform/contracts';
 import {
   getCapabilitySummaryLine,
   getVcsActionCapability,
@@ -99,13 +101,7 @@ function renderColorizedDiff(container: HTMLElement, patch: string, emptyNote: s
   container.append(frag);
 }
 
-/**
- * Built-in zero-privilege Git & Subversion (SVN) Source Control plugin.
- *
- * UI faithfully follows VEdit's two-tab (`Working tree` + `History`), three-column
- * (`Refs / SVN Info` | `Changes & Staged` | `Diff`), two-row capability-gated action bar,
- * while extending History, Commit Detail, Blame, Cleanup, and Resolve to Subversion.
- */
+// SVN keeps selection local until commit. Git continues to use the actual index.
 export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
   let latestStatus: VcsStatusResponse | undefined;
   let latestInfo: VcsInfoResponse | undefined;
@@ -135,11 +131,80 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
   let historyOffset = 0;
   let historyQuery = '';
   let historyFilePath = '';
+  let projectHistory = false;
+  let selectedRoot: string | undefined;
+  let copies: string[] = [];
+  let remoteRefresh = false;
+  let lastMessage = '';
+  const closedCopies = new Set<string>();
+  let fileRevision: { path: string; base: string; changed: string } | undefined;
+  let revisionGeneration = 0;
+  let inspected: { path: string; text: string } | undefined;
+  let inspectVersion = 0;
+  const inspectFile = async (path: string, target: HTMLElement) => {
+    const root = latestStatus?.working_tree;
+    const version = ++inspectVersion;
+    const info = await readLocal(root + '/' + path).catch(() => undefined);
+    if (disposed || version !== inspectVersion || selectedChangePath !== path || root !== latestStatus?.working_tree) return;
+    const text = path.split('/').pop() + (info?.revision
+      ? ' · BASE ' + info.revision + ' · Last changed ' + (info.last_changed_rev ?? '—') : ' · No local BASE');
+    inspected = { path, text };
+    const live = container?.querySelector?.<HTMLElement>('[data-inspected-file]');
+    (live ?? target).textContent = text;
+  };
+  let updateRevision = '';
+  let fileRoot = '';
+  const fileSelection = new FileSelection();
+  const scopePath = () => {
+    const prefix = latestStatus?.working_tree?.replace(/\/+$/, '') + '/';
+    return snapshot?.rootDir.startsWith(prefix) ? snapshot.rootDir.slice(prefix.length) : '';
+  };
   let selectedHistoryHash: string | undefined;
   const compareSelection: string[] = [];
 
   let container: HTMLElement | undefined;
   let disposed = false;
+  let statusVersion = 0;
+  let infoVersion = 0;
+  let fileVersion = 0;
+  let logVersion = 0;
+  let detailVersion = 0;
+  const reverting = new Set<string>();
+  let projectOnly = false;
+  let snapshot = ctx.get?.('workspace')?.getActiveSnapshot();
+  let projectFiles = new Set<string>();
+  const projectDirs = new Set<string>();
+  const syncProject = (snap?: TargetSnapshot) => {
+    snapshot = snap;
+    projectFiles = new Set(snap ? [
+      ...snap.sourceFiles, ...snap.filelists, ...snap.librarySourceFiles ?? [],
+      ...snap.libdbPaths ?? [], ...snap.constraintPaths ?? [], ...snap.policyPaths ?? [], ...snap.waiverPaths ?? [],
+    ].map(p => p.startsWith('/') ? p : snap.rootDir + '/' + p) : []);
+    projectDirs.clear();
+    if (snap) projectDirs.add(snap.rootDir);
+    for (const file of projectFiles) {
+      for (let i = file.lastIndexOf('/'); i > 0; i = file.lastIndexOf('/', i - 1)) {
+        const dir = file.slice(0, i);
+        if (projectDirs.has(dir)) break;
+        projectDirs.add(dir);
+      }
+    }
+  };
+  syncProject(snapshot);
+  const visibleChanges = () => {
+    const scope = scopePath();
+    const all = latestStatus?.changes ?? [];
+    const changes = scope && latestStatus?.backend === 'svn' ? all.filter(ch =>
+      ch.path.startsWith(scope + '/') || (ch.is_directory && ch.path === scope)) : all;
+    if (!projectOnly || !snapshot || latestStatus?.backend !== 'svn') return changes;
+    const root = latestStatus.working_tree?.replace(/\/+$/, '') ?? '';
+    return changes.filter(ch => {
+      const path = ch.path === '.' ? root : root + '/' + ch.path;
+      return (ch.is_directory ? projectDirs : projectFiles).has(path);
+    });
+  };
+  const canSelect = (ch: VcsChange) => ch.kind !== 'conflict' && ch.raw_status !== '*' && ch.raw_status !== '!';
+  const tr = (key: string, fallback: string) => ctx.get('i18n')?.t('vcs.' + key, fallback) ?? fallback;
 
   ctx.effect(() => () => {
     disposed = true;
@@ -161,16 +226,17 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
       backend,
       workingTree: latestStatus?.working_tree ?? null,
       branch: latestInfo?.branch ?? latestStatus?.branch ?? null,
-      revision: latestInfo?.revision ?? null,
+      revision: latestInfo?.revision_range ?? latestInfo?.project_revision ?? latestInfo?.revision ?? null,
+      fileRevision,
       changeCount: changes.length,
       conflictCount,
       changedPaths,
     });
   };
 
-  const fetchStatus = async (root?: string, checkRemote = false): Promise<VcsStatusResponse> => {
+  const fetchStatus = async (root = selectedRoot, checkRemote = false): Promise<VcsStatusResponse> => {
+    const version = ++statusVersion;
     loading = true;
-    rerender();
     try {
       const payload: Record<string, unknown> = {};
       if (root) payload.root = root;
@@ -179,41 +245,81 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
         'host/vcs.status',
         payload,
       );
-      if (!disposed) {
+      if (!disposed && version === statusVersion) {
         if (latestStatus?.working_tree !== res.working_tree || latestStatus?.backend !== res.backend) {
-          latestDiff = undefined;
+          latestDiff = latestInfo = latestLog = latestCommitDetail = latestFileLog = undefined;
+          latestBlame = latestCompare = svnFiles = undefined;
+          projectHistory = false;
+          compareSelection.length = 0;
+          updateRevision = '';
+          infoVersion++;
+          logVersion++;
+          detailVersion++;
+          fileVersion++;
+          comparisonGeneration++;
+          checkedCommitPaths.clear();
+          pendingConfirm = undefined;
+          activeDialog = undefined;
+          commitDraft = '';
         }
         latestStatus = res;
+        if (res.backend !== 'svn') { fileRevision = undefined; revisionGeneration++; }
+        inspected = undefined;
+        inspectVersion++;
         // Prune checked paths no longer present.
-        const alive = new Set(res.changes.map((c) => c.path));
+        const alive = new Set(visibleChanges().map(c => c.path));
         for (const p of [...checkedCommitPaths]) {
           if (!alive.has(p)) checkedCommitPaths.delete(p);
         }
-        if (selectedChangePath && !alive.has(selectedChangePath)) {
+        if (!selectedChangePath || !alive.has(selectedChangePath)) {
           latestDiff = undefined;
-          selectedChangePath = res.changes[0]?.path;
-          selectedChangeStaged = Boolean(res.changes[0]?.staged);
-        } else if (!selectedChangePath && res.changes.length > 0) {
-          selectedChangePath = res.changes[0]?.path;
-          selectedChangeStaged = Boolean(res.changes[0]?.staged);
+          const first = visibleChanges()[0];
+          selectedChangePath = first?.path;
+          selectedChangeStaged = Boolean(first?.staged);
         }
         emitStatusSummary();
       }
       return res;
     } finally {
-      loading = false;
-      rerender();
+      if (version === statusVersion) { loading = false; rerender(); }
     }
   };
 
-  const fetchInfo = async (root?: string): Promise<VcsInfoResponse | undefined> => {
+  const readLocal = (path: string) =>
+    ctx.transport.request<Record<string, unknown>, VcsInfoResponse>('host/vcs.info', { root: path, local_file: path });
+
+  const refreshFileRevision = async (path = ctx.get?.('editor')?.getActiveDocument?.()?.path) => {
+    const generation = ++revisionGeneration;
+    if (fileRevision?.path !== path) {
+      fileRevision = undefined;
+      emitStatusSummary();
+    }
+    if (!path || (latestStatus?.backend !== 'svn' && !copies.some(p => path.startsWith(p + '/')))) return;
+    const info = await readLocal(path).catch(() => undefined);
+    if (disposed || generation !== revisionGeneration) return;
+    fileRevision = info?.revision ? { path, base: info.revision, changed: info.last_changed_rev ?? '—' } : undefined;
+    emitStatusSummary();
+    if (container && activeTab === 'history' && historySubTab === 'file-history') rerender();
+  };
+
+  const fetchInfo = async (root = selectedRoot ?? snapshot?.rootDir, updated = false): Promise<VcsInfoResponse | undefined> => {
+    const version = ++infoVersion;
     try {
-      const res = await ctx.transport.request<{ root?: string }, VcsInfoResponse>(
+      const res = await ctx.transport.request<Record<string, unknown>, VcsInfoResponse>(
         'host/vcs.info',
-        root ? { root } : {},
+        { ...(root ? { root } : {}), ...(latestStatus?.backend === 'svn' ? { local_versions: true } : {}) },
       );
-      if (!disposed) {
+      if (!disposed && version === infoVersion) {
         latestInfo = res;
+        if (res.backend === 'svn') {
+          const key = 'vp.svn.lastUpdate:' + JSON.stringify([root ?? res.working_tree, res.url]);
+          if (updated) updateRevision = res.project_revision ?? res.revision ?? '';
+          try {
+            if (updated) localStorage.setItem(key, updateRevision);
+            else updateRevision = localStorage.getItem(key) ?? '';
+          } catch { /* Session-only in restricted renderers. */ }
+          void refreshFileRevision();
+        }
         emitStatusSummary();
         rerender();
       }
@@ -225,16 +331,22 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
 
   const editorCanCompare = () => ctx.command.listCommands().some((cmd) => cmd.id === 'editor.compare');
   // The VCS panel also works without VEdit. Match the routing used by fetchDiff and fetchCompare.
-  const canCompareSvnInEditor = () => latestStatus?.backend === 'svn' && !!latestStatus.working_tree && editorCanCompare();
+  const canCompareSvnInEditor = () => editorCanCompare() && (
+    (latestStatus?.backend === 'svn' && !!latestStatus.working_tree) ||
+    (activeTab === 'history' && historySubTab === 'file-history' && latestFileLog?.log.backend === 'svn'));
 
   const refreshAll = async (root?: string, checkRemote = false): Promise<void> => {
     panelError = '';
     await fetchStatus(root, checkRemote);
     await fetchInfo(root);
-    if (selectedChangePath && latestStatus && latestStatus.backend !== 'none' && !canCompareSvnInEditor()) {
+    if (selectedChangePath && latestStatus && latestStatus.backend !== 'none'
+        && !selectedChange()?.is_directory && !canCompareSvnInEditor()) {
       await fetchDiff(selectedChangePath, root, selectedChangeStaged).catch(() => {});
     }
-    if (activeTab === 'history' && latestStatus?.backend !== 'none') {
+    if (activeTab === 'history' && historySubTab === 'file-history') {
+      latestFileLog = undefined;
+      followEditor();
+    } else if (activeTab === 'history' && latestStatus?.backend !== 'none') {
       await fetchLog({ root, offset: historyOffset, limit: HISTORY_PAGE_SIZE, query: historyQuery || undefined }).catch(() => {});
     }
   };
@@ -251,7 +363,7 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
       });
       if (!resolved.outcome?.success) throw new Error(resolved.outcome?.stderr || 'SVN resolve failed.');
     });
-    if (current() && query.from && query.to) {
+    if (current() && query.from && query.to && !query.path) {
       svnFiles = { query, files: result.files };
       activeTab = 'history';
       historySubTab = 'compare';
@@ -295,17 +407,30 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
     limit?: number;
     path?: string;
     query?: string;
+    active_file?: string;
   }): Promise<VcsLogResponse> => {
-    const res = await ctx.transport.request<Record<string, unknown>, VcsLogResponse>(
+    const version = opts?.path ? ++fileVersion : ++logVersion;
+    if (opts?.path) {
+      if (!opts.offset) fileSelection.reset();
+      historyFilePath = opts.path;
+      activeTab = 'history';
+      historySubTab = 'file-history';
+      latestFileLog = undefined;
+      rerender();
+    }
+    const res: VcsLogResponse = await ctx.transport.request<Record<string, unknown>, VcsLogResponse>(
       'host/vcs.log',
-      opts ?? {},
-    );
-    if (!disposed) {
+      { ...(projectHistory && !opts?.path && scopePath() ? { path: scopePath() } : {}), ...opts,
+        ...(opts?.root || selectedRoot ? { root: opts?.root ?? selectedRoot } : {}) },
+    ).catch((error: unknown) => {
+      if (!opts?.path || version === fileVersion) throw error;
+      return { backend: 'svn' as const, commits: [], offset: 0, has_more: false, note: null };
+    });
+    if (!disposed && version === (opts?.path ? fileVersion : logVersion)) {
       if (opts?.path) {
-        latestFileLog = { path: opts.path, log: res };
-        historyFilePath = opts.path;
-        activeTab = 'history';
-        historySubTab = 'file-history';
+        fileRoot = res.working_tree ?? opts.root ?? latestStatus?.working_tree ?? '';
+        historyFilePath = res.path ?? opts.path;
+        latestFileLog = { path: historyFilePath, log: res };
       } else {
         latestLog = res;
         historyOffset = res.offset;
@@ -316,14 +441,22 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
   };
 
   const fetchCommitDetail = async (revision: string, root?: string): Promise<VcsCommitDetailResponse> => {
+    const version = ++detailVersion;
+    historySubTab = 'commit';
+    latestCommitDetail = undefined;
+    selectedHistoryHash = revision;
+    rerender();
     const res = await ctx.transport.request<Record<string, unknown>, VcsCommitDetailResponse>(
       'host/vcs.show',
-      { revision, ...(root ? { root } : {}) },
+      { revision, ...(root || selectedRoot ? { root: root ?? selectedRoot } : {}), ...(canCompareSvnInEditor() ? { include_patch: false } : {}) },
     );
-    if (!disposed) {
+    if (!disposed && version === detailVersion) {
       latestCommitDetail = res;
+      if (container) {
+        const detail = container.querySelector?.<HTMLElement>('[data-scroll="commit"]');
+        if (detail) detail.scrollTop = 0;
+      }
       selectedHistoryHash = revision;
-      historySubTab = 'commit';
       rerender();
     }
     return res;
@@ -339,7 +472,7 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
     svnFiles = undefined;
     const res = await ctx.transport.request<Record<string, unknown>, VcsDiffResponse>(
       'host/vcs.compare',
-      { from: fromRev, to: toRev, ...(root ? { root } : {}) },
+      { from: fromRev, to: toRev, ...(root || selectedRoot ? { root: root ?? selectedRoot } : {}) },
     );
     if (!disposed) {
       latestCompare = res;
@@ -353,7 +486,7 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
   const fetchBlame = async (filePath: string, root?: string): Promise<VcsBlameResponse> => {
     const res = await ctx.transport.request<Record<string, unknown>, VcsBlameResponse>(
       'host/vcs.blame',
-      { path: filePath, ...(root ? { root } : {}) },
+      { path: filePath, ...(root || selectedRoot ? { root: root ?? selectedRoot } : {}) },
     );
     if (!disposed) {
       latestBlame = res;
@@ -366,10 +499,31 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
   };
 
   const executeWrite = async (params: VcsWriteParams): Promise<VcsWriteResponse> => {
-    const res = await ctx.transport.request<VcsWriteParams, VcsWriteResponse>(
-      'host/vcs.write',
-      params,
-    );
+    if (selectedRoot && !params.root) params = { ...params, root: selectedRoot };
+    const write = () => ctx.transport.request<VcsWriteParams, VcsWriteResponse>('host/vcs.write', params);
+    const editor = ctx.get?.('editor');
+    const root = latestStatus?.working_tree ?? params.root;
+    const revert = params.op === 'svn_revert' && params.confirmed && root && (!params.root || params.root === root);
+    const updatesFiles = root && (revert || ['svn_update','svn_merge','svn_switch','svn_move','svn_remove'].includes(params.op)
+      || (params.op === 'svn_resolve' && params.mode !== 'working'));
+    const paths = updatesFiles ? params.paths?.map(p => root + '/' + p)
+      ?? editor?.getOpenDocuments?.().map(doc => doc.path).filter(path => path.startsWith(root + '/')) ?? [] : [];
+    if (['svn_move','svn_remove'].includes(params.op) && paths.some(p => editor?.getDocumentState?.(p))) {
+      throw new Error('Close the file before renaming or removing it.');
+    }
+    const before = latestStatus?.working_tree;
+    if (params.op === 'svn_resolve' && params.mode && params.mode !== 'working' &&
+        !window.confirm('Replace local contents using ' + params.mode + '?\n' + paths.join('\n'))) {
+      throw new Error('Resolution cancelled.');
+    }
+    const res = updatesFiles && editor?.withExternalWrites
+      ? await editor.withExternalWrites(paths, async () => {
+          for (const path of paths) reverting.add(path);
+          const value = await write();
+          return { value, modifiedPaths: value.outcome?.success ? paths : [] };
+        }).finally(() => { for (const path of paths) reverting.delete(path); })
+      : await write();
+    if (disposed || before !== latestStatus?.working_tree) return res;
     if (res.requires_confirmation) {
       pendingConfirm = {
         params,
@@ -382,9 +536,23 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
     if (res.outcome?.success) {
       latestDiff = undefined;
       panelMessage = res.outcome.stdout.trim().split('\n')[0] || `Completed ${params.op}.`;
-      await fetchStatus(params.root).catch(reportError);
-      if (container) {
-        await fetchInfo(params.root).catch(() => {});
+      if (revert && latestStatus) {
+        const restored = new Set(params.paths);
+        const simple = !loading && params.paths?.length === 1 && latestStatus.changes.some(c =>
+          restored.has(c.path) && c.kind === 'modified' && !c.out_of_date);
+        latestStatus = { ...latestStatus, changes: latestStatus.changes.filter(c => !restored.has(c.path)) };
+        for (const p of restored) checkedCommitPaths.delete(p);
+        if (selectedChangePath && restored.has(selectedChangePath)) selectedChangePath = visibleChanges()[0]?.path;
+        emitStatusSummary();
+        // Reverting a single modified file restores BASE. Adds and conflicts can leave other files.
+        if (!simple) void fetchStatus(params.root).catch(reportError);
+      } else {
+        await fetchStatus(params.root).catch(reportError);
+        if (params.op !== 'svn_add' && (container || latestStatus?.backend === 'svn')) {
+          const updated = params.op === 'svn_update' && !params.paths?.length;
+          const refresh = fetchInfo(selectedRoot ?? snapshot?.rootDir ?? params.root, updated);
+          if (updated) await refresh;
+        }
       }
     }
     rerender();
@@ -398,17 +566,11 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
 
   const runPanelAction = async <T>(action: () => Promise<T>): Promise<T | undefined> => {
     panelError = '';
-    panelMessage = 'Working…';
-    rerender();
+    panelMessage = '';
     try {
-      const value = await action();
-      if (panelMessage === 'Working…') panelMessage = '';
-      rerender();
-      return value;
+      return await action();
     } catch (err) {
-      panelMessage = '';
       reportError(err);
-      rerender();
       return undefined;
     }
   };
@@ -438,6 +600,54 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
     ) ?? latestStatus?.changes.find((c) => c.path === selectedChangePath);
   };
 
+  const exportPatch = (files: VcsChange[]) => void runPanelAction(async () => {
+    const paths = files.filter(ch => !ch.untracked && ch.raw_status !== '*').map(ch => ch.path);
+    if (!paths.length) throw new Error('Add unversioned files to SVN before exporting a patch.');
+    const diff = await ctx.transport.request<Record<string, unknown>, VcsDiffResponse>(
+      'host/vcs.diff', { root: latestStatus?.working_tree, paths });
+    if (!diff.patch) throw new Error(diff.note || 'No local differences.');
+    showPatch(diff.patch);
+  });
+
+  const selectFiles = (files: VcsChange[]) => {
+    if (commitPending) return;
+    checkedCommitPaths.clear();
+    for (const ch of files) if (canSelect(ch)) checkedCommitPaths.add(ch.path);
+    rerender();
+  };
+
+  const discover = async (deep = false) => {
+    const snap = snapshot;
+    if (!snap) return;
+    const found = await ctx.transport.request<Record<string, unknown>, string[]>('host/vcs.svnRoots', { root: snap.rootDir, deep });
+    if (disposed || snap !== snapshot || !Array.isArray(found)) return;
+    copies = [...new Set([...found, ...(selectedRoot ? [selectedRoot] : [])])];
+    rerender();
+  };
+
+  const switchCopy = async (path?: string) => {
+    if (commitPending) return;
+    const root = path ?? snapshot?.rootDir;
+    if (!root) return;
+    const snap = snapshot;
+    if (path) {
+      const info = await ctx.transport.request<{ root: string }, VcsInfoResponse>('host/vcs.info', {root});
+      if (snap !== snapshot || disposed) return;
+      if (info.backend !== 'svn' || !info.working_tree) throw new Error('Choose an SVN working copy.');
+      path = info.working_tree;
+      closedCopies.delete(path);
+      if (!copies.includes(path)) copies.push(path);
+    }
+    selectedRoot = path;
+    historyQuery = '';
+    historyOffset = 0;
+    lastMessage = '';
+    compareSelection.length = 0;
+    positions.clear();
+    activeTab = 'working-tree';
+    await refreshAll(path ?? snapshot?.rootDir);
+  };
+
   const showChangeContextMenu = (
     pos: { readonly x: number; readonly y: number },
     ch: VcsChange,
@@ -445,6 +655,13 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
     const menu = ctx.get('contextMenu');
     if (!menu) return;
     const backend = latestStatus?.backend ?? 'none';
+    if (backend === 'svn' && ch.is_directory) {
+      menu.show(pos, [
+        { label: 'View Directory Patch', action: () => exportPatch([ch]) },
+        { label: 'Copy Relative Path', action: () => copyText(ch.path) },
+      ]);
+      return;
+    }
     const useVEdit = canCompareSvnInEditor();
     const items: ContextMenuItem[] = [
       { label: 'Open File in Editor', action: () => openFileInEditor(ch.path) },
@@ -455,6 +672,19 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
     ];
 
     if (backend === 'svn') {
+      if (ch.untracked) {
+        const path = latestStatus!.working_tree + '/' + ch.path;
+        items.push({ label: 'Delete Unversioned File…', danger: true, action: () => void runPanelAction(async () => {
+          if (!window.confirm('Permanently delete this unversioned file?\n' + path)) return;
+          if (ctx.get('editor')?.getDocumentState?.(path)) throw new Error('Close the file before deleting it.');
+          await ctx.transport.request('host/fs.delete', { path, unversioned_only: true });
+          await fetchStatus();
+        }) });
+      }
+      if (useVEdit) items.push({
+        label: 'Compare With HEAD', disabled: ch.untracked || ch.kind === 'deleted',
+        action: () => void runPanelAction(() => compareSvn({ root: latestStatus!.working_tree!, path: ch.path, from: 'HEAD', to: 'WORKING', file: {} })),
+      });
       items.push(
         {
           label: 'SVN Add',
@@ -467,7 +697,13 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
           danger: true,
           disabled: Boolean(ch.untracked),
           tooltip: ch.untracked ? 'Untracked files cannot be reverted by SVN' : 'Discard local changes permanently',
-          action: () => void runPanelAction(() => writeFromPanel({ op: 'svn_revert', paths: [ch.path], confirmed: false })),
+          action: () => {
+            pendingConfirm = {
+              params: { op: 'svn_revert', root: latestStatus?.working_tree ?? undefined, paths: [ch.path] },
+              prompt: 'Permanently revert local changes to',
+            };
+            rerender();
+          },
         },
         {
           label: 'SVN Remove…',
@@ -527,6 +763,9 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
             },
           ],
         },
+        { separator: true },
+        ...fileActions(ch, visibleChanges().filter(c => c.changelist === ch.changelist),
+          p => void runPanelAction(() => writeFromPanel(p)), selectFiles, exportPatch),
       );
     } else if (backend === 'git') {
       items.push(
@@ -750,7 +989,12 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
     const label = backend === 'svn' ? 'Subversion' : 'Git';
     const branch = latestInfo?.branch ?? latestStatus?.branch;
     const upstream = latestInfo?.upstream;
-    const rev = latestInfo?.revision;
+    const rev = latestInfo?.project_revision ?? latestInfo?.revision;
+    if (backend === 'svn') {
+      const range = latestInfo?.revision_range;
+      return ['Project BASE ' + (rev ?? '—'), range && range !== rev ? 'Mixed ' + range : '',
+        updateRevision ? 'Last app update ' + updateRevision : ''].filter(Boolean).join(' · ');
+    }
     const count = latestStatus?.changes.length ?? 0;
     const parts = [label];
     if (branch) parts.push(branch);
@@ -760,7 +1004,8 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
   };
 
   const renderDialogDrawer = (backend: VcsBackend): HTMLElement | null => {
-    if (!activeDialog) return null;
+    const quick = backend !== 'none' && !activeDialog;
+    if (!quick && !activeDialog) return null;
     const drawer = document.createElement('div');
     drawer.className = 'vp-vcs-dialog-drawer';
 
@@ -770,43 +1015,51 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
       b.className = 'vp-btn vp-btn-sm';
       b.textContent = 'Cancel';
       b.addEventListener('click', () => {
+        if (activeDialog?.kind === 'commit') { commitAmendDraft = false; commitAuthorDraft = ''; }
         activeDialog = undefined;
         rerender();
       });
       return b;
     };
 
-    if (activeDialog.kind === 'commit') {
+    if (quick || activeDialog?.kind === 'commit') {
+      const svn = backend === 'svn';
+      const disabled = () => commitPending || !commitDraft.trim() || (svn && !checkedCommitPaths.size);
+      if (quick) drawer.className = 'vp-vcs-quick';
       const form = document.createElement('form');
       form.className = 'vp-vcs-drawer-form';
       const title = document.createElement('strong');
       title.textContent =
         backend === 'svn' ? 'Commit Working Copy (SVN)' : 'Commit Changes (Git)';
       const msgArea = document.createElement('textarea');
-      msgArea.rows = 3;
+      msgArea.rows = quick ? 2 : 3;
+      msgArea.disabled = commitPending;
+      msgArea.addEventListener('keydown', ev => {
+        if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter' && !disabled()) {
+          ev.preventDefault();
+          form.requestSubmit();
+        }
+      });
       msgArea.className = 'vp-input';
-      msgArea.placeholder = 'Enter commit message…';
+      msgArea.placeholder = tr('message', 'Enter commit message…');
       msgArea.value = commitDraft;
       msgArea.addEventListener('input', () => {
         commitDraft = msgArea.value;
-        submitBtn.disabled = commitPending || !commitDraft.trim();
+        submitBtn.disabled = disabled();
       });
 
-      form.append(title, msgArea);
+      if (!quick) form.append(title);
+      form.append(msgArea);
 
       // Selective commit path summary
       const selCount = checkedCommitPaths.size;
       const scopeHint = document.createElement('div');
       scopeHint.className = 'vp-vcs-drawer-hint';
-      scopeHint.textContent =
-        selCount > 0
-          ? `Committing ${selCount} checked file(s) only (uncheck all to commit all changes).`
-          : backend === 'svn'
-            ? 'Committing all modified/added/removed files in working copy.'
-            : 'Committing currently staged changes (or check files to commit specific paths).';
-      form.append(scopeHint);
+      scopeHint.textContent = svn ? `Selected paths only (${selCount})` :
+        selCount > 0 ? `Committing ${selCount} checked file(s) only.` : 'Committing currently staged changes.';
+      if (!quick || !svn) form.append(scopeHint);
 
-      if (backend === 'git') {
+      if (backend === 'git' && !quick) {
         const gitRow = document.createElement('div');
         gitRow.className = 'vp-vcs-drawer-row';
         const authorIn = document.createElement('input');
@@ -834,31 +1087,46 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
       const submitBtn = document.createElement('button');
       submitBtn.type = 'submit';
       submitBtn.className = 'vp-btn vp-btn-sm vp-btn-primary';
-      submitBtn.textContent = commitPending ? 'Committing…' : 'Commit';
-      submitBtn.disabled = commitPending || !commitDraft.trim();
-      actions.append(submitBtn, closeBtn());
+      submitBtn.textContent = commitPending ? tr('committing', 'Committing…') : tr('commit', 'Commit');
+      submitBtn.title = svn ? 'Commit only selected paths (Ctrl+Enter)' : scopeHint.textContent;
+      submitBtn.disabled = disabled();
+      actions.append(submitBtn);
+      if (!quick) actions.append(closeBtn());
       form.append(actions);
 
       form.addEventListener('submit', async (ev) => {
         ev.preventDefault();
         const msg = commitDraft.trim();
-        if (!msg || commitPending) return;
+        if (disabled()) return;
         commitPending = true;
         rerender();
         try {
           const paths = checkedCommitPaths.size > 0 ? Array.from(checkedCommitPaths) : undefined;
-          const ok = await runPanelAction(() =>
-            writeFromPanel({
+          const root = latestStatus?.working_tree ?? undefined;
+          const ok = await runPanelAction(async () => {
+            if (svn) {
+              const selected = visibleChanges().filter(ch => checkedCommitPaths.has(ch.path) && canSelect(ch));
+              if (!paths?.length || selected.length !== paths.length || !root) throw new Error('Review selected paths before committing.');
+              const untracked = selected.filter(ch => ch.untracked).map(ch => ch.path);
+              if (untracked.length && !await writeFromPanel({ op: 'svn_add', root, paths: untracked })) return false;
+              if (latestStatus?.working_tree !== root) return false;
+            }
+            return writeFromPanel({
+              root,
               op: backend === 'svn' ? 'svn_commit' : 'git_commit',
               message: msg,
               paths,
-              author: backend === 'git' && commitAuthorDraft.trim() ? commitAuthorDraft.trim() : undefined,
-              amend: backend === 'git' ? commitAmendDraft : false,
-            }),
-          );
-          if (ok) {
+              author: !quick && backend === 'git' && commitAuthorDraft.trim() ? commitAuthorDraft.trim() : undefined,
+              amend: !quick && backend === 'git' ? commitAmendDraft : false,
+            });
+          });
+          if (ok && latestStatus?.working_tree === root) {
+            latestLog = undefined;
+            latestFileLog = undefined;
+            lastMessage = msg;
             commitDraft = '';
             commitAmendDraft = false;
+            commitAuthorDraft = '';
             checkedCommitPaths.clear();
             activeDialog = undefined;
           }
@@ -872,6 +1140,7 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
       return drawer;
     }
 
+    if (!activeDialog) return null;
     if (activeDialog.kind === 'branch') {
       const dlg = activeDialog;
       const form = document.createElement('form');
@@ -1110,7 +1379,7 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
 
   const renderWorkingTreeTab = (parent: HTMLElement): void => {
     const backend = latestStatus?.backend ?? 'none';
-    const changes = latestStatus?.changes ?? [];
+    const changes = visibleChanges();
     const sel = selectedChange();
     const isSvn = backend === 'svn';
     const isGit = backend === 'git';
@@ -1125,6 +1394,13 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
     header.textContent = buildHeaderText();
     header.title = latestStatus?.working_tree ?? '';
     stateBox.append(header);
+    const fileLabel = document.createElement('div');
+    fileLabel.className = 'vp-vcs-state-header';
+    fileLabel.setAttribute('data-inspected-file', '');
+    if (isSvn) {
+      if (inspected && selectedChangePath === inspected.path) fileLabel.textContent = inspected.text;
+      stateBox.append(fileLabel);
+    }
 
     if (loading) {
       const ld = document.createElement('div');
@@ -1132,11 +1408,11 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
       ld.textContent = 'Loading…';
       stateBox.append(ld);
     }
-    if (panelError) {
+    if (panelError || latestStatus?.note && isSvn) {
       const err = document.createElement('div');
       err.className = 'vp-vcs-error';
       err.setAttribute('role', 'alert');
-      err.textContent = panelError;
+      err.textContent = panelError || latestStatus?.note || '';
       stateBox.append(err);
     }
     if (panelMessage) {
@@ -1144,6 +1420,21 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
       msg.className = 'vp-vcs-message';
       msg.textContent = panelMessage;
       stateBox.append(msg);
+    }
+    if (copies.length || selectedRoot) {
+      const chooser = document.createElement('select');
+      chooser.className = 'vp-input';
+      chooser.title = 'Working copy';
+      chooser.disabled = commitPending;
+      for (const root of ['', ...copies.filter(p => !closedCopies.has(p) && (p !== snapshot?.rootDir && (p === selectedRoot || !snapshot?.rootDir.startsWith(p + '/'))))]) {
+        const option = document.createElement('option');
+        option.value = root;
+        option.textContent = root || 'Workspace · ' + snapshot?.rootDir;
+        option.selected = root === (selectedRoot ?? '');
+        chooser.append(option);
+      }
+      chooser.addEventListener('change', () => void runPanelAction(() => switchCopy(chooser.value || undefined)));
+      if (chooser.children.length > 1) stateBox.append(chooser);
     }
     parent.append(stateBox);
 
@@ -1157,7 +1448,7 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
       parent.append(banner);
     }
 
-    // Two-row VEdit Action Bar with honest capability gating & tooltips
+    // Keep repository operations separate from single-file actions.
     const mkActionBtn = (
       id: VcsActionId,
       enabledOverride: boolean,
@@ -1180,74 +1471,120 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
 
     const row1 = document.createElement('div');
     row1.className = 'vp-vcs-action-row';
-    row1.append(
+    const more = document.createElement('details');
+    if (backend === 'none') row1.append(mkActionBtn('refresh', true, () => void runPanelAction(() => refreshAll())));
+    if (isGit) row1.append(
       mkActionBtn('refresh', true, () => void runPanelAction(() => refreshAll())),
       mkActionBtn(
-        'stage',
-        Boolean(sel && (isGit ? !sel.staged : sel.untracked)),
-        () => {
-          if (!sel) return;
-          void runPanelAction(() =>
-            writeFromPanel({ op: isSvn ? 'svn_add' : 'git_stage', paths: [sel.path] }),
-          );
-        },
-        isSvn && sel && !sel.untracked ? 'Selected file is already versioned in Subversion' : undefined,
-      ),
-      mkActionBtn(
-        'unstage',
-        Boolean(isGit && sel && sel.staged),
-        () => {
-          if (!sel) return;
-          void runPanelAction(() => writeFromPanel({ op: 'git_unstage', paths: [sel.path] }));
+        'stage', Boolean(sel && !sel.staged), () => {
+          if (sel) void runPanelAction(() => writeFromPanel({ op: 'git_stage', paths: [sel.path] }));
         },
       ),
-      mkActionBtn(
-        'discard',
-        Boolean(sel && (!isSvn || !sel.untracked)),
-        () => {
-          if (!sel) return;
-          const op = isSvn ? 'svn_revert' : sel.untracked ? 'git_clean' : 'git_discard';
-          void runPanelAction(() => writeFromPanel({ op, paths: [sel.path], confirmed: false }));
-        },
-      ),
-      mkActionBtn('commit', backend !== 'none', () => {
-        activeDialog = activeDialog?.kind === 'commit' ? undefined : { kind: 'commit' };
+      mkActionBtn('unstage', Boolean(sel?.staged), () => {
+        if (sel) void runPanelAction(() => writeFromPanel({ op: 'git_unstage', paths: [sel.path] }));
+      }),
+      mkActionBtn('discard', Boolean(sel), () => {
+        if (sel) void runPanelAction(() => writeFromPanel({
+          op: sel.untracked ? 'git_clean' : 'git_discard', paths: [sel.path], confirmed: false,
+        }));
+      }),
+      mkActionBtn('commit', true, () => {
+        activeDialog = { kind: 'commit' };
         rerender();
       }),
-      mkActionBtn(
-        'remove',
-        Boolean(isSvn && sel && !sel.untracked),
-        () => {
-          if (!sel) return;
-          void runPanelAction(() =>
-            writeFromPanel({ op: 'svn_remove', paths: [sel.path], confirmed: false }),
-          );
-        },
-      ),
     );
+    if (!isSvn && snapshot) row1.append(action('Open SVN…', () => ask('Working copy', ['Directory'],
+      ([path]) => void runPanelAction(() => switchCopy(path)))));
     if (isSvn) {
       row1.append(
+        mkActionBtn('refresh', !loading, () => void runPanelAction(() => refreshAll())),
+        mkActionBtn('pull', true, () => void runPanelAction(() => writeFromPanel({ op: 'svn_update' }))),
+      );
+      more.className = 'vp-vcs-more';
+      const summary = document.createElement('summary');
+      summary.textContent = '···';
+      summary.title = 'Working copy information and actions';
+      more.append(summary,
         mkActionBtn('cleanup', true, () => void runPanelAction(() => writeFromPanel({ op: 'svn_cleanup' }))),
         mkActionBtn('checkRemote', true, () => void runPanelAction(() => refreshAll(undefined, true))),
-        mkActionBtn(
-          'resolve',
-          Boolean(sel && sel.kind === 'conflict'),
-          () => {
-            if (!sel) return;
-            activeDialog = { kind: 'resolve', path: sel.path };
-            rerender();
-          },
-          sel?.kind === 'conflict' ? undefined : 'Select a conflicted file first',
-        ),
+        mkActionBtn('commit', !!sel && canSelect(sel), () => {
+          if (!checkedCommitPaths.size && selectedChangePath) checkedCommitPaths.add(selectedChangePath);
+          activeDialog = { kind: 'commit' };
+          rerender();
+        }, 'Review selected paths or commit the current path'),
       );
+      const selected = visibleChanges().filter(c => checkedCommitPaths.has(c.path));
+      const tracked = selected.filter(c => !c.untracked).map(c => c.path);
+      // Do not let a directory selection turn a file action into a recursive operation.
+      const filesOnly = tracked.length > 0 && !selected.some(c => c.is_directory);
+      const write = (params: VcsWriteParams) => void runPanelAction(() => writeFromPanel(params));
+      const branch = (op: string, label: string) => action(label, () => ask(label,
+        op === 'svn_branch' ? ['^/branches/name', 'Commit message'] : ['^/branches/name'],
+        ([target, message]) => write({ op, target, message })));
+      more.append(
+        action('Reuse last message', () => { commitDraft = lastMessage; rerender(); }, !lastMessage || !!commitDraft),
+        action('Select all', () => selectFiles(visibleChanges())),
+        action('Clear selection', () => selectFiles([]), !selected.length),
+        action('Changelist…', () => ask('Selected files', ['Changelist name'],
+          ([name]) => write({op:'svn_changelist', paths:tracked, name})), !filesOnly),
+        action('Add selected', () => write({op:'svn_add', paths:selected.filter(c => c.untracked).map(c => c.path)}), !selected.some(c => c.untracked)),
+        action('Remove selected…', () => write({op:'svn_remove', paths:tracked}), !filesOnly),
+        action('Update selected', () => write({op:'svn_update', paths:tracked}), !filesOnly),
+        action('Revert selected…', () => write({op:'svn_revert', paths:tracked}), !filesOnly),
+        action('Resolve conflicts…', () => {
+          const paths = visibleChanges().filter(c => c.kind === 'conflict').map(c => c.path);
+          if (paths.length && window.confirm('Accept the working files as resolved?\n' + paths.join('\n'))) {
+            write({op: 'svn_resolve', mode:'working', paths});
+          }
+        }, !conflictCount),
+        action('Selected patch…', () => exportPatch(selected), !tracked.length),
+        action('All patches…', () => exportPatch(visibleChanges())),
+        branch('svn_branch', 'Create branch…'), branch('svn_switch', 'Switch…'), branch('svn_merge', 'Merge…'),
+        action('Repositories…', () => browseRepository(latestInfo?.url ?? '',
+          params => ctx.transport.request('host/vcs.svnBrowse', { root: latestStatus?.working_tree, ...params }), displaySnapshot)),
+        action('Open working copy…', () => ask('Working copy', ['Directory'], ([path]) => void runPanelAction(() => switchCopy(path)))),
+        action('Rescan nested copies', () => { closedCopies.clear(); void runPanelAction(() => discover(true)); }),
+        action(remoteRefresh ? 'Stop remote polling' : 'Poll remote every 5 min', () => { remoteRefresh = !remoteRefresh; rerender(); }),
+      );
+      if (selectedRoot) more.append(action('Close working copy', () => {
+        closedCopies.add(selectedRoot!);
+        void runPanelAction(() => switchCopy());
+      }));
+      if (sel?.kind === 'conflict' && !sel.is_directory) row1.append(mkActionBtn('resolve', true, () => {
+        activeDialog = { kind: 'resolve', path: sel.path };
+        rerender();
+      }));
+      row1.append(more);
+      if (snapshot) {
+        const filter = document.createElement('label');
+        filter.className = 'vp-vcs-check-lbl';
+        const check = document.createElement('input');
+        check.type = 'checkbox';
+        check.checked = projectOnly;
+        check.disabled = commitPending;
+        check.addEventListener('change', () => {
+          projectOnly = check.checked;
+          const visible = new Set(visibleChanges().map(c => c.path));
+          for (const p of checkedCommitPaths) if (!visible.has(p)) checkedCommitPaths.delete(p);
+          if (!visible.has(selectedChangePath ?? '')) {
+            selectedChangePath = visibleChanges()[0]?.path;
+            latestDiff = undefined;
+          }
+          rerender();
+        });
+        const label = document.createElement('span');
+        label.textContent = tr('projectOnly', 'Project files only');
+        filter.append(check, label);
+        row1.append(filter);
+      }
     }
 
     const row2 = document.createElement('div');
     row2.className = 'vp-vcs-action-row';
-    row2.append(
+    if (isGit) row2.append(
       mkActionBtn('fetch', isGit, () => void runPanelAction(() => writeFromPanel({ op: 'git_fetch' }))),
-      mkActionBtn('pull', backend !== 'none', () =>
-        void runPanelAction(() => writeFromPanel({ op: isSvn ? 'svn_update' : 'git_pull' })),
+      mkActionBtn('pull', true, () =>
+        void runPanelAction(() => writeFromPanel({ op: 'git_pull' })),
       ),
       mkActionBtn('push', isGit, () => void runPanelAction(() => writeFromPanel({ op: 'git_push' }))),
       mkActionBtn('branch', isGit, () => {
@@ -1283,11 +1620,21 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
       ),
     );
 
-    const capLine = document.createElement('div');
-    capLine.className = 'vp-vcs-capability-line';
-    capLine.textContent = getCapabilitySummaryLine(backend);
-
-    actionBar.append(row1, row2, capLine);
+    actionBar.append(row1);
+    if (isGit) {
+      const summary = document.createElement('summary');
+      summary.textContent = '···';
+      summary.title = 'Branches, remotes and other Git actions';
+      more.className = 'vp-vcs-more';
+      more.append(summary, row2);
+      row1.append(more);
+    }
+    if (backend === 'none') {
+      const hint = document.createElement('div');
+      hint.className = 'vp-vcs-capability-line';
+      hint.textContent = getCapabilitySummaryLine(backend);
+      actionBar.append(hint);
+    }
     parent.append(actionBar);
 
     // Inline Confirmation Gate Banner
@@ -1295,7 +1642,7 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
       const confirmBox = document.createElement('div');
       confirmBox.className = 'vp-vcs-confirm-box';
       const msg = document.createElement('span');
-      msg.textContent = pendingConfirm.prompt;
+      msg.textContent = [pendingConfirm.prompt, pendingConfirm.params.target, ...(pendingConfirm.params.paths ?? [])].filter(Boolean).join(' ');
       const okBtn = document.createElement('button');
       okBtn.type = 'button';
       okBtn.className = 'vp-btn vp-btn-sm vp-btn-danger';
@@ -1303,6 +1650,8 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
       okBtn.addEventListener('click', () => {
         if (!pendingConfirm) return;
         const confirmedParams: VcsWriteParams = { ...pendingConfirm.params, confirmed: true };
+        pendingConfirm = undefined;
+        rerender();
         void runPanelAction(() => writeFromPanel(confirmedParams));
       });
       const cancelBtn = document.createElement('button');
@@ -1330,7 +1679,7 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
       return;
     }
 
-    // VEdit 3-Column Layout: [Refs / SVN Info] | [Changes (+ Staged for Git)] | [Colorized Diff]
+    // Git keeps the refs and diff panes. SVN uses the editor for comparisons.
     const cols = document.createElement('div');
     cols.className = 'vp-vcs-columns';
 
@@ -1439,8 +1788,9 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
       col1Body.append(remSec);
     }
     col1.append(col1Title, col1Body);
+    if (isSvn) more.append(col1Body);
 
-    // Col 2: Changes (+ Staged section hidden on SVN, matching VEdit!)
+    // SVN selections are local to this panel. Git uses the index.
     const col2 = document.createElement('div');
     col2.className = 'vp-vcs-col vp-vcs-col-changes';
 
@@ -1452,29 +1802,22 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
 
       const ul = document.createElement('ul');
       ul.className = 'vp-vcs-changes';
+      ul.setAttribute('data-scroll', listTitle);
       if (list.length === 0) {
         const li = document.createElement('li');
         li.className = 'vp-vcs-ref-empty';
-        li.textContent = listTitle === 'Staged' ? 'No staged changes' : 'Working tree is clean';
+        li.textContent = listTitle === 'Staged' ? 'No staged changes' :
+          isSvn && checkedCommitPaths.size ? 'All changes selected' :
+          isSvn && projectOnly ? 'No project changes' : 'Working tree is clean';
         ul.append(li);
       } else {
-        for (const ch of list) {
+        const makeRow = (ch: VcsChange) => {
           const li = document.createElement('li');
           const isSel =
             selectedChangePath === ch.path && (isSvn || selectedChangeStaged === ch.staged);
           li.className = isSel ? 'vp-vcs-change-row vp-vcs-selected' : 'vp-vcs-change-row';
-          li.title = `${ch.path} (${ch.kind}) — click for diff, double-click to open, right-click for actions`;
-
-          const chk = document.createElement('input');
-          chk.type = 'checkbox';
-          chk.checked = checkedCommitPaths.has(ch.path);
-          chk.title = 'Include in selective Commit';
-          chk.addEventListener('click', (ev) => ev.stopPropagation());
-          chk.addEventListener('change', () => {
-            if (chk.checked) checkedCommitPaths.add(ch.path);
-            else checkedCommitPaths.delete(ch.path);
-            if (activeDialog?.kind === 'commit') rerender();
-          });
+          li.title = ch.path + ' (' + ch.kind + ') — ' + (isSvn && editorCanCompare()
+            ? 'double-click to compare, right-click for actions' : 'click for diff, double-click to open');
 
           const code = document.createElement('span');
           code.className = `vp-vcs-status-pill vp-vcs-kind-${ch.kind}`;
@@ -1482,31 +1825,134 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
 
           const pathSpan = document.createElement('span');
           pathSpan.className = 'vp-vcs-change-path';
-          pathSpan.textContent = ch.path;
+          if (isSvn && ch.path.includes('/')) {
+            const slash = ch.path.lastIndexOf('/');
+            const name = document.createElement('span');
+            name.textContent = ch.path.slice(slash + 1);
+            const folder = document.createElement('small');
+            folder.textContent = ch.path.slice(0, slash);
+            pathSpan.append(name, folder);
+          } else pathSpan.textContent = ch.path;
 
-          li.append(chk, code, pathSpan);
+          if (ch.is_directory) {
+            const label = document.createElement('small');
+            label.textContent = ch.kind === 'modified' ? 'Directory properties' : 'Directory';
+            pathSpan.append(label);
+            li.title = ch.path + ' (' + label.textContent + ') — double-click to view patch';
+          }
+          if (ch.changelist) {
+            const group = document.createElement('small');
+            group.textContent = '[' + ch.changelist + ']';
+            pathSpan.append(group);
+            li.title += ' · ' + ch.changelist;
+          }
+          if (isSvn) {
+            const included = checkedCommitPaths.has(ch.path);
+            const toggle = document.createElement('button');
+            toggle.type = 'button';
+            toggle.className = 'vp-vcs-select';
+            toggle.textContent = included ? '−' : '+';
+            toggle.title = included ? 'Remove from commit' : 'Include in commit';
+            toggle.setAttribute('aria-label', toggle.title + ' ' + ch.path);
+            toggle.disabled = commitPending || !canSelect(ch);
+            toggle.addEventListener('click', ev => {
+              ev.stopPropagation();
+              if (included) checkedCommitPaths.delete(ch.path);
+              else checkedCommitPaths.add(ch.path);
+              rerender();
+            });
+            li.append(code, pathSpan, toggle);
+          } else {
+            const chk = document.createElement('input');
+            chk.type = 'checkbox';
+            chk.checked = checkedCommitPaths.has(ch.path);
+            chk.title = 'Include in selective Commit';
+            chk.addEventListener('click', (ev) => ev.stopPropagation());
+            chk.addEventListener('change', () => {
+              if (chk.checked) checkedCommitPaths.add(ch.path);
+              else checkedCommitPaths.delete(ch.path);
+              rerender();
+            });
+            li.append(chk, code, pathSpan);
+          }
           li.addEventListener('click', () => {
             selectedChangePath = ch.path;
             selectedChangeStaged = ch.staged;
+            if (isSvn) {
+              parent.querySelector?.('.vp-vcs-selected')?.classList.remove('vp-vcs-selected');
+              li.classList?.add('vp-vcs-selected');
+              if (ch.is_directory) {
+                fileLabel.textContent = '';
+                return;
+              }
+              void inspectFile(ch.path, fileLabel);
+              if (editorCanCompare()) return;
+            }
             void runPanelAction(() => fetchDiff(ch.path, undefined, ch.staged));
           });
-          li.addEventListener('dblclick', () => openFileInEditor(ch.path));
+          li.addEventListener('dblclick', () => {
+            if (ch.is_directory) return exportPatch([ch]);
+            if (isSvn && editorCanCompare()) void runPanelAction(() => fetchDiff(ch.path));
+            else openFileInEditor(ch.path);
+          });
           li.addEventListener('contextmenu', (ev) => {
             ev.preventDefault();
             ev.stopPropagation();
             selectedChangePath = ch.path;
             selectedChangeStaged = ch.staged;
+            if (ch.is_directory) fileLabel.textContent = '';
+            else if (isSvn) void inspectFile(ch.path, fileLabel);
             showChangeContextMenu({ x: ev.clientX, y: ev.clientY }, ch);
           });
-          ul.append(li);
+          return li;
+        };
+        if (!isSvn || list.length <= 150) {
+          for (const ch of list) ul.append(makeRow(ch));
+        } else {
+          // Bound DOM work during refresh, selection and revert on large working copies.
+          const height = 26;
+          let start = -1;
+          const paint = (top: number) => {
+            const first = Math.max(0, Math.min(list.length - 1, Math.floor(top / height)) - 20);
+            if (first === start) return;
+            start = first;
+            const end = Math.min(list.length, first + Math.max(100, Math.ceil(ul.clientHeight / height) + 40));
+            const spacer = (rows: number) => {
+              const el = document.createElement('li');
+              el.style.height = rows * height + 'px';
+              el.setAttribute('aria-hidden', 'true');
+              return el;
+            };
+            ul.replaceChildren(spacer(first), ...list.slice(first, end).map(makeRow), spacer(list.length - end));
+          };
+          paint(positions.get(listTitle)?.[1] ?? 0);
+          ul.addEventListener('scroll', () => paint(ul.scrollTop));
         }
       }
       col2.append(ul);
     };
 
     if (isSvn) {
-      // SVN hides Staged list completely (exact VEdit UX).
-      renderChangeList('Changes', changes);
+      col2.className = 'vp-vcs-svn-list';
+      if (checkedCommitPaths.size) renderChangeList('Selected', changes.filter(c => checkedCommitPaths.has(c.path)));
+      renderChangeList('Changes', changes.filter(c => !checkedCommitPaths.has(c.path)));
+      parent.append(col2);
+      if (sel?.is_directory) return;
+      if (canCompareSvnInEditor()) {
+        if (sel && !sel.untracked) {
+          const compare = document.createElement('button');
+          compare.type = 'button';
+          compare.className = 'vp-btn vp-btn-sm';
+          compare.textContent = sel.kind === 'conflict' ? 'Open Three-Way Merge' : 'Compare with BASE';
+          compare.addEventListener('click', () => {
+            const current = selectedChange();
+            if (current?.is_directory) exportPatch([current]);
+            else if (current && !current.untracked) void runPanelAction(() => fetchDiff(current.path));
+          });
+          more.append(compare);
+        }
+        return;
+      }
     } else {
       renderChangeList('Changes', changes.filter((c) => !c.staged));
       renderChangeList('Staged', changes.filter((c) => c.staged));
@@ -1518,8 +1964,7 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
     const diffHdr = document.createElement('div');
     diffHdr.className = 'vp-vcs-col-title vp-vcs-diff-title';
     const diffLbl = document.createElement('span');
-    const useVEdit = canCompareSvnInEditor();
-    diffLbl.textContent = useVEdit ? 'VEdit' : latestDiff?.path ? `Diff — ${latestDiff.path}` : 'Diff';
+    diffLbl.textContent = latestDiff?.path ? `Diff — ${latestDiff.path}` : 'Diff';
     diffHdr.append(diffLbl);
     if (selectedChangePath) {
       const quickBtns = document.createElement('span');
@@ -1544,38 +1989,108 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
     }
     const diffBody = document.createElement('div');
     diffBody.className = 'vp-vcs-diff';
-    if (useVEdit) {
-      if (sel) {
-        const action = document.createElement('button');
-        action.type = 'button';
-        action.className = 'vp-btn vp-btn-sm vp-btn-primary';
-        action.textContent = sel.kind === 'conflict' ? 'Open Three-Way Merge' : 'Compare with BASE';
-        action.addEventListener('click', () => void runPanelAction(() => fetchDiff(sel.path)));
-        const pathLabel = document.createElement('p');
-        pathLabel.textContent = sel.path;
-        diffBody.append(pathLabel, action);
-      } else {
-        diffBody.textContent = 'Select a changed file to compare in VEdit.';
-      }
-    } else {
-      renderColorizedDiff(
-        diffBody,
-        latestDiff?.patch ?? '',
-        latestDiff?.note
-          ? `${latestDiff.path}: ${latestDiff.note}`
-          : selectedChangePath
-            ? 'No textual diff (untracked or unchanged).'
-            : 'Select a changed file to inspect its unified diff.',
-      );
-    }
+    renderColorizedDiff(
+      diffBody,
+      latestDiff?.patch ?? '',
+      latestDiff?.note
+        ? `${latestDiff.path}: ${latestDiff.note}`
+        : selectedChangePath
+          ? 'No textual diff (untracked or unchanged).'
+          : 'Select a changed file to inspect its unified diff.',
+    );
     col3.append(diffHdr, diffBody);
+    if (isSvn) { parent.append(col3); return; }
 
     cols.append(col1, col2, col3);
     parent.append(cols);
   };
 
+  const relativeFile = (path: string) => {
+    if (!path.startsWith('/')) return path;
+    const root = latestStatus?.working_tree ?? snapshot?.rootDir;
+    const prefix = root?.replace(/\/+$/, '') + '/';
+    if (!root || !path.startsWith(prefix)) throw new Error('File is outside this working copy.');
+    return path.slice(prefix.length);
+  };
+
+  const followEditor = (path = ctx.get?.('editor')?.getActiveDocument?.()?.path) => {
+    const prefix = latestStatus?.working_tree?.replace(/\/+$/, '') + '/';
+    if (!path || (!path.startsWith(prefix) && !ctx.get?.('editor')?.getActiveDocument?.())) {
+      fileVersion++;
+      latestFileLog = undefined;
+      historyFilePath = '';
+      rerender();
+      return;
+    }
+    const file = path.startsWith(prefix) ? path.slice(prefix.length) : path;
+    if (latestFileLog && fileRoot + '/' + latestFileLog.path === path) return;
+    positions.delete('file-history');
+    void runPanelAction(() => fetchLog({ path: file, active_file: path, limit: HISTORY_PAGE_SIZE }));
+  };
+
+  let snapshotId = 0;
+  const openSnapshot = async (query: SvnComparisonQuery) => {
+    const result = await ctx.transport.request<SvnComparisonQuery, SvnComparisonResult>('host/vcs.svnCompare', query);
+    const side = result.comparison?.right;
+    if (!side || disposed) return;
+    displaySnapshot(query.path + ' · ' + side.title, side.text);
+  };
+  const displaySnapshot = (title: string, text: string) => {
+    if (disposed) return;
+    const id = 'svn-snapshot-' + ++snapshotId;
+    const unregister = ctx.layout.registerPanelComponent(id, host => {
+      const pre = document.createElement('pre');
+      pre.className = 'vp-svn-snapshot';
+      pre.textContent = text;
+      host.append(pre);
+      return () => { pre.remove(); unregister(); };
+    });
+    ctx.layout.openPanel({ id, component: id, title, location: 'center' });
+  };
+
+  const bindHistoryFile = (button: HTMLButtonElement, file: HistoryFile) => {
+    const compare = (q: SvnComparisonQuery) => void runPanelAction(() => compareSvn(q));
+    button.addEventListener('dblclick', () => compare(fileQuery(file, 'BEFORE', file.revision)));
+    button.addEventListener('keydown', ev => {
+      if (ev.key === 'Enter') compare(fileQuery(file, 'BEFORE', file.revision));
+    });
+    button.addEventListener('contextmenu', ev => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      ctx.get('contextMenu')?.show({ x: ev.clientX, y: ev.clientY }, revisionMenu(file, compare,
+        q => void runPanelAction(() => openSnapshot(q)),
+        () => void runPanelAction(() => ctx.command.executeCommand('editor.openFile', file.root + '/' + file.path)),
+        full => {
+          if (!full) return copyText(file.revision.replace(/^r/, ''));
+          void runPanelAction(async () => {
+            const detail = await ctx.transport.request<Record<string, unknown>, VcsCommitDetailResponse>(
+              'host/vcs.show', { root: file.root, revision: file.revision, include_patch: false });
+            copyText(detail.message);
+          });
+        }));
+    });
+  };
+
+  const switchHistory = (project: boolean) => {
+    if (project !== projectHistory) {
+      projectHistory = project;
+      historyQuery = '';
+      historyOffset = 0;
+      selectedHistoryHash = latestLog = latestCommitDetail = undefined;
+      compareSelection.length = 0;
+      detailVersion++;
+      logVersion++;
+    }
+    activeTab = 'history';
+    historySubTab = 'commit';
+    rerender();
+    if (!latestLog && latestStatus && latestStatus.backend !== 'none') {
+      void runPanelAction(() => fetchLog({ offset: 0, limit: HISTORY_PAGE_SIZE }));
+    }
+  };
+
   const renderHistoryTab = (parent: HTMLElement): void => {
-    const backend = latestStatus?.backend ?? 'none';
+    const backend = (historySubTab === 'file-history' && latestFileLog?.log.backend) || latestStatus?.backend || 'none';
     if (backend === 'none') {
       const empty = document.createElement('div');
       empty.className = 'vp-empty-state';
@@ -1591,6 +2106,7 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
     qIn.className = 'vp-input';
     qIn.placeholder = 'Search commit messages / authors…';
     qIn.value = historyQuery;
+    qIn.addEventListener('input', () => { historyQuery = qIn.value; });
     const searchBtn = document.createElement('button');
     searchBtn.type = 'submit';
     searchBtn.className = 'vp-btn vp-btn-sm vp-btn-primary';
@@ -1639,7 +2155,8 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
         fetchLog({ offset: nextOff, limit: HISTORY_PAGE_SIZE, query: historyQuery || undefined }),
       );
     });
-    const commits = latestLog?.commits ?? [];
+    const fileView = backend === 'svn' && historySubTab === 'file-history';
+    const commits = fileView ? [] : latestLog?.commits ?? [];
     const pageLbl = document.createElement('span');
     pageLbl.className = 'vp-vcs-page-label';
     pageLbl.textContent =
@@ -1661,8 +2178,9 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
     fileHistBtn.textContent = 'File history';
     fileHistBtn.addEventListener('click', () => {
       const p = pathIn.value.trim();
-      if (!p) return;
-      void runPanelAction(() => fetchLog({ path: p, limit: HISTORY_PAGE_SIZE }));
+      if (!p) return followEditor();
+      void runPanelAction(() => fetchLog({ path: p, root: fileView && latestFileLog?.path === p ? fileRoot : undefined,
+        limit: HISTORY_PAGE_SIZE }));
     });
 
     const blameBtn = document.createElement('button');
@@ -1672,7 +2190,7 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
     blameBtn.addEventListener('click', () => {
       const p = pathIn.value.trim();
       if (!p) return;
-      void runPanelAction(() => fetchBlame(p));
+      void runPanelAction(() => fetchBlame(p, fileView ? fileRoot : undefined));
     });
 
     const compareBtn = document.createElement('button');
@@ -1686,8 +2204,19 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
       }
     });
 
-    toolsRow.append(prevBtn, nextBtn, pageLbl, pathIn, fileHistBtn, blameBtn, compareBtn);
-    parent.append(searchForm, toolsRow);
+    if (fileView) {
+      toolsRow.append(pathIn, fileHistBtn, blameBtn);
+      parent.append(toolsRow);
+      if (canCompareSvnInEditor() && latestFileLog) {
+        const path = latestFileLog.path;
+        parent.append(fileSelection.controls((from, to) => void runPanelAction(() =>
+          compareSvn({ root: fileRoot, path, from, to, file: {} }))));
+      }
+    } else {
+      toolsRow.append(prevBtn, nextBtn, pageLbl, compareBtn);
+      if (backend !== 'svn' || historySubTab === 'blame') toolsRow.append(pathIn, fileHistBtn, blameBtn);
+      parent.append(searchForm, toolsRow);
+    }
 
     if (panelError) {
       const err = document.createElement('div');
@@ -1778,12 +2307,15 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
       b.addEventListener('click', () => {
         historySubTab = id;
         rerender();
+        if (id === 'file-history' && ctx.get?.('editor')?.getActiveDocument?.()) followEditor();
       });
       subTabs.append(b);
     }
 
     const detailBody = document.createElement('div');
     detailBody.className = 'vp-vcs-diff';
+    detailBody.setAttribute('data-scroll', historySubTab);
+    if (fileView || (projectHistory && historySubTab === 'commit')) subTabs.hidden = true;
 
     if (historySubTab === 'commit') {
       if (!latestCommitDetail) {
@@ -1798,7 +2330,7 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
           '',
           latestCommitDetail.message,
         ];
-        if (latestCommitDetail.changed_paths.length > 0) {
+        if (!canCompareSvnInEditor() && latestCommitDetail.changed_paths.length > 0) {
           lines.push('', 'Changed paths:', ...latestCommitDetail.changed_paths.map((p) => `  ${p}`));
         }
         meta.textContent = lines.join('\n');
@@ -1812,7 +2344,29 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
           compare.disabled = !(rev > 0);
           compare.addEventListener('click', () =>
             void runPanelAction(() => fetchCompare(String(rev - 1), String(rev))));
-          patchEl.append(compare);
+          if (!projectHistory) patchEl.append(compare);
+          const url = latestInfo?.url;
+          const root = latestInfo?.repo_root;
+          let prefix = url && root && url.startsWith(root) ? url.slice(root.length) : '';
+          try { prefix = decodeURIComponent(prefix); } catch { /* Preserve literal percent signs. */ }
+          prefix = prefix.replace(/\/+$/, '') + '/';
+          for (const entry of latestCommitDetail.changed_paths) {
+            const file = entry.replace(/^[AMDR] /, '');
+            const local = file.startsWith(prefix) ? file.slice(prefix.length) : file;
+            if (projectHistory && (local.startsWith('/') || (scopePath() && !local.startsWith(scopePath() + '/')))) continue;
+            const link = document.createElement('button');
+            link.className = 'vp-vcs-history-file';
+            link.textContent = entry;
+            link.disabled = local.startsWith('/') || rev < 1;
+            link.title = link.disabled ? 'Outside this working copy' : 'Compare ' + local + ' in VEdit';
+            const source = latestCommitDetail.copy_sources?.[file];
+            if (source) link.textContent += ' ← ' + source[0] + ' @ r' + source[1];
+            if (!link.disabled) bindHistoryFile(link, {
+              path: local, root: latestStatus!.working_tree!, revision: latestCommitDetail.revision,
+              repositoryPath: file, action: entry[0], source,
+            });
+            patchEl.append(link);
+          }
         } else {
           renderColorizedDiff(patchEl, latestCommitDetail.patch, latestCommitDetail.note ?? '(no patch)');
         }
@@ -1820,18 +2374,49 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
       }
     } else if (historySubTab === 'file-history') {
       if (!latestFileLog) {
-        detailBody.textContent = 'Enter a repo-relative file path above and click "File history" (or right-click a file).';
+        detailBody.textContent = panelError ? '' : historyFilePath ? 'Loading ' + historyFilePath + '…' : 'Open a file in VEdit or enter a path above.';
       } else {
-        const pre = document.createElement('pre');
-        pre.className = 'vp-vcs-commit-meta';
-        pre.textContent = [
-          `History of ${latestFileLog.path} (${latestFileLog.log.commits.length} commit(s))`,
-          '',
-          ...latestFileLog.log.commits.map(
-            (c) => `${c.short_hash.padEnd(10)} ${formatEpoch(c.time)}  ${c.author.padEnd(14)} ${c.subject}`,
-          ),
-        ].join('\n');
-        detailBody.append(pre);
+        const { path, log } = latestFileLog;
+        const title = document.createElement('strong');
+        title.textContent = path;
+        if (fileRevision?.path === fileRoot + '/' + path) {
+          title.textContent += ' · BASE ' + fileRevision.base + ' · Last changed ' + fileRevision.changed;
+        }
+        detailBody.append(title);
+        for (const c of log.commits) {
+          const item = document.createElement('button');
+          item.className = 'vp-vcs-history-file';
+          item.textContent = `${c.short_hash} · ${c.author} · ${formatEpoch(c.time)}\n${c.subject}`;
+          if (canCompareSvnInEditor()) {
+            const row = document.createElement('div');
+            row.className = 'vp-svn-revision';
+            const checkbox = document.createElement('input');
+            checkbox.type = 'checkbox';
+            checkbox.title = 'Select ' + c.hash + ' for comparison';
+            checkbox.checked = fileSelection.includes(c.hash);
+            checkbox.addEventListener('change', () => { fileSelection.check(c.hash, checkbox.checked); rerender(); });
+            item.title = 'Double-click to compare with the previous file revision. Right-click for more actions.';
+            item.addEventListener('click', () => {
+              for (const el of detailBody.querySelectorAll?.('.vp-vcs-selected') ?? []) el.classList.remove('vp-vcs-selected');
+              item.classList?.add('vp-vcs-selected');
+            });
+            bindHistoryFile(item, { root: fileRoot, path, revision: c.hash });
+            row.append(checkbox, item);
+            detailBody.append(row);
+          } else {
+            item.addEventListener('click', () => void runPanelAction(() => fetchCommitDetail(c.hash)));
+            detailBody.append(item);
+          }
+        }
+        if (!log.commits.length) detailBody.append(log.note || 'No revisions for this file.');
+        for (const [label, offset] of [['Previous', log.offset - HISTORY_PAGE_SIZE], ['Next', log.offset + HISTORY_PAGE_SIZE]] as const) {
+          if (offset < 0 || (label === 'Next' && !log.has_more)) continue;
+          const page = document.createElement('button');
+          page.className = 'vp-btn vp-btn-sm';
+          page.textContent = label;
+          page.onclick = () => void runPanelAction(() => fetchLog({ path, root: fileRoot, offset, limit: HISTORY_PAGE_SIZE }));
+          detailBody.append(page);
+        }
       }
     } else if (historySubTab === 'blame') {
       if (!latestBlame) {
@@ -1880,25 +2465,38 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
     }
 
     detailPane.append(subTabs, detailBody);
-    split.append(tableWrap, detailPane);
+    if (fileView) {
+      split.className += ' vp-vcs-file-history';
+      split.append(detailPane);
+    } else split.append(tableWrap, detailPane);
     parent.append(split);
   };
 
+  const positions = new Map<string, [number, number]>();
   const rerender = (): void => {
     if (disposed || !container) return;
+    const scrollable = '.vp-vcs-tab-body,.vp-vcs-changes,.vp-vcs-svn-list,.vp-vcs-history-table-wrap,.vp-vcs-diff,.vp-vcs-col-body';
+    const key = (el: HTMLElement) => el.getAttribute('data-scroll') || el.className;
+    for (const el of container.querySelectorAll?.<HTMLElement>(scrollable) ?? []) {
+      positions.set(key(el), [el.scrollLeft, el.scrollTop]);
+    }
+    const focused = document.activeElement;
+    const input = focused && container.contains(focused) && (focused.tagName === 'TEXTAREA' || focused.tagName === 'INPUT')
+      ? focused as HTMLInputElement : undefined;
+    const selection = input && [input.selectionStart, input.selectionEnd] as const;
     container.innerHTML = '';
 
     const root = document.createElement('div');
     root.className = 'vp-vcs-panel';
 
-    // Top-level VEdit Tab Bar: "Working tree" | "History"
+    // Separate file history follows editor focus without disturbing the project log.
     const tabBar = document.createElement('div');
     tabBar.className = 'vp-vcs-tabs';
 
     const wtTab = document.createElement('button');
     wtTab.type = 'button';
     wtTab.className = activeTab === 'working-tree' ? 'vp-vcs-tab-btn vp-vcs-tab-active' : 'vp-vcs-tab-btn';
-    wtTab.textContent = 'Working tree';
+    wtTab.textContent = tr('workingTree', 'Working tree');
     wtTab.addEventListener('click', () => {
       activeTab = 'working-tree';
       rerender();
@@ -1906,21 +2504,35 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
 
     const histTab = document.createElement('button');
     histTab.type = 'button';
-    histTab.className = activeTab === 'history' ? 'vp-vcs-tab-btn vp-vcs-tab-active' : 'vp-vcs-tab-btn';
-    histTab.textContent = 'History';
-    histTab.addEventListener('click', () => {
-      activeTab = 'history';
-      rerender();
-      if (!latestLog && latestStatus?.backend !== 'none') {
-        void runPanelAction(() => fetchLog({ offset: 0, limit: HISTORY_PAGE_SIZE }));
-      }
-    });
-
+    const showingFile = latestStatus?.backend === 'svn' && activeTab === 'history' && historySubTab === 'file-history';
+    histTab.className = activeTab === 'history' && !projectHistory && !showingFile ? 'vp-vcs-tab-btn vp-vcs-tab-active' : 'vp-vcs-tab-btn';
+    histTab.textContent = tr('history', 'History');
+    histTab.addEventListener('click', () => switchHistory(false));
     tabBar.append(wtTab, histTab);
+    if (latestStatus?.backend === 'svn') {
+      const project = document.createElement('button');
+      project.className = activeTab === 'history' && projectHistory && !showingFile ? 'vp-vcs-tab-btn vp-vcs-tab-active' : 'vp-vcs-tab-btn';
+      project.textContent = tr('projectHistory', 'Project History');
+      project.title = 'All files under ' + (scopePath() || latestStatus.working_tree);
+      project.addEventListener('click', () => switchHistory(true));
+      tabBar.append(project);
+      const file = document.createElement('button');
+      file.className = showingFile ? 'vp-vcs-tab-btn vp-vcs-tab-active' : 'vp-vcs-tab-btn';
+      file.textContent = tr('fileHistory', 'File history');
+      file.addEventListener('click', () => {
+        activeTab = 'history';
+        historySubTab = 'file-history';
+        rerender();
+        followEditor();
+      });
+      tabBar.append(file);
+    }
     root.append(tabBar);
 
     const body = document.createElement('div');
     body.className = 'vp-vcs-tab-body';
+    body.setAttribute('data-scroll', activeTab);
+    if (latestStatus?.backend === 'svn') body.className += ' vp-vcs-svn';
     if (activeTab === 'working-tree') {
       renderWorkingTreeTab(body);
     } else {
@@ -1928,9 +2540,32 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
     }
     root.append(body);
     container.append(root);
+    for (const el of container.querySelectorAll?.<HTMLElement>(scrollable) ?? []) {
+      const pos = positions.get(key(el));
+      if (pos) [el.scrollLeft, el.scrollTop] = pos;
+    }
+    if (input && selection && selection[0] !== null && selection[1] !== null) {
+      const next = [...container.querySelectorAll<HTMLInputElement>('input,textarea')].find(el =>
+        el.tagName === input.tagName && el.placeholder === input.placeholder);
+      next?.focus({ preventScroll: true });
+      next?.setSelectionRange(selection[0], selection[1]);
+    }
   };
 
   // ---------------- Commands ----------------
+  for (const [id, title] of [['vcs.activeBase', 'Current File: Compare With SVN BASE'],
+    ['vcs.activeHistory', 'Current File: SVN History']] as const) {
+    ctx.command.registerCommand({ id, title, category: 'VCS', handler: async () => {
+      const path = ctx.get?.('editor')?.getActiveDocument?.()?.path;
+      if (!path) throw new Error('Open a file in VEdit first.');
+      const info = await readLocal(path);
+      const root = info.working_tree;
+      if (!root || !path.startsWith(root + '/')) throw new Error('No SVN working copy for the active file.');
+      const file = path.slice(root.length + 1);
+      if (id === 'vcs.activeBase') return compareSvn({ root, path: file });
+      return fetchLog({ root, path: file, limit: HISTORY_PAGE_SIZE });
+    } });
+  }
   ctx.command.registerCommand({
     id: 'vcs.status',
     title: 'VCS: Refresh Repository Status',
@@ -1979,7 +2614,8 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
         throw new Error('vcs.fileHistory requires a relative path string');
       }
       return fetchLog({
-        path,
+        path: relativeFile(path),
+        ...(path.startsWith('/') && latestStatus?.backend === 'svn' ? { active_file: path } : {}),
         root: typeof root === 'string' ? root : undefined,
         limit: HISTORY_PAGE_SIZE,
       });
@@ -2018,7 +2654,7 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
       if (typeof path !== 'string' || !path.trim()) {
         throw new Error('vcs.blame requires a relative path string');
       }
-      return fetchBlame(path, typeof root === 'string' ? root : undefined);
+      return fetchBlame(relativeFile(path), typeof root === 'string' ? root : undefined);
     },
   });
 
@@ -2040,9 +2676,11 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
     category: 'VCS',
     handler: () => ({
       latestStatus,
+      fileRevision,
       latestInfo,
       latestDiff,
       latestLog,
+      latestFileLog,
       latestCommitDetail,
       latestBlame,
       pendingConfirm,
@@ -2052,6 +2690,8 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
   ctx.layout.registerPanelComponent('vcs-panel', (el) => {
     container = el;
     rerender();
+    if (snapshot && !latestStatus && !loading) void refreshAll().catch(reportError);
+    if (snapshot && !copies.length && typeof window !== 'undefined') void discover().catch(() => {});
     if (latestStatus && latestStatus.backend !== 'none' && !latestInfo) {
       void fetchInfo();
     }
@@ -2069,7 +2709,51 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
     });
   }
 
+  if (typeof window !== 'undefined') {
+    let tick = 0;
+    const timer = window.setInterval(() => {
+      if (disposed || !container?.isConnected || loading || commitPending || pendingConfirm || activeDialog ||
+          latestStatus?.backend !== 'svn' || document.hidden || container.contains(document.activeElement) ||
+          container.querySelector('details[open]')) return;
+      void fetchStatus(selectedRoot, remoteRefresh && ++tick % 10 === 0).then(() => fetchInfo()).catch(() => {});
+    }, 30000);
+    ctx.effect(() => () => window.clearInterval(timer));
+  }
+  ctx.on('i18n/changed', rerender);
+  ctx.on('editor/activeDocumentChanged', doc => {
+    void refreshFileRevision(doc?.path);
+    if (latestStatus?.backend !== 'svn' && latestFileLog?.log.backend !== 'svn') return;
+    fileVersion++;
+    latestFileLog = undefined;
+    if (activeTab === 'history' && historySubTab === 'file-history') followEditor(doc?.path);
+  });
   ctx.on('workspace/snapshotChanged', (snap) => {
+    const moved = snapshot?.rootDir !== snap.rootDir;
+    syncProject(snap);
+    infoVersion++;
+    fileVersion++;
+    logVersion++;
+    detailVersion++;
+    if (moved) {
+      selectedRoot = undefined;
+      copies = [];
+      closedCopies.clear();
+      remoteRefresh = false;
+      lastMessage = '';
+      revisionGeneration++;
+      fileRevision = undefined;
+      projectHistory = false;
+      latestStatus = undefined;
+      latestDiff = undefined;
+      pendingConfirm = undefined;
+      activeDialog = undefined;
+      commitDraft = '';
+      historyFilePath = '';
+      historyOffset = 0;
+      checkedCommitPaths.clear();
+      rerender();
+      positions.clear();
+    }
     latestInfo = undefined;
     latestLog = undefined;
     latestFileLog = undefined;
@@ -2079,16 +2763,21 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
     svnFiles = undefined;
     comparisonGeneration++;
     selectedChangePath = undefined;
-    checkedCommitPaths.clear();
     compareSelection.length = 0;
-    void fetchStatus(snap.rootDir)
+    void fetchStatus(selectedRoot ?? snap.rootDir)
       .then(() => {
-        if (container) void fetchInfo(snap.rootDir);
+        if (snapshot !== snap) return;
+        if ((moved || !copies.length) && typeof window !== 'undefined') void discover().catch(() => {});
+        if (container || latestStatus?.backend === 'svn') void fetchInfo(selectedRoot ?? snap.rootDir);
+        if (activeTab === 'history') {
+          if (historySubTab === 'file-history') followEditor();
+          else void runPanelAction(() => fetchLog({ limit: HISTORY_PAGE_SIZE }));
+        }
       })
       .catch(() => {});
   });
   ctx.on('editor/bufferDirty', (ev) => {
-    if (!ev.isDirty) {
+    if (!ev.isDirty && !reverting.has(ev.uri.replace(/^file:\/\//, ''))) {
       void fetchStatus().catch(() => {});
     }
   });

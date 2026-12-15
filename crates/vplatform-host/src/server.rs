@@ -66,6 +66,7 @@ pub struct HostServer {
     workspace: Option<WorkspaceSession>,
     published_tree: Arc<Mutex<Option<PublishedTree>>>,
     search_replace: ReplaceSession,
+    vcs_workers: BTreeMap<&'static str, mpsc::SyncSender<VcsRequest>>,
     fim_settings: FimSettings,
     fim_generation: Arc<AtomicU64>,
     fim_in_flight: Arc<AtomicUsize>,
@@ -134,6 +135,7 @@ impl HostServer {
             workspace: None,
             published_tree: Arc::default(),
             search_replace: ReplaceSession::default(),
+            vcs_workers: BTreeMap::new(),
             fim_settings: FimSettings::disabled(),
             fim_generation: Arc::new(AtomicU64::new(0)),
             fim_in_flight: Arc::new(AtomicUsize::new(0)),
@@ -194,8 +196,14 @@ impl HostServer {
                 (reply_opt(id, res), false)
             }
             "host/daemon.request" => {
-                let res = self.on_daemon_request(&params);
-                (reply_opt(id, res), false)
+                let res = self.on_daemon_request(&params, id.as_ref());
+                match res {
+                    Ok(None) => (None, false),
+                    other => (
+                        reply_opt(id, other.map(|v| v.unwrap_or(Value::Null))),
+                        false,
+                    ),
+                }
             }
             "host/daemon.notify" => {
                 let res = self.on_daemon_notify(&params);
@@ -351,41 +359,8 @@ impl HostServer {
                 let res = self.on_search_replace(&params);
                 (reply_opt(id, res), false)
             }
-            "host/vcs.status" => {
-                let res = self.on_vcs_status(&params);
-                (reply_opt(id, res), false)
-            }
-            "host/vcs.info" => {
-                let res = self.on_vcs_info(&params);
-                (reply_opt(id, res), false)
-            }
-            "host/vcs.diff" => {
-                let res = self.on_vcs_diff(&params);
-                (reply_opt(id, res), false)
-            }
-            "host/vcs.log" => {
-                let res = self.on_vcs_log(&params);
-                (reply_opt(id, res), false)
-            }
-            "host/vcs.show" => {
-                let res = self.on_vcs_show(&params);
-                (reply_opt(id, res), false)
-            }
-            "host/vcs.compare" => {
-                let res = self.on_vcs_compare(&params);
-                (reply_opt(id, res), false)
-            }
-            "host/vcs.svnCompare" => {
-                let res = self.on_vcs_svn_compare(&params);
-                (reply_opt(id, res), false)
-            }
-            "host/vcs.blame" => {
-                let res = self.on_vcs_blame(&params);
-                (reply_opt(id, res), false)
-            }
-            "host/vcs.write" => {
-                let res = self.on_vcs_write(&params);
-                (reply_opt(id, res), false)
+            method if method.starts_with("host/vcs.") => {
+                (self.dispatch_vcs(id, method, params), false)
             }
             "host/fim.configure" => {
                 let res = self.on_fim_configure(&params);
@@ -546,7 +521,11 @@ impl HostServer {
         }
     }
 
-    fn on_daemon_request(&self, params: &Value) -> Result<Value, (i32, String)> {
+    fn on_daemon_request(
+        &self,
+        params: &Value,
+        id: Option<&Value>,
+    ) -> Result<Option<Value>, (i32, String)> {
         self.require_daemon_session(params)?;
         let daemon_id = params
             .get("daemon_id")
@@ -557,12 +536,36 @@ impl HostServer {
             .and_then(Value::as_str)
             .ok_or_else(|| (-32602, "missing 'method'".to_string()))?;
         let inner_params = params.get("params").cloned().unwrap_or(Value::Null);
-        self.supervisor.request(
-            daemon_id,
-            params.get("generation").and_then(Value::as_u64),
-            method,
-            inner_params,
-        )
+        let generation = params.get("generation").and_then(Value::as_u64);
+        let Some(timeout) = params.get("timeout_ms") else {
+            return self
+                .supervisor
+                .request(daemon_id, generation, method, inner_params)
+                .map(Some);
+        };
+        let timeout = timeout
+            .as_u64()
+            .ok_or_else(|| (-32602, "timeout_ms must be a non-negative integer".into()))?;
+        // Submit in stream order, then free the dispatcher for stop, status and filesystem calls.
+        let pending = self
+            .supervisor
+            .submit(daemon_id, generation, method, inner_params)?;
+        let notify = Arc::clone(&self.notify_sink);
+        let closing = Arc::clone(&self.shutting_down);
+        let id = id.cloned();
+        let method = method.to_owned();
+        thread::Builder::new()
+            .name("vp-daemon-reply".into())
+            .spawn(move || {
+                let result = pending.wait(&method, timeout);
+                if !closing.load(Ordering::Acquire)
+                    && let Some(reply) = reply_opt(id, result)
+                {
+                    notify(reply);
+                }
+            })
+            .map_err(|e| (-32012, e.to_string()))?;
+        Ok(None)
     }
 
     fn on_daemon_notify(&self, params: &Value) -> Result<Value, (i32, String)> {
@@ -720,13 +723,27 @@ impl HostServer {
     }
 
     fn on_workspace_save_project(&mut self, params: Value) -> Result<Value, (i32, String)> {
-        let edit = serde_json::from_value(params)
-            .map_err(|e| (-32602, format!("Invalid project settings: {e}")))?;
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct FileEdit {
+            snapshot_id: String,
+            source_path: String,
+            included: bool,
+        }
         let session = self
             .workspace
             .as_mut()
             .ok_or_else(|| (-32041, "no active workspace open".to_string()))?;
-        let result = session.save_project(edit).map_err(|e| (-32042, e))?;
+        let result = if params.get("sourcePath").is_some() {
+            let edit: FileEdit = serde_json::from_value(params)
+                .map_err(|e| (-32602, format!("Invalid project file: {e}")))?;
+            session.set_project_file(&edit.snapshot_id, &edit.source_path, edit.included)
+        } else {
+            let edit = serde_json::from_value(params)
+                .map_err(|e| (-32602, format!("Invalid project settings: {e}")))?;
+            session.save_project(edit)
+        }
+        .map_err(|e| (-32042, e))?;
         self.emit_workspace_snapshot(&result.snapshot);
         serde_json::to_value(result).map_err(|e| (-32000, e.to_string()))
     }
@@ -952,8 +969,13 @@ impl HostServer {
             .and_then(Value::as_str)
             .ok_or_else(|| (-32602, "missing 'path' parameter".to_string()))?;
         let path = resolve_file_uri_or_path(raw_path)?;
-        let meta = std::fs::metadata(&path)
-            .map_err(|e| (-32043, format!("cannot stat '{}': {e}", path.display())))?;
+        let meta = match std::fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound && params["optional"] == true => {
+                return Ok(Value::Null);
+            }
+            Err(e) => return Err((-32043, format!("cannot stat '{}': {e}", path.display()))),
+        };
         if !meta.is_file() {
             return Err((-32043, format!("not a regular file: '{}'", path.display())));
         }
@@ -1009,6 +1031,16 @@ impl HostServer {
                 -32046,
                 format!("parent directory does not exist: '{}'", parent.display()),
             ));
+        }
+        if let Some(expected) = params.get("expected_text") {
+            let original = expected
+                .as_str()
+                .ok_or_else(|| (-32602, "expected_text must be a string".to_string()))?;
+            if path.is_symlink()
+                || std::fs::read(&path).as_deref().ok() != Some(original.as_bytes())
+            {
+                return Err((-32047, "File changed on disk. Reload before saving.".into()));
+            }
         }
         let existing_perms = std::fs::metadata(&path).ok().map(|m| m.permissions());
         // Atomic write via sibling temp file + rename so crashes never truncate source files.
@@ -1208,6 +1240,30 @@ impl HostServer {
         let (_root, path) = self.require_workspace_contained_path(raw_path, false)?;
         let meta = std::fs::symlink_metadata(&path)
             .map_err(|e| (-32043, format!("cannot stat '{}': {e}", path.display())))?;
+        if params["unversioned_only"] == true {
+            if !meta.is_file() || path != Path::new(raw_path) {
+                return Err((-32047, "Expected a regular unversioned file".into()));
+            }
+            let status = vp_vcs::status_with(
+                path.parent().unwrap_or(&path),
+                &HostCleanVcsRunner {
+                    env_snap: &self.env_snap,
+                },
+            );
+            if status.backend != vp_vcs::Backend::Svn
+                || !status.working_tree.is_some_and(|root| {
+                    status
+                        .changes
+                        .iter()
+                        .any(|ch| ch.untracked && root.join(&ch.path) == path)
+                })
+            {
+                return Err((-32047, "The file is no longer unversioned".into()));
+            }
+            return std::fs::remove_file(path)
+                .map(|()| json!({"deleted":true}))
+                .map_err(|e| (-32047, e.to_string()));
+        }
         if meta.is_dir() {
             std::fs::remove_dir_all(&path).map_err(|e| {
                 (
@@ -1428,6 +1484,102 @@ impl HostServer {
             .map_err(|e| (-32061, format!("failed to serialize replace outcome: {e}")))
     }
 
+    /// Keep repository and network waits off the control stream. In particular a
+    /// slow log must not hold up a local revert, typing or opening another file.
+    fn dispatch_vcs(&mut self, id: Option<Value>, method: &str, params: Value) -> Option<Value> {
+        let lane = match method {
+            "host/vcs.write" => "write",
+            "host/vcs.info" if params.get("local_file").is_some() => "file",
+            "host/vcs.status"
+                if params["check_remote"] == true || params["checkRemote"] == true =>
+            {
+                "remote"
+            }
+            "host/vcs.status" | "host/vcs.info" | "host/vcs.svnRoots" => "local",
+            "host/vcs.svnCompare" if params.get("from").is_none() => "compare",
+            _ => "history",
+        };
+        let request = VcsRequest {
+            root: self.resolve_root_param(&params),
+            env_snap: self.env_snap.clone(),
+            id: id.clone(),
+            method: method.to_string(),
+            params,
+        };
+        if !self.vcs_workers.contains_key(lane) {
+            let (sender, receiver) =
+                mpsc::sync_channel::<VcsRequest>(if lane == "write" { 1 } else { 32 });
+            let sink = Arc::clone(&self.notify_sink);
+            let closing = Arc::clone(&self.shutting_down);
+            let worker = thread::Builder::new()
+                .name(format!("vp-vcs-{lane}"))
+                .spawn(move || {
+                    for request in receiver {
+                        if closing.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let result = request.run();
+                        if let Some(reply) = reply_opt(request.id, result)
+                            && !closing.load(Ordering::Acquire)
+                        {
+                            sink(reply);
+                        }
+                    }
+                });
+            if let Err(e) = worker {
+                return reply_opt(id, Err((-32062, e.to_string())));
+            }
+            self.vcs_workers.insert(lane, sender);
+        }
+        if self.vcs_workers[lane].try_send(request).is_err() {
+            return reply_opt(
+                id,
+                Err((
+                    -32062,
+                    "VCS is busy. Retry after pending requests finish.".into(),
+                )),
+            );
+        }
+        None
+    }
+}
+
+struct VcsRequest {
+    root: Result<PathBuf, (i32, String)>,
+    env_snap: HostEnvSnapshot,
+    id: Option<Value>,
+    method: String,
+    params: Value,
+}
+
+impl VcsRequest {
+    fn run(&self) -> Result<Value, (i32, String)> {
+        let params = &self.params;
+        match self.method.as_str() {
+            "host/vcs.svnRoots" => self
+                .root
+                .clone()
+                .map(|root| json!(vp_vcs::svn::roots(&root, params["deep"] == true))),
+            "host/vcs.svnBrowse" => {
+                let query = serde_json::from_value(params.clone())
+                    .map_err(|e| (-32602, format!("Invalid SVN query: {e}")))?;
+                let result = vp_vcs::svn::browse(&self.root.clone()?, query, &self.vcs_runner())
+                    .map_err(|e| (-32062, e))?;
+                serde_json::to_value(result).map_err(|e| (-32062, e.to_string()))
+            }
+            "host/vcs.status" => self.on_vcs_status(params),
+            "host/vcs.info" => self.on_vcs_info(params),
+            "host/vcs.diff" => self.on_vcs_diff(params),
+            "host/vcs.log" => self.on_vcs_log(params),
+            "host/vcs.show" => self.on_vcs_show(params),
+            "host/vcs.compare" => self.on_vcs_compare(params),
+            "host/vcs.svnCompare" => self.on_vcs_svn_compare(params),
+            "host/vcs.blame" => self.on_vcs_blame(params),
+            "host/vcs.write" => self.on_vcs_write(params),
+            _ => Err((-32601, "Unknown VCS method".into())),
+        }
+    }
+
     fn vcs_runner(&self) -> HostCleanVcsRunner<'_> {
         HostCleanVcsRunner {
             env_snap: &self.env_snap,
@@ -1435,7 +1587,7 @@ impl HostServer {
     }
 
     fn on_vcs_status(&self, params: &Value) -> Result<Value, (i32, String)> {
-        let root = self.resolve_root_param(params)?;
+        let root = self.root.clone()?;
         let check_remote = params
             .get("check_remote")
             .or_else(|| params.get("checkRemote"))
@@ -1447,14 +1599,44 @@ impl HostServer {
     }
 
     fn on_vcs_info(&self, params: &Value) -> Result<Value, (i32, String)> {
-        let root = self.resolve_root_param(params)?;
-        let info = vp_vcs::info_with(&root, &self.vcs_runner());
-        serde_json::to_value(info)
-            .map_err(|e| (-32062, format!("failed to serialize vcs info: {e}")))
+        let root = self.root.clone()?;
+        let runner = self.vcs_runner();
+        let file = params
+            .get("local_file")
+            .and_then(Value::as_str)
+            .map(resolve_file_uri_or_path)
+            .transpose()?;
+        let info = if let Some(path) = &file {
+            vp_vcs::svn_local_info(path, true, &runner).map_err(|e| (-32062, e))?
+        } else {
+            vp_vcs::info_with(&root, &runner)
+        };
+        let mut result = serde_json::to_value(&info)
+            .map_err(|e| (-32062, format!("failed to serialize vcs info: {e}")))?;
+        if file.is_none()
+            && info.backend == vp_vcs::Backend::Svn
+            && params["local_versions"] == true
+        {
+            let local = if info.working_tree.as_ref() == Some(&root) {
+                Some(info)
+            } else {
+                vp_vcs::svn_local_info(&root, false, &runner).ok()
+            };
+            result["project_revision"] = serde_json::json!(local.and_then(|i| i.revision));
+            result["revision_range"] = serde_json::json!(vp_vcs::svn_range(&root, &runner));
+        }
+        Ok(result)
     }
 
     fn on_vcs_diff(&self, params: &Value) -> Result<Value, (i32, String)> {
-        let root = self.resolve_root_param(params)?;
+        let root = self.root.clone()?;
+        if let Some(list) = params.get("paths") {
+            let paths: Vec<String> =
+                serde_json::from_value(list.clone()).map_err(|e| (-32602, e.to_string()))?;
+            return vp_vcs::svn::patch(&root, &paths, &self.vcs_runner())
+                .map(|patch| json!({"patch":patch,"backend":"svn","path":"Selection","note":null}))
+                .map_err(|e| (-32062, e));
+        }
         let path = params
             .get("path")
             .and_then(Value::as_str)
@@ -1469,25 +1651,61 @@ impl HostServer {
     }
 
     fn on_vcs_log(&self, params: &Value) -> Result<Value, (i32, String)> {
-        let root = self.resolve_root_param(params)?;
+        let active = params
+            .get("active_file")
+            .and_then(Value::as_str)
+            .map(resolve_file_uri_or_path)
+            .transpose()?;
+        let (root, path) = if let Some(file) = &active {
+            let (vp_vcs::Backend::Svn, Some(root)) = vp_vcs::detect(file.parent().unwrap_or(file))
+            else {
+                return Err((
+                    -32062,
+                    "The active file is outside an SVN working copy".into(),
+                ));
+            };
+            let relative = file
+                .strip_prefix(&root)
+                .ok()
+                .and_then(Path::to_str)
+                .ok_or_else(|| (-32602, "Invalid working file path".into()))?;
+            (root, Some(relative))
+        } else {
+            (
+                self.root.clone()?,
+                params.get("path").and_then(Value::as_str),
+            )
+        };
         let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
         let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
-        let path = params.get("path").and_then(Value::as_str);
         let query = params.get("query").and_then(Value::as_str);
         let page =
             vp_vcs::log_page_with_opts(&root, offset, limit, path, query, &self.vcs_runner());
-        serde_json::to_value(page)
-            .map_err(|e| (-32062, format!("failed to serialize vcs log: {e}")))
+        let mut result = serde_json::to_value(page)
+            .map_err(|e| (-32062, format!("failed to serialize vcs log: {e}")))?;
+        if active.is_some() {
+            result["working_tree"] = serde_json::json!(root);
+            result["path"] = serde_json::json!(path);
+        }
+        Ok(result)
     }
 
     fn on_vcs_show(&self, params: &Value) -> Result<Value, (i32, String)> {
-        let root = self.resolve_root_param(params)?;
+        let root = self.root.clone()?;
         let revision = params
             .get("revision")
             .or_else(|| params.get("hash"))
             .and_then(Value::as_str)
             .ok_or_else(|| (-32602, "missing 'revision' parameter".to_string()))?;
-        let detail = vp_vcs::commit_detail_with(&root, revision, &self.vcs_runner());
+        let detail = vp_vcs::commit_detail_options(
+            &root,
+            revision,
+            &self.vcs_runner(),
+            params
+                .get("include_patch")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+        );
         serde_json::to_value(detail).map_err(|e| {
             (
                 -32062,
@@ -1497,7 +1715,7 @@ impl HostServer {
     }
 
     fn on_vcs_compare(&self, params: &Value) -> Result<Value, (i32, String)> {
-        let root = self.resolve_root_param(params)?;
+        let root = self.root.clone()?;
         let from_rev = params
             .get("from")
             .and_then(Value::as_str)
@@ -1512,12 +1730,18 @@ impl HostServer {
     }
 
     fn on_vcs_svn_compare(&self, params: &Value) -> Result<Value, (i32, String)> {
-        let root = self.resolve_root_param(params)?;
-        let result = vp_vcs::svn_compare::compare_with(
+        let root = self.root.clone()?;
+        let file = params
+            .get("file")
+            .map(|v| serde_json::from_value(v.clone()))
+            .transpose()
+            .map_err(|e| (-32602, format!("Invalid SVN file query: {e}")))?;
+        let result = vp_vcs::svn_compare::compare_options(
             &root,
             params.get("path").and_then(Value::as_str),
             params.get("from").and_then(Value::as_str),
             params.get("to").and_then(Value::as_str),
+            file.as_ref(),
             &self.vcs_runner(),
         )
         .map_err(|error| (-32062, error))?;
@@ -1526,7 +1750,7 @@ impl HostServer {
     }
 
     fn on_vcs_blame(&self, params: &Value) -> Result<Value, (i32, String)> {
-        let root = self.resolve_root_param(params)?;
+        let root = self.root.clone()?;
         let path = params
             .get("path")
             .and_then(Value::as_str)
@@ -1537,7 +1761,7 @@ impl HostServer {
     }
 
     fn on_vcs_write(&self, params: &Value) -> Result<Value, (i32, String)> {
-        let root = self.resolve_root_param(params)?;
+        let root = self.root.clone()?;
         let op_val = params
             .get("op")
             .cloned()
@@ -1594,6 +1818,20 @@ impl HostServer {
             .and_then(Value::as_str)
             .map(ToOwned::to_owned);
 
+        if req.op == WriteOp::SvnIgnore {
+            req.message = Some(
+                vp_vcs::svn::ignore_property(
+                    &req.root,
+                    &req.paths,
+                    req.name.as_deref(),
+                    &self.vcs_runner(),
+                )
+                .map_err(|e| (-32063, e))?,
+            );
+        }
+        if req.op == WriteOp::SvnBranch && req.confirmed {
+            req.name = vp_vcs::info_with(&req.root, &self.vcs_runner()).url;
+        }
         match vp_vcs::run_write_with(&req, &self.vcs_runner()) {
             Ok(outcome) => Ok(json!({
                 "requires_confirmation": false,
@@ -1607,7 +1845,9 @@ impl HostServer {
             Err(err) => Err((-32063, err.message())),
         }
     }
+}
 
+impl HostServer {
     fn on_fim_configure(&mut self, params: &Value) -> Result<Value, (i32, String)> {
         let fields = params
             .as_object()

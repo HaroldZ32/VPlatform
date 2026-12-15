@@ -13,6 +13,7 @@ import type {
   HierarchyService,
   HostTransport,
   LayoutService,
+  LocalizationService,
   LspRouterService,
   PluginLoaderService,
   SchematicChangeReason,
@@ -34,6 +35,7 @@ declare module 'cordis' {
     transport: HostTransport;
     daemon: DaemonSupervisorService;
     layout: LayoutService;
+    i18n: LocalizationService;
     command: CommandService;
     contextMenu: ContextMenuService;
     workspace: WorkspaceService;
@@ -59,6 +61,7 @@ declare module 'cordis' {
       changedAssets: WatchedAssetChange[];
     }): void;
     'analysis/providersChanged'(): void;
+    'analysis/progressChanged'(providerId: string): void;
     'analysis/revisionChanged'(ev: {
       providerId: string;
       revision: number;
@@ -68,6 +71,9 @@ declare module 'cordis' {
       affectedUris: string[];
     }): void;
     'hierarchy/activeInstanceChanged'(ctx: ActiveInstanceContext): void;
+    'i18n/changed'(locale: string): void;
+    'editor/activeDocumentChanged'(document: EditorDocumentState | undefined): void;
+    'layout/visibilityChanged'(): void;
     'editor/documentOpened'(document: EditorDocumentState): void;
     'editor/documentClosed'(document: EditorDocumentState): void;
     'editor/inlineCompletionCancelled'(): void;

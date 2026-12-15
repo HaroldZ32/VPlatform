@@ -58,6 +58,13 @@ pub enum WriteOp {
     SvnResolve,
     SvnLock,
     SvnUnlock,
+    SvnChangelist,
+    SvnMove,
+    SvnBranch,
+    SvnSwitch,
+    SvnMerge,
+    SvnCheckout,
+    SvnIgnore,
 }
 
 impl WriteOp {
@@ -102,7 +109,14 @@ impl WriteOp {
             | Self::SvnCleanup
             | Self::SvnResolve
             | Self::SvnLock
-            | Self::SvnUnlock => Backend::Svn,
+            | Self::SvnUnlock
+            | Self::SvnChangelist
+            | Self::SvnMove
+            | Self::SvnBranch
+            | Self::SvnSwitch
+            | Self::SvnMerge
+            | Self::SvnCheckout
+            | Self::SvnIgnore => Backend::Svn,
         }
     }
 
@@ -141,6 +155,13 @@ impl WriteOp {
             Self::SvnResolve => "resolve",
             Self::SvnLock => "lock",
             Self::SvnUnlock => "unlock",
+            Self::SvnChangelist => "changelist",
+            Self::SvnMove => "move",
+            Self::SvnBranch => "copy",
+            Self::SvnSwitch => "switch",
+            Self::SvnMerge => "merge",
+            Self::SvnCheckout => "checkout",
+            Self::SvnIgnore => "propset",
         }
     }
 
@@ -157,13 +178,16 @@ impl WriteOp {
                 | Self::SvnRemove
                 | Self::SvnResolve
                 | Self::SvnLock
+                | Self::SvnChangelist
+                | Self::SvnMove
+                | Self::SvnIgnore
                 | Self::SvnUnlock
         )
     }
 
     #[must_use]
     pub const fn requires_message(self) -> bool {
-        matches!(self, Self::GitCommit | Self::SvnCommit)
+        matches!(self, Self::GitCommit | Self::SvnCommit | Self::SvnBranch)
     }
 
     #[must_use]
@@ -185,6 +209,11 @@ impl WriteOp {
                 | Self::GitReset
                 | Self::GitClean
                 | Self::SvnRevert
+                | Self::SvnMove
+                | Self::SvnBranch
+                | Self::SvnSwitch
+                | Self::SvnMerge
+                | Self::SvnCheckout
                 | Self::SvnRemove
         )
     }
@@ -200,6 +229,11 @@ impl WriteOp {
             Self::GitAbort => "Abort in-progress Git operation and discard conflict edits?",
             Self::GitReset => "Reset Git HEAD / index?",
             Self::GitClean => "Delete untracked files permanently?",
+            Self::SvnMove => "Rename this file and schedule the SVN move?",
+            Self::SvnBranch => "Create a branch in the repository from HEAD?",
+            Self::SvnSwitch => "Switch the entire working copy to this branch?",
+            Self::SvnMerge => "Merge this branch into the working copy?",
+            Self::SvnCheckout => "Check out into the selected empty directory?",
             Self::SvnRevert => "Revert local Subversion modifications permanently?",
             Self::SvnRemove => "Mark Subversion paths for deletion?",
             _ => "Confirm VCS write operation?",
@@ -224,7 +258,22 @@ pub const GIT_WRITE_ALLOWED: &[&str] = &[
     "revert",
 ];
 pub const SVN_WRITE_ALLOWED: &[&str] = &[
-    "add", "commit", "update", "revert", "remove", "cleanup", "resolve", "lock", "unlock",
+    "changelist",
+    "move",
+    "copy",
+    "switch",
+    "merge",
+    "checkout",
+    "propset",
+    "add",
+    "commit",
+    "update",
+    "revert",
+    "remove",
+    "cleanup",
+    "resolve",
+    "lock",
+    "unlock",
 ];
 
 #[must_use]
@@ -415,7 +464,22 @@ impl WriteRequest {
                 self.root.display()
             )));
         }
-        let (backend, found) = detect(&self.root);
+        let (backend, found) = if self.op == WriteOp::SvnCheckout {
+            if self
+                .root
+                .read_dir()
+                .map_err(|e| WriteError::Invalid(e.to_string()))?
+                .next()
+                .is_some()
+            {
+                return Err(WriteError::Invalid(
+                    "Choose an empty directory for checkout".into(),
+                ));
+            }
+            (Backend::Svn, Some(self.root.clone()))
+        } else {
+            detect(&self.root)
+        };
         let Some(working_tree) = found else {
             return Err(WriteError::Invalid(format!(
                 "not a Git or Subversion working tree: {}",
@@ -454,6 +518,9 @@ impl WriteRequest {
         }
         for p in &self.paths {
             validate_rel_path(p).map_err(WriteError::Invalid)?;
+            if backend == Backend::Svn && (p.starts_with("^/") || p.contains("://")) {
+                return Err(WriteError::Invalid("Expected a local SVN path".into()));
+            }
         }
         if self.op.requires_message()
             && self
@@ -524,6 +591,15 @@ impl WriteRequest {
         if !matches!(self.op, WriteOp::GitContinue | WriteOp::GitAbort) {
             args.push(self.op.subcommand().to_string());
         }
+        let svn_paths = || {
+            self.paths.iter().map(|p| {
+                if p.contains('@') {
+                    format!("{p}@")
+                } else {
+                    p.clone()
+                }
+            })
+        };
         match self.op {
             WriteOp::GitStage | WriteOp::GitDiscard => {
                 args.push("--".to_string());
@@ -791,11 +867,106 @@ impl WriteRequest {
                 args.push("--".to_string());
                 args.extend(self.paths.iter().cloned());
             }
+            WriteOp::SvnChangelist => {
+                args.push("--non-interactive".into());
+                if self.mode.as_deref() == Some("remove") {
+                    args.push("--remove".into());
+                } else {
+                    let name = self.name.as_deref().unwrap_or("").trim();
+                    if name.is_empty()
+                        || name.starts_with('-')
+                        || name.chars().any(char::is_control)
+                    {
+                        return Err(WriteError::Invalid("Invalid changelist name".into()));
+                    }
+                    args.push(name.into());
+                }
+                args.push("--".into());
+                args.extend(self.paths.iter().map(|p| format!("{p}@")));
+            }
+            WriteOp::SvnMove => {
+                let target = self.target.as_deref().unwrap_or("");
+                validate_rel_path(target).map_err(WriteError::Invalid)?;
+                if self.paths.len() != 1
+                    || target.contains("://")
+                    || target.starts_with("^/")
+                    || working_tree.join(target).exists()
+                {
+                    return Err(WriteError::Invalid(
+                        "Choose one file and a new local path".into(),
+                    ));
+                }
+                args.extend([
+                    "--non-interactive".into(),
+                    "--".into(),
+                    format!("{}@", self.paths[0]),
+                    target.into(),
+                ]);
+            }
+            WriteOp::SvnIgnore => {
+                if self.paths.len() != 1 {
+                    return Err(WriteError::Invalid("Choose one file to ignore".into()));
+                }
+                let parent = Path::new(&self.paths[0])
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."));
+                let value = self
+                    .message
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| WriteError::Invalid("Missing ignore property".into()))?;
+                args.extend([
+                    "--non-interactive".into(),
+                    "--".into(),
+                    "svn:ignore".into(),
+                    value.into(),
+                    format!("{}@", parent.display()),
+                ]);
+            }
+            WriteOp::SvnBranch | WriteOp::SvnSwitch | WriteOp::SvnMerge | WriteOp::SvnCheckout => {
+                let target = self.target.as_deref().unwrap_or("").trim();
+                validate_ref(target, "SVN target").map_err(WriteError::Invalid)?;
+                args.extend(["--non-interactive".into(), "--no-auth-cache".into()]);
+                if self.op != WriteOp::SvnMerge {
+                    args.push("--ignore-externals".into());
+                }
+                if self.op == WriteOp::SvnCheckout {
+                    crate::svn::validate_url(target).map_err(WriteError::Invalid)?;
+                } else {
+                    let Some(path) = target.strip_prefix("^/") else {
+                        return Err(WriteError::Invalid(
+                            "Use a repository-relative ^/ path".into(),
+                        ));
+                    };
+                    validate_rel_path(path).map_err(WriteError::Invalid)?;
+                    if path.contains(['@', '%', '?', '#', ':']) {
+                        return Err(WriteError::Invalid("Use a plain repository path".into()));
+                    }
+                }
+                if self.op == WriteOp::SvnBranch {
+                    let source = self.name.as_deref().unwrap_or("");
+                    crate::svn::validate_url(source).map_err(WriteError::Invalid)?;
+                    args.extend([
+                        "-m".into(),
+                        self.message.clone().unwrap_or_default(),
+                        "--parents".into(),
+                        "--".into(),
+                        format!("{source}@HEAD"),
+                        target.into(),
+                    ]);
+                } else {
+                    args.extend(["--".into(), target.into(), ".".into()]);
+                }
+            }
             WriteOp::SvnAdd => {
                 args.push("--non-interactive".to_string());
-                args.extend(self.paths.iter().cloned());
+                args.extend(svn_paths());
             }
             WriteOp::SvnCommit => {
+                if !self.paths.is_empty() {
+                    args.extend(["--depth".to_string(), "empty".to_string()]);
+                }
                 args.push("--non-interactive".to_string());
                 args.push("--no-auth-cache".to_string());
                 args.push("-m".to_string());
@@ -806,16 +977,16 @@ impl WriteRequest {
                         .trim()
                         .to_string(),
                 );
-                args.extend(self.paths.iter().cloned());
+                args.extend(svn_paths());
             }
             WriteOp::SvnUpdate => {
                 args.push("--non-interactive".to_string());
                 args.push("--no-auth-cache".to_string());
-                args.extend(self.paths.iter().cloned());
+                args.extend(svn_paths());
             }
             WriteOp::SvnRevert | WriteOp::SvnRemove | WriteOp::SvnCleanup => {
                 args.push("--non-interactive".to_string());
-                args.extend(self.paths.iter().cloned());
+                args.extend(svn_paths());
             }
             WriteOp::SvnResolve => {
                 let accept = self.mode.as_deref().unwrap_or("working").trim();
@@ -827,13 +998,7 @@ impl WriteRequest {
                 }
                 args.push("--non-interactive".to_string());
                 args.push(format!("--accept={accept}"));
-                args.extend(self.paths.iter().map(|p| {
-                    if p.contains('@') {
-                        format!("{p}@")
-                    } else {
-                        p.clone()
-                    }
-                }));
+                args.extend(svn_paths());
             }
             WriteOp::SvnLock => {
                 args.push("--non-interactive".to_string());
@@ -846,11 +1011,11 @@ impl WriteRequest {
                     args.push("-m".to_string());
                     args.push(msg.to_string());
                 }
-                args.extend(self.paths.iter().cloned());
+                args.extend(svn_paths());
             }
             WriteOp::SvnUnlock => {
                 args.push("--non-interactive".to_string());
-                args.extend(self.paths.iter().cloned());
+                args.extend(svn_paths());
             }
         }
 

@@ -74,6 +74,7 @@ interface ReviewModel {
 export function createReview(host: HTMLElement, actions: {
   filter(patch: Partial<DiagnosticFilterState>): void;
   run(providerId: string): void;
+  settings(provider: DiagnosticProvider): void;
   jump(item: EvaluatedDiagnostic): void;
   waive(item: EvaluatedDiagnostic): void;
   inspect(item: EvaluatedDiagnostic): void;
@@ -102,7 +103,9 @@ export function createReview(host: HTMLElement, actions: {
   }));
   const run = button('run', 'Run analysis', () => actions.run(source.value));
   const tools = el('div', 'run-tools');
-  tools.append(source, run);
+  let configurable: DiagnosticProvider | undefined;
+  const settings = button('settings', 'Settings…', () => { if (configurable) actions.settings(configurable); });
+  tools.append(source, run, settings);
   const status = el('div', 'notice');
   status.ariaLive = 'polite';
   const totals = el('div', 'totals');
@@ -152,6 +155,11 @@ export function createReview(host: HTMLElement, actions: {
     source.value = filter.providerIds?.[0] ?? '';
     const available = providers.filter(p => p.runAnalysis &&
       (!filter.providerIds?.length || filter.providerIds.includes(p.id)));
+    const options = providers.filter(p => p.openSettings && (!source.value || p.id === source.value));
+    configurable = options.length === 1 ? options[0] : undefined;
+    settings.hidden = !options.length;
+    settings.disabled = !configurable || !title || Boolean(running);
+    settings.title = configurable ? 'Configure ' + configurable.displayName : 'Select an analysis provider';
     const hint = !providers.length ? 'No diagnostic provider registered.'
       : !title ? 'Open a workspace to run analysis.'
       : !available.length ? 'Report only. Use Refresh to reload results.'

@@ -79,6 +79,42 @@ struct RpcState {
     pending: BTreeMap<u64, mpsc::Sender<RpcResult<Value>>>,
 }
 
+/// Separate ordered submission from waiting for an optional long-running response.
+pub(crate) struct PendingRequest {
+    daemon: Arc<ManagedDaemon>,
+    id: u64,
+    rx: mpsc::Receiver<RpcResult<Value>>,
+}
+
+impl Drop for PendingRequest {
+    fn drop(&mut self) {
+        self.daemon
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending
+            .remove(&self.id);
+    }
+}
+
+impl PendingRequest {
+    pub(crate) fn wait(self, method: &str, timeout_ms: u64) -> RpcResult<Value> {
+        let closed = || (-32013, "daemon connection closed".to_string());
+        if timeout_ms == 0 {
+            return self.rx.recv().map_err(|_| closed())?;
+        }
+        self.rx
+            .recv_timeout(Duration::from_millis(timeout_ms))
+            .map_err(|error| match error {
+                mpsc::RecvTimeoutError::Timeout => (
+                    -32012,
+                    format!("daemon request '{method}' timed out after {timeout_ms} ms"),
+                ),
+                mpsc::RecvTimeoutError::Disconnected => closed(),
+            })?
+    }
+}
+
 impl ManagedDaemon {
     fn status(&self) -> DaemonStatus {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).status
@@ -93,7 +129,7 @@ impl ManagedDaemon {
         }
     }
 
-    fn request(&self, method: &str, params: Value) -> RpcResult<Value> {
+    fn submit(self: &Arc<Self>, method: &str, params: Value) -> RpcResult<PendingRequest> {
         let id = self.next_request.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
         {
@@ -101,26 +137,19 @@ impl ManagedDaemon {
             if state.status != DaemonStatus::Running || self.disconnected.load(Ordering::Acquire) {
                 return Err((-32010, "daemon is not running".to_string()));
             }
+            if state.pending.len() >= 64 {
+                return Err((-32012, "Too many pending daemon requests".into()));
+            }
             state.pending.insert(id, tx);
         }
         let payload = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-        let result = self.write(&payload).and_then(|()| {
-            rx.recv_timeout(Duration::from_secs(30))
-                .map_err(|error| match error {
-                    mpsc::RecvTimeoutError::Timeout => {
-                        (-32012, format!("daemon request '{method}' timed out"))
-                    }
-                    mpsc::RecvTimeoutError::Disconnected => {
-                        (-32013, "daemon connection closed".to_string())
-                    }
-                })?
-        });
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pending
-            .remove(&id);
-        result
+        let pending = PendingRequest {
+            daemon: Arc::clone(self),
+            id,
+            rx,
+        };
+        self.write(&payload)?;
+        Ok(pending)
     }
 
     fn notify(&self, method: &str, params: Value) -> RpcResult<()> {
@@ -266,7 +295,18 @@ impl DaemonSupervisor {
         method: &str,
         params: Value,
     ) -> RpcResult<Value> {
-        self.daemon(daemon_id, generation)?.request(method, params)
+        self.submit(daemon_id, generation, method, params)?
+            .wait(method, 30_000)
+    }
+
+    pub(crate) fn submit(
+        &self,
+        daemon_id: &str,
+        generation: Option<u64>,
+        method: &str,
+        params: Value,
+    ) -> RpcResult<PendingRequest> {
+        self.daemon(daemon_id, generation)?.submit(method, params)
     }
 
     pub fn notify(

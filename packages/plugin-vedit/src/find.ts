@@ -43,6 +43,9 @@ export function createSearch(host: HTMLElement, editor: monaco.editor.IStandalon
   let timer: ReturnType<typeof setTimeout> | undefined;
   let pending: Promise<void> | undefined;
   let editing = false;
+  // A search may finish after focus has returned to the editor. Only an explicit
+  // find/navigation action may reveal a match or select it when closing.
+  let followMatch = false;
   let origin: monaco.Position | undefined;
   let wrap = true;
   const history: string[] = [];
@@ -83,7 +86,7 @@ export function createSearch(host: HTMLElement, editor: monaco.editor.IStandalon
 
   function close(focus = true) {
     remember();
-    if (focus && hits[index]) editor.setSelection(hits[index]!.range);
+    if (focus && followMatch && hits[index]) editor.setSelection(hits[index]!.range);
     bar.hidden = true;
     invalidate();
     scope.clear();
@@ -106,7 +109,7 @@ export function createSearch(host: HTMLElement, editor: monaco.editor.IStandalon
     const hit = hits[index];
     count.textContent = hit ? (index + 1) + ' / ' + hits.length : hits.length ? 'End of results' : '0 matches';
     current.set(hit ? [{ range: hit.range, options: { className: 'vp-jump-target' } }] : []);
-    if (hit) editor.revealRangeInCenterIfOutsideViewport(hit.range);
+    if (hit && followMatch) editor.revealRangeInCenterIfOutsideViewport(hit.range);
   }
 
   async function scan(model: monaco.editor.ITextModel, range: monaco.Range): Promise<Hit[]> {
@@ -168,14 +171,15 @@ export function createSearch(host: HTMLElement, editor: monaco.editor.IStandalon
     return pending ??= search();
   }
 
-  function refresh(from = editor.getSelection()?.getStartPosition(), canWrap = true, debounce = false) {
+  function refresh(options: { from?: monaco.Position; wrap?: boolean; debounce?: boolean; navigate?: boolean } = {}) {
     if (bar.hidden) return;
     invalidate();
-    origin = from;
-    wrap = canWrap;
+    origin = options.from ?? editor.getSelection()?.getStartPosition();
+    wrap = options.wrap ?? true;
+    followMatch = options.navigate ?? true;
     if (!query.value) return;
     count.textContent = '…';
-    if (debounce) timer = setTimeout(ready, 80);
+    if (options.debounce) timer = setTimeout(ready, 80);
     else void ready();
   }
 
@@ -217,7 +221,7 @@ export function createSearch(host: HTMLElement, editor: monaco.editor.IStandalon
       editing = false;
     }
     // Don't wrap into freshly inserted matches (e.g. x -> xx).
-    refresh(model.getPositionAt(next), false);
+    refresh({ from: model.getPositionAt(next), wrap: false });
   }
 
   async function move(delta: number) {
@@ -231,6 +235,14 @@ export function createSearch(host: HTMLElement, editor: monaco.editor.IStandalon
     await ready();
     if (id !== generation || !hits.length) return;
     remember();
+    const caret = !followMatch && editor.getSelection()?.getStartPosition();
+    followMatch = true;
+    if (caret) {
+      const next = hits.findIndex(h => !h.range.getStartPosition().isBefore(caret));
+      const start = next < 0 ? 0 : next;
+      show(delta < 0 ? (start + hits.length - 1) % hits.length : start);
+      return;
+    }
     const from = index < 0 && delta < 0 ? 0 : index;
     show((from + delta + hits.length) % hits.length);
   }
@@ -263,10 +275,12 @@ export function createSearch(host: HTMLElement, editor: monaco.editor.IStandalon
   host.append(bar);
   query.oninput = () => {
     historyIndex = history.length;
-    refresh(undefined, true, true);
+    refresh({ debounce: true });
   };
   replace.oninput = () => {
-    if (regex.ariaPressed === 'true') refresh(hits[index]?.range.getStartPosition() ?? origin, wrap, true);
+    if (regex.ariaPressed === 'true') refresh({
+      from: hits[index]?.range.getStartPosition() ?? origin, wrap, debounce: true, navigate: followMatch,
+    });
   };
   bar.onkeydown = ev => {
     if (ev.isComposing) return;
@@ -292,7 +306,12 @@ export function createSearch(host: HTMLElement, editor: monaco.editor.IStandalon
     }
   };
   editor.onDidScrollChange(() => { if (hits.length > 3000) highlight(); });
-  editor.onDidChangeModelContent(() => { if (!editing) refresh(undefined, true, true); });
+  const resumeEditing = () => { followMatch = false; };
+  editor.onDidFocusEditorText(resumeEditing);
+  editor.onDidChangeCursorSelection(resumeEditing);
+  editor.onDidChangeModelContent(() => {
+    if (!editing) refresh({ debounce: true, navigate: false });
+  });
   editor.onDidChangeModel(() => { if (!bar.hidden) close(false); });
   editor.onDidDispose(invalidate);
   return { move, close, open, get visible() { return !bar.hidden; } };

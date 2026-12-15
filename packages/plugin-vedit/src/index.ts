@@ -10,6 +10,7 @@ import {
   type EditorService,
   type EvaluatedDiagnostic,
   type InlayHintItem,
+  type InlineCompletionProvider,
   type LspDiagnosticItem,
   type LspPublishDiagnosticsParams,
   type LspRange0Based,
@@ -38,6 +39,7 @@ import {
 import { modules, problemsView, problemPanel, mergeDiagnostics, type Jump, type Problem } from './problems.js';
 import { shortcut, shortcutPanel } from './shortcuts.js';
 export { shortcut } from './shortcuts.js';
+import { EditorGroup, EditorGroups, type Edge } from './groups.js';
 import { traceSignal } from './trace.js';
 import type { Comparison } from './compare.js';
 
@@ -139,8 +141,20 @@ export class VEditEditorService extends Service implements EditorService {
   }>();
   private nextDocumentId = 0;
   private saveError: string | undefined;
-  private surface?: ReturnType<typeof import('./surface.js').createSurface>;
-  private callbacks?: EditorPanelCallbacks;
+  private readonly groups = new EditorGroups();
+  private editorHost?: HTMLElement;
+  private readonly models = new Map<string, import('monaco-editor').editor.ITextModel>();
+  private lastActive?: string;
+  private completionProvider?: InlineCompletionProvider;
+  private dragging?: { group: EditorGroup; uri: string };
+  private get surface() { return this.groups.current.surface; }
+  private set surface(value: EditorPanelCallbacks['surface']) { this.groups.current.surface = value; }
+  private get container() { return this.groups.current.element; }
+  private get activeUri() { return this.groups.current.active; }
+  private set activeUri(uri: string | undefined) {
+    if (uri) this.groups.select(uri);
+    else this.groups.current.active = undefined;
+  }
   private providerProblems: Problem[] = [];
   private readonly lspItems = new Map<string, Map<string, LspDiagnosticItem[]>>();
   private readonly providerItems = new Map<string, LspDiagnosticItem[]>();
@@ -158,8 +172,6 @@ export class VEditEditorService extends Service implements EditorService {
     string,
     (uri: string, range: LspRange0Based) => Promise<InlayHintItem[]>
   >();
-  private activeUri: string | undefined;
-  private container: HTMLElement | undefined;
   private pendingDiff:
     | {
         req: PatchPreviewRequest;
@@ -190,11 +202,8 @@ export class VEditEditorService extends Service implements EditorService {
         this.pendingDiff.resolve('rejected');
         this.pendingDiff = undefined;
       }
-      this.surface?.dispose();
-      this.surface = undefined;
+      this.disposePanes();
       this.cfg.monacoAdapter?.dispose();
-      if (this.container) cancelFallbackInlineCompletion(this.container);
-      this.container = undefined;
     });
 
     // Subscribe to neutral LSP `textDocument/publishDiagnostics` pushed by ANY language server.
@@ -253,8 +262,7 @@ export class VEditEditorService extends Service implements EditorService {
       void this.refreshActiveDocumentDiagnosticsFromProviders();
     });
     ctx.on('editor/inlineCompletionCancelled', () => {
-      this.surface?.cancel();
-      if (this.container) cancelFallbackInlineCompletion(this.container);
+      this.cancelCompletions();
     });
     this.registerCommands(ctx);
     this.registerPanels(ctx);
@@ -347,6 +355,7 @@ export class VEditEditorService extends Service implements EditorService {
       pendingLspSync: false,
     };
     this.docs.set(uri, doc);
+    this.groups.current.tabs.push(uri);
     if (opts?.focus ?? true) {
       this.activeUri = uri;
       this.focusEditorPanel();
@@ -523,10 +532,10 @@ export class VEditEditorService extends Service implements EditorService {
     lsp?.notify(doc.languageId, 'textDocument/didClose', {
       textDocument: { uri: doc.uri },
     });
-    if (this.activeUri === uri) {
-      this.activeUri = this.docs.keys().next().value;
-    }
+    for (const group of this.groups.all) group.remove(uri);
     this.rerender();
+    this.models.get(uri)?.dispose();
+    this.models.delete(uri);
   }
 
   getDocumentText(uriOrPath: string): string | undefined {
@@ -728,6 +737,27 @@ export class VEditEditorService extends Service implements EditorService {
     this.cfg.monacoAdapter.setDecorations(this.activeUri, this.getDecorations(this.activeUri));
   }
 
+  getActiveDocument() {
+    return this.activeUri ? this.getDocumentState(this.activeUri) : undefined;
+  }
+
+  private cancelCompletions() {
+    for (const group of this.groups.all) {
+      group.surface?.cancel();
+      if (group.element) cancelFallbackInlineCompletion(group.element);
+    }
+  }
+
+  registerInlineCompletionProvider(provider: InlineCompletionProvider): Dispose {
+    this.cancelCompletions();
+    this.completionProvider = provider;
+    return trackCallerEffect(this.ctx, () => {
+      if (this.completionProvider !== provider) return;
+      this.completionProvider = undefined;
+      this.cancelCompletions();
+    });
+  }
+
   async triggerInlineCompletion(): Promise<boolean> {
     if (this.surface) return this.surface.trigger();
     return this.container ? triggerFallbackInlineCompletion(this.container) : false;
@@ -739,8 +769,131 @@ export class VEditEditorService extends Service implements EditorService {
     this.rerender();
   }
 
+  private disposePane(group: EditorGroup) {
+    group.surface?.dispose();
+    group.surface = undefined;
+    group.callbacks = undefined;
+    if (group.element) cancelFallbackInlineCompletion(group.element);
+    group.element?.remove();
+    group.element = undefined;
+  }
+
+  private disposePanes() {
+    this.editorHost = undefined;
+    for (const group of this.groups.all) this.disposePane(group);
+    for (const model of this.models.values()) model.dispose();
+    this.models.clear();
+  }
+
+  private closeTab(group: EditorGroup, uri: string) {
+    if (!group.tabs.includes(uri)) return;
+    if (!this.groups.all.some(other => other !== group && other.tabs.includes(uri))) {
+      const doc = this.docs.get(uri);
+      if (doc && doc.savedText !== doc.text && typeof document !== 'undefined' && document.body) {
+        const dialog = document.createElement('dialog');
+        dialog.className = 'vp-vedit-close-dialog';
+        const message = document.createElement('p');
+        message.textContent = 'Save changes to ' + doc.path + ' before closing?';
+        dialog.append(message);
+        const version = doc.version;
+        for (const label of ['Save', 'Discard', 'Cancel']) {
+          const button = document.createElement('button');
+          button.className = 'vp-btn';
+          button.textContent = label;
+          button.onclick = () => {
+            dialog.close();
+            if (label === 'Cancel' || this.docs.get(uri) !== doc || doc.version !== version) return;
+            if (label === 'Discard') this.closeDocument(uri);
+            else void this.saveDocument(uri).then(saved => {
+              if (!saved.isDirty && this.docs.get(uri) === doc && doc.text === doc.savedText) this.closeDocument(uri);
+            }).catch(error => this.showSaveError(error));
+          };
+          dialog.append(button);
+        }
+        dialog.onclose = () => dialog.remove();
+        document.body.append(dialog);
+        dialog.showModal();
+      } else this.closeDocument(uri);
+    } else {
+      group.remove(uri);
+      this.rerender();
+    }
+  }
+
+  private focusGroup(group: EditorGroup) {
+    if (this.groups.current === group || !this.groups.all.includes(group)) return;
+    this.groups.current = group;
+    this.rerender();
+  }
+
+  private split(edge: Edge, uri = this.activeUri) {
+    if (!uri || this.cfg.monacoAdapter) return;
+    const source = this.groups.current;
+    this.groups.move(source, uri, source, 0, edge, true);
+    this.rerender();
+  }
+
+  private mountGroup(group: EditorGroup) {
+    const el = document.createElement('div');
+    el.className = 'vp-editor-group';
+    group.element = el;
+    el.addEventListener('focusin', () => this.focusGroup(group));
+    el.addEventListener('pointerdown', () => this.focusGroup(group), true);
+    const locate = (event: DragEvent) => {
+      const target = event.target as HTMLElement;
+      const tab = target.closest<HTMLElement>('.vp-vedit-tab');
+      if (tab) {
+        const box = tab.getBoundingClientRect();
+        return { index: Number(tab.dataset.index) + Number(event.clientX > box.left + box.width / 2), tab };
+      }
+      const rect = el.getBoundingClientRect();
+      const x = (event.clientX - rect.left) / rect.width;
+      const y = (event.clientY - rect.top) / rect.height;
+      const edge: Edge | undefined = target.closest('.vp-vedit-tabs') ? undefined :
+        x < .25 ? 'left' : x > .75 ? 'right' : y < .25 ? 'top' : y > .75 ? 'bottom' : undefined;
+      return { index: group.tabs.length, edge };
+    };
+    const clear = () => {
+      delete el.dataset.drop;
+      el.querySelector('[data-insert]')?.removeAttribute('data-insert');
+    };
+    el.addEventListener('dragover', event => {
+      if (!this.dragging) return;
+      event.preventDefault();
+      event.stopPropagation();
+      clear();
+      const { index, tab, edge } = locate(event);
+      if (tab) tab.dataset.insert = index === Number(tab.dataset.index) ? 'before' : 'after';
+      else el.dataset.drop = edge ?? 'center';
+    }, true);
+    el.addEventListener('dragleave', event => { if (!el.contains(event.relatedTarget as Node | null)) clear(); });
+    el.addEventListener('drop', event => {
+      if (!this.dragging) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const { index, edge } = locate(event);
+      clear();
+      this.groups.move(this.dragging.group, this.dragging.uri, group, index, edge, !!edge);
+      this.dragging = undefined;
+      this.rerender();
+    }, true);
+    if (this.cfg.useMonaco) {
+      void import('./surface.js').then(({ createSurface }) => {
+        if (this.disposed || group.element !== el || !group.callbacks) return;
+        group.surface = createSurface(this.ctx, el, group.callbacks, () => this.refreshProblems(), this.models);
+        this.rerender();
+      }).catch(error => this.ctx.get('activity')?.failure('VEdit', 'Cannot start editor', error));
+    }
+    return el;
+  }
+
   private rerender(): void {
     if (this.disposed) return;
+    this.groups.prune(group => this.disposePane(group));
+    if (this.lastActive !== this.activeUri) {
+      this.lastActive = this.activeUri;
+      this.ctx[Context.root].emit('editor/activeDocumentChanged', this.getActiveDocument());
+    }
     const activeDoc = this.activeUri ? this.docs.get(this.activeUri) : undefined;
     if (this.cfg.monacoAdapter && activeDoc) {
       this.cfg.monacoAdapter.setDocument({
@@ -758,24 +911,41 @@ export class VEditEditorService extends Service implements EditorService {
       return;
     }
 
-    if (!this.container) return this.refreshProblems();
+    const host = this.editorHost;
+    if (host && !this.cfg.monacoAdapter) {
+      const { all, current } = this.groups;
+      this.groups.layout(host, group => this.mountGroup(group));
+      for (const group of all) {
+        group.element!.classList.toggle('vp-editor-focused', group === current);
+        this.renderGroup(group);
+      }
+    }
+    this.refreshProblems();
+  }
+
+  private renderGroup(group: EditorGroup) {
+    const activeDoc = group.active ? this.docs.get(group.active) : undefined;
     renderFallbackEditorPanel(
-      this.container,
+      group.element!,
       {
         activeDoc: activeDoc ? this.toState(activeDoc) : undefined,
         activeText: activeDoc?.text ?? '',
         encoding: activeDoc?.encoding,
         highlight: activeDoc?.highlight,
-        openDocs: this.getOpenDocuments(),
+        focused: group === this.groups.current,
+        openDocs: group.tabs.map(uri => this.toState(this.docs.get(uri)!)),
         diagnostics: activeDoc ? this.getDiagnosticsForUri(activeDoc.uri) : [],
         decorations: activeDoc ? this.getDecorations(activeDoc.uri) : [],
-        pendingDiff: this.pendingDiff,
+        pendingDiff: group === this.groups.current ? this.pendingDiff : undefined,
         saveError: this.saveError,
       },
-      this.callbacks = {
-        surface: this.surface,
+      group.callbacks = {
+        surface: group.surface,
+        onDrag: uri => { this.dragging = uri ? { group, uri } : undefined; },
+        onSplit: () => this.split('right', group.active),
         onSelectDoc: (uri) => {
-          this.activeUri = uri;
+          this.groups.current = group;
+          group.active = uri;
           this.rerender();
         },
         onEditDoc: (uri, text) => {
@@ -787,17 +957,12 @@ export class VEditEditorService extends Service implements EditorService {
           void this.saveDocument(uri).catch((error: unknown) => this.showSaveError(error));
         },
         onCloseDoc: (uri) => {
-          this.closeDocument(uri);
+          this.closeTab(group, uri);
         },
         onInlineCompletion: async (prefix, suffix) => {
-          const command = this.ctx.get('command');
-          if (!command?.listCommands().some(({ id }) => id === 'fim.complete')) return undefined;
-          const result = await command.executeCommand('fim.complete', prefix, suffix);
-          if (typeof result === 'object' && result !== null && 'ok' in result && result.ok &&
-              'completion' in result && typeof result.completion === 'string') {
-            return result.completion;
-          }
-          return undefined;
+          const doc = group.active && this.docs.get(group.active);
+          if (!doc || !this.completionProvider) return undefined;
+          return this.completionProvider({ uri: doc.uri, languageId: doc.languageId, prefix, suffix });
         },
         onCompletionError: (error) => this.showSaveError(error),
         onJumpUpstream: () => {
@@ -816,14 +981,15 @@ export class VEditEditorService extends Service implements EditorService {
           this.navigateDiagnostic(forward);
         },
         onEditorContextMenu: (pos, info) => {
+          this.focusGroup(group);
           this.showEditorContextMenu(pos, info);
         },
         onTabContextMenu: (pos, doc, idx, total) => {
+          this.focusGroup(group);
           this.showTabContextMenu(pos, doc, idx, total);
         },
       },
     );
-    this.refreshProblems();
   }
 
   private copyToClipboard(text: string): void {
@@ -902,7 +1068,6 @@ export class VEditEditorService extends Service implements EditorService {
     const hasDiags = diags.length > 0;
     const cursorPos = { line: info.line, character: info.character };
     const searchToken = info.wordAtCursor;
-    const relPath = this.relativeToWorkspace(doc.path);
 
     const items: ContextMenuItem[] = [
       {
@@ -977,11 +1142,10 @@ export class VEditEditorService extends Service implements EditorService {
         tooltip: lspDisabledTip,
         action: () => void this.ctx.get('command')?.executeCommand('editor.hover', cursorPos),
       },
-      {
+      ...(this.completionProvider ? [{
         label: 'Trigger Inline Completion',
-        shortcut: 'Alt+\\',
         action: () => void this.triggerInlineCompletion(),
-      },
+      }] : []),
       { separator: true },
       { sectionHeader: 'Project' },
       ...(this.ctx.get('command')?.listCommands().some(cmd => cmd.id === 'chipinsight.showFile') ? [{
@@ -1012,6 +1176,15 @@ export class VEditEditorService extends Service implements EditorService {
         action: () => void this.ctx.get('command')?.executeCommand('workspace.revealFile', doc.path).catch(() => {}),
       },
       {
+        label: 'Show File History',
+        action: () => {
+          this.ctx.get('layout')?.openPanel({
+            id: 'vp-vcs-panel', title: 'Source Control', component: 'vcs-panel', location: 'left',
+          });
+          void this.ctx.get('command')?.executeCommand('vcs.fileHistory', doc.path).catch(() => {});
+        },
+      },
+      {
         label: 'Show Line Blame (VCS)',
         action: () => {
           this.ctx.get('layout')?.openPanel({
@@ -1020,7 +1193,7 @@ export class VEditEditorService extends Service implements EditorService {
             component: 'vcs-panel',
             location: 'left',
           });
-          void this.ctx.get('command')?.executeCommand('vcs.blame', relPath).catch(() => {});
+          void this.ctx.get('command')?.executeCommand('vcs.blame', doc.path).catch(() => {});
         },
       },
       { separator: true },
@@ -1082,22 +1255,26 @@ export class VEditEditorService extends Service implements EditorService {
   ): void {
     const menu = this.ctx.get('contextMenu');
     if (!menu) return;
-    const openUris = Array.from(this.docs.keys());
+    const group = this.groups.current;
+    const openUris = [...group.tabs];
+    const allUris = [...this.docs.keys()];
 
     menu.show(pos, [
-      { label: 'Compare With…', disabled: openUris.length < 2,
-        submenu: openUris.filter(u => u !== doc.uri).map(u => ({ label: this.relativeToWorkspace(fileUriToPath(u)),
+      { label: 'Split Right', action: () => this.split('right', doc.uri) },
+      { label: 'Split Down', action: () => this.split('bottom', doc.uri) },
+      { label: 'Compare With…', disabled: allUris.length < 2,
+        submenu: allUris.filter(u => u !== doc.uri).map(u => ({ label: this.relativeToWorkspace(fileUriToPath(u)),
           action: () => void this.ctx.command.executeCommand('editor.compareFiles', u, doc.uri) })) },
       {
         label: 'Close',
-        action: () => this.closeDocument(doc.uri),
+        action: () => this.closeTab(group, doc.uri),
       },
       {
         label: 'Close Others',
         disabled: total <= 1,
         action: () => {
           for (const u of openUris) {
-            if (u !== doc.uri) this.closeDocument(u);
+            if (u !== doc.uri) this.closeTab(group, u);
           }
         },
       },
@@ -1106,7 +1283,7 @@ export class VEditEditorService extends Service implements EditorService {
         disabled: index <= 0,
         action: () => {
           for (const u of openUris.slice(0, index)) {
-            this.closeDocument(u);
+            this.closeTab(group, u);
           }
         },
       },
@@ -1115,7 +1292,7 @@ export class VEditEditorService extends Service implements EditorService {
         disabled: index + 1 >= total,
         action: () => {
           for (const u of openUris.slice(index + 1)) {
-            this.closeDocument(u);
+            this.closeTab(group, u);
           }
         },
       },
@@ -1123,7 +1300,7 @@ export class VEditEditorService extends Service implements EditorService {
         label: 'Close All',
         action: () => {
           for (const u of openUris) {
-            this.closeDocument(u);
+            this.closeTab(group, u);
           }
         },
       },
@@ -1352,6 +1529,20 @@ export class VEditEditorService extends Service implements EditorService {
 
     const add = (name: string, title: string, handler: (...args: unknown[]) => unknown, keybinding?: string) =>
       command.registerCommand({ id: 'editor.' + name, title, category: 'Editor', handler, keybinding });
+    add('nextGroup', 'Next Editor Group', () => {
+      const { all, current } = this.groups;
+      const next = all[(all.indexOf(current) + 1) % all.length]!;
+      this.focusGroup(next);
+      next.element?.querySelector<HTMLElement>('textarea')?.focus();
+    });
+    add('singleGroup', 'Single Editor Group', () => {
+      const { all, current } = this.groups;
+      current.tabs = [...new Set(all.flatMap(group => group.tabs))];
+      for (const group of all) if (group !== current) group.tabs = [];
+      this.rerender();
+    });
+    add('splitRight', 'Split Editor Right', () => this.split('right'));
+    add('splitDown', 'Split Editor Down', () => this.split('bottom'));
     add('drivers', 'Trace Drivers', () => this.trace('drivers'), 'Alt+Shift+D');
     add('loads', 'Trace Loads', () => this.trace('loads'), 'Alt+Shift+L');
     add('problems', 'Show Problems', () => ctx.layout.openPanel(problemPanel), 'Ctrl+Shift+M');
@@ -1434,7 +1625,8 @@ export class VEditEditorService extends Service implements EditorService {
       category: 'Editor',
       handler: (uri?: unknown) => {
         const target = typeof uri === 'string' ? uri : this.activeUri;
-        if (target) this.closeDocument(target);
+        if (typeof uri === 'string') this.closeDocument(uri);
+        else if (target) this.closeTab(this.groups.current, target);
       },
     });
 
@@ -1695,7 +1887,8 @@ export class VEditEditorService extends Service implements EditorService {
       return () => { this.resultsHost = undefined; };
     });
     layout.registerPanelComponent('vedit-editor', (el) => {
-      this.container = el;
+      this.editorHost = el;
+      el.classList.add('vp-editor-groups');
       if (this.cfg.monacoAdapter) {
         this.cfg.monacoAdapter.mount(el);
         const offEdit = this.cfg.monacoAdapter.onUserEdit((uri, text) => {
@@ -1706,22 +1899,12 @@ export class VEditEditorService extends Service implements EditorService {
         this.rerender();
         return () => {
           offEdit();
-          if (this.container === el) this.container = undefined;
+          if (this.editorHost === el) this.editorHost = undefined;
         };
       }
       this.rerender();
-      if (this.cfg.useMonaco) {
-        void import('./surface.js').then(({ createSurface }) => {
-          if (this.disposed || this.container !== el || !this.callbacks) return;
-          this.surface = createSurface(ctx, el, this.callbacks, () => this.refreshProblems());
-          this.rerender();
-        }).catch(error => this.ctx.get('activity')?.failure('VEdit', 'Cannot start editor', error));
-      }
       return () => {
-        this.surface?.dispose();
-        this.surface = undefined;
-        cancelFallbackInlineCompletion(el);
-        if (this.container === el) this.container = undefined;
+        if (this.editorHost === el) this.disposePanes();
       };
     });
 
