@@ -58,6 +58,7 @@ declare module 'cordis' {
       targetName: string;
       changedAssets: WatchedAssetChange[];
     }): void;
+    'analysis/providersChanged'(): void;
     'analysis/revisionChanged'(ev: {
       providerId: string;
       revision: number;

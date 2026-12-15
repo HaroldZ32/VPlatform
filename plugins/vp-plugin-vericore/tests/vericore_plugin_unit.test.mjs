@@ -1334,3 +1334,31 @@ test('Top scopes the full DAG and signal traces follow elaborated instances and 
     await env.root.fiber.dispose();
   }
 });
+
+test('runAnalysis rebuilds the current snapshot, rejects stale targets and recovers after failure', async () => {
+  let builds = 0;
+  const env = buildMinimalKernel({
+    onBuildIndex() {
+      if (++builds === 2) throw new Error('index failed');
+      return { ok: true };
+    },
+  });
+  await env.init();
+  const fiber = env.root.use(VeriCorePlugin);
+  await fiber;
+  await new Promise(resolve => setImmediate(resolve));
+  const [provider] = env.root.diagnostics.listProviders();
+  const snapshot = env.root.workspace.getActiveSnapshot();
+  const revisions = [];
+  env.root.on('analysis/revisionChanged', ev => revisions.push(ev));
+  await assert.rejects(provider.runAnalysis({ ...snapshot, snapshotId: 'old' }), /target/);
+  await assert.rejects(provider.runAnalysis(snapshot), /index failed/);
+  assert.equal(revisions.length, 0);
+  await provider.runAnalysis(snapshot);
+  assert.equal(builds, 3);
+  assert.equal(revisions.length, 1);
+  assert.equal(revisions[0].snapshotId, snapshot.snapshotId);
+  assert.equal(revisions[0].providerId, provider.id);
+  await fiber.dispose();
+  await env.root.fiber.dispose();
+});

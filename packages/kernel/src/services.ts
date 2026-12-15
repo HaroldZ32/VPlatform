@@ -893,9 +893,11 @@ export class DiagnosticKernelService extends Service implements DiagnosticServic
 
   registerProvider(provider: DiagnosticProvider): Dispose {
     this.providers.set(provider.id, provider);
+    this.ctx[Context.root].emit('analysis/providersChanged');
     return trackEffect(this.ctx, () => {
       if (this.providers.get(provider.id) === provider) {
         this.providers.delete(provider.id);
+        this.ctx[Context.root].emit('analysis/providersChanged');
       }
     });
   }

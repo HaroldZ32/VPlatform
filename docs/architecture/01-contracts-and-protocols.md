@@ -394,6 +394,7 @@ export interface RootCauseCluster {
 export interface DiagnosticProvider {
   readonly id: string;
   readonly displayName: string;
+  runAnalysis?(snapshot: TargetSnapshot): Promise<void>;
   getDiagnostics(query: DiagnosticPageQuery): Promise<{ total: number; revision: number; items: EvaluatedDiagnostic[] }>;
   getRootCauseClusters?(): Promise<RootCauseCluster[]>;
   exportSarif?(outputPath?: string): Promise<unknown>;
@@ -424,6 +425,17 @@ export interface WaiverProvider {
 ```
 
 * **扩展 SARIF 2.1.0 互通规范**：所有支持导出的 `DiagnosticProvider` 遵循标准 SARIF 2.1.0，在 `partialFingerprints` 中携带版本化结构指纹、在 `suppressions` 中携带 Waiver 审计记录、在 `codeFlows[].threadFlows[]` 中编码多点因果路径。
+
+---
+
+### ChipInsight 接入约定
+
+通过外部插件的 `apply(ctx)` 调用 `ctx.diagnostics.registerProvider(provider)`。只读报告适配器实现 `id`、`displayName` 和 `getDiagnostics` 即可。提供方注册和卸载时，内核发送 `analysis/providersChanged`。闭源命令行工具可由适配器通过 `ctx.task` 在 `host-clean` 环境运行，插件负责解析报告和映射规则、严重性及位置，界面无需加载厂商库。
+
+- 分页按稳定顺序返回过滤后的 `total`、`revision` 和 `items`。先应用 `include_waived`、`rule_id`、`hier_prefix` 等过滤条件，再按 `offset` 和 `limit` 切片。即使 `limit` 为零也应返回总数。一次分析的各页使用相同版本。
+- 每条结果的 `providerId` 等于注册 ID，`id` 在同一版本和提供方内唯一。使用绝对文件路径和 `createSourceSpan1Based`，行号及 UTF-8 字节列号均从 1 开始。支持豁免、根因簇或逻辑锥时，相应服务使用同一提供方 ID。
+- 支持执行的插件实现 `runAnalysis(snapshot)`。完成后先校验当前 `snapshotId`，再替换可查询的报告，并发布 `analysis/revisionChanged`，携带 `providerId`、`revision`、`snapshotId`、`activeFindings`、`waivedFindings` 和 `affectedUris`。执行失败或目标已切换时拒绝 Promise，避免发布过期报告。
+- 其他工具可调用 `chipinsight.open`、`chipinsight.showFile(path)`、`chipinsight.runAnalysis(providerId)`、`chipinsight.refresh` 和 `chipinsight.jumpToFinding(item)`。例如 `await ctx.command.executeCommand('chipinsight.showFile', path)`。可选联动应先通过 `ctx.command.listCommands()` 检查命令是否可用。
 
 ---
 

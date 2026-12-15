@@ -70,6 +70,7 @@ const KNOWN_PANELS: ReadonlyArray<PanelSpec> = [
   { id: 'vp-vedit-editor', title: 'VEdit', component: 'vedit-editor', location: 'center' },
   { id: 'vp-welcome', title: 'Workbench', component: 'welcome', location: 'center' },
   { id: 'vp-schematic-canvas', title: 'Schematic', component: 'schematic-canvas', location: 'center' },
+  { id: 'vp-chipinsight-review', title: 'ChipInsight', component: 'chipinsight-review', location: 'right' },
   { id: 'vp-ai-fixer-panel', title: 'AI Fixer', component: 'ai-fixer-panel', location: 'right' },
   { id: 'vp-vedit-problems', title: 'Problems', component: 'vedit-problems', location: 'bottom' },
   { id: 'vp-chipinsight-findings', title: 'Findings', component: 'chipinsight-findings', location: 'bottom' },
@@ -1085,7 +1086,11 @@ async function main(): Promise<void> {
         { label: 'Inspect Project & Filelists', action: () => focusOrOpenPanel('vp-workspace-project') },
         { separator: true },
         {
-          label: 'Refresh Analysis & Findings',
+          label: 'Open ChipInsight',
+          action: async () => { await ctx.command.executeCommand('chipinsight.open'); },
+        },
+        {
+          label: 'Refresh Findings',
           action: async () => {
             await ctx.command.executeCommand('chipinsight.refresh');
             await refreshFindingsCounter();
@@ -1205,9 +1210,9 @@ async function main(): Promise<void> {
     addToolBtn(leftGroup, ICONS.vcs, 'VCS', 'Open Source Control — SVN / Git (Ctrl+Alt+C)', () =>
       focusOrOpenPanel('vp-vcs-panel'),
     );
-    addToolBtn(leftGroup, ICONS.findings, 'Findings', 'Open Diagnostics & RCA Findings', () =>
-      focusOrOpenPanel('vp-chipinsight-findings'),
-    );
+    addToolBtn(leftGroup, ICONS.findings, 'ChipInsight', 'Review rules, findings and hierarchy', async () => {
+      await ctx.command.executeCommand('chipinsight.open');
+    });
     addToolBtn(leftGroup, ICONS.schematic, 'Schematic', 'Open On-Demand Logic Cone Schematic', () =>
       focusOrOpenPanel('vp-schematic-canvas'),
     );
