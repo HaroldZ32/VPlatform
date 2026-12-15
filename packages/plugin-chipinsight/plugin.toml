@@ -2,10 +2,10 @@ schema_version = 1
 
 [plugin]
 id = "vp-plugin-chipinsight"
-name = "ChipInsight Diagnostics, Hierarchy & Waiver Workbench"
+name = "ChipInsight Analysis & Review Workbench"
 version = "0.1.0"
 license = "MIT"
-description = "Engine-neutral virtualized diagnostics board (100k+ findings at 60fps), module hierarchy tree, object-level waiver CRUD/promote/stale audit, and SARIF 2.1.0 exporter"
+description = "Provider-neutral target analysis, rule review, source navigation, hierarchy, waivers and SARIF export"
 kind = "builtin"
 
 [engines]
@@ -16,7 +16,7 @@ events = ["*"]
 
 [services]
 provide = []
-consume = ["diagnostics", "waiver", "hierarchy", "layout", "command", "lsp", "editor"]
+consume = ["diagnostics", "waiver", "hierarchy", "layout", "command", "lsp", "editor", "workspace", "schematic", "sourcemap"]
 
 [web]
 entry = "dist/index.js"

@@ -24,8 +24,10 @@ import {
   renderHierarchyPanel,
   renderWaiversPanel,
 } from './renderer.js';
+import { collectRules, createReview, type RuleSummary } from './review.js';
 import { buildSarif210Report, type Sarif210Log } from './sarif.js';
 import {
+  DEFAULT_DIAGNOSTIC_FILTER,
   VirtualDiagnosticStore,
   computeVirtualWindow,
   type DiagnosticFilterState,
@@ -125,6 +127,9 @@ export interface ChipInsightStateSnapshot {
   readonly revision: number;
   readonly filter: DiagnosticFilterState;
   readonly findingsTotal: number;
+  readonly selectedFinding?: EvaluatedDiagnostic;
+  readonly runningProviderId?: string;
+  readonly ruleSummary?: RuleSummary;
   readonly hiddenDerivedCount: number;
   readonly expandedClusterIds: ReadonlyArray<string>;
   readonly virtualWindow: VirtualWindow;
@@ -189,12 +194,22 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
   let refreshGen = 0;
   let disposed = false;
 
+  let review: ReturnType<typeof createReview> | undefined;
+  let summary: RuleSummary | undefined;
+  let summaryError: string | undefined;
+  let summaryRequest = 0;
+  let selected: EvaluatedDiagnostic | undefined;
+  let running: { providerId: string; snapshotId: string } | undefined;
+  let runStatus: string | undefined;
+  let queryError: string | undefined;
+
   let findingsContainer: HTMLElement | undefined;
   let hierarchyContainer: HTMLElement | undefined;
   let waiversContainer: HTMLElement | undefined;
 
   ctx.effect(() => () => {
     disposed = true;
+    review = undefined;
     disposeFindingsScaffold(findingsContainer);
     findingsContainer = undefined;
     hierarchyContainer = undefined;
@@ -259,13 +274,22 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
     }
   };
 
-  const toggleCluster = (clusterId: string): void => {
+  const toggleCluster = (clusterId: string, providerId?: string): void => {
     const cid = clusterId.trim();
     if (!cid) return;
-    if (expandedClusterIds.has(cid)) {
-      expandedClusterIds.delete(cid);
+    const keys = new Set<string>();
+    if (providerId) {
+      keys.add(`${providerId}\0${cid}`);
     } else {
-      expandedClusterIds.add(cid);
+      for (const item of store.getClientFilteredItems()) {
+        if (item.cluster_id?.trim() === cid) keys.add(`${item.providerId}\0${cid}`);
+      }
+      if (!keys.size) keys.add(cid);
+    }
+    const collapse = Array.from(keys).every(key => expandedClusterIds.has(key));
+    for (const key of keys) {
+      if (collapse) expandedClusterIds.delete(key);
+      else expandedClusterIds.add(key);
     }
     clampScrollAfterFoldChange();
     rerenderFindings();
@@ -279,21 +303,78 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
 
   const expandAllClusters = (): void => {
     for (const c of clusters) {
-      expandedClusterIds.add(c.cluster_id);
+      expandedClusterIds.add(`${c.providerId}\0${c.cluster_id}`);
     }
     for (const item of store.getClientFilteredItems()) {
       if (item.cluster_id?.trim()) {
-        expandedClusterIds.add(item.cluster_id.trim());
+        expandedClusterIds.add(`${item.providerId}\0${item.cluster_id.trim()}`);
       }
     }
     rerenderFindings();
   };
 
   const resolveWaiverProvider = (providerId?: string) => {
-    const requested = providerId ?? selectedWaiverProviderId;
-    const p = ctx.waiver.getProvider(requested) ?? ctx.waiver.getProvider();
-    selectedWaiverProviderId = p?.id;
+    // Never apply a finding from one provider to another provider's waiver file.
+    const p = providerId !== undefined
+      ? ctx.waiver.listProviders().find(provider => provider.id === providerId)
+      : ctx.waiver.getProvider(selectedWaiverProviderId) ?? ctx.waiver.getProvider();
+    if (p || !providerId) selectedWaiverProviderId = p?.id;
     return p;
+  };
+
+  const findingsPanel = {
+    id: 'vp-chipinsight-findings', title: 'Findings', component: 'chipinsight-findings', location: 'bottom',
+  } as const;
+  const hierarchyPanel = {
+    id: 'vp-chipinsight-hierarchy', title: 'Hierarchy', component: 'chipinsight-hierarchy', location: 'left',
+  } as const;
+  const openReview = () => {
+    ctx.layout.openPanel(hierarchyPanel);
+    ctx.layout.openPanel(findingsPanel);
+    ctx.layout.openPanel({
+      id: 'vp-chipinsight-review', title: 'ChipInsight', component: 'chipinsight-review', location: 'right',
+    });
+  };
+
+  const canInspect = (item: EvaluatedDiagnostic) =>
+    Boolean(ctx.get('schematic')?.listDataProviders().some(p => p.id === item.providerId && p.getConeForDiagnostic));
+  const canWaive = (item: EvaluatedDiagnostic) =>
+    Boolean(item.hier_path && ctx.waiver.getProvider(item.providerId) && !item.waived_by);
+  const renderReview = () => {
+    if (!review || disposed) return;
+    const snapshot = ctx.get('workspace')?.getActiveSnapshot();
+    review({
+      target: snapshot && [snapshot.targetName, snapshot.topModule].filter(Boolean).join(' · '),
+      providers: ctx.diagnostics.listProviders(), filter: store.getFilter(),
+      summary, selected, running: running?.providerId, notice: summaryError || runStatus,
+      canWaive: Boolean(selected && canWaive(selected)),
+      canInspect: Boolean(selected && canInspect(selected)),
+    });
+  };
+  const refreshSummary = async () => {
+    if (!review) return;
+    const request = ++summaryRequest;
+    const current = () => !disposed && request === summaryRequest;
+    summary = undefined;
+    summaryError = undefined;
+    renderReview();
+    try {
+      const result = await collectRules(ctx.diagnostics.listProviders(), store.getFilter(), current);
+      if (current()) summary = result;
+    } catch (error) {
+      if (current()) summaryError = error instanceof Error ? error.message : String(error);
+    }
+    if (current()) renderReview();
+  };
+
+  const reportFailure = (error: unknown) => {
+    if (disposed) return;
+    statusMessage = error instanceof Error ? error.message : String(error);
+    ctx.get('activity')?.failure('ChipInsight', 'Action failed', error);
+    rerenderFindings();
+  };
+  const inspect = (item: EvaluatedDiagnostic) => {
+    void ctx.get('schematic')?.openConeForDiagnostic(item.providerId, item.id).catch(reportFailure);
   };
 
   const rerenderFindings = (): void => {
@@ -314,7 +395,8 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
         clusters,
         hiddenDerivedCount: folded?.hiddenDerivedCount ?? 0,
         quickWaiveTarget,
-        statusMessage,
+        selected, canWaive, canInspect,
+        statusMessage: queryError ?? statusMessage,
       },
       {
         onFilterChange: (patch) => {
@@ -326,9 +408,7 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
         onViewportResize: () => {
           void handleScroll(scrollTop);
         },
-        onToggleCluster: (clusterId) => {
-          toggleCluster(clusterId);
-        },
+        onToggleCluster: toggleCluster,
         onCollapseAllClusters: () => {
           collapseAllClusters();
         },
@@ -336,21 +416,19 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
           expandAllClusters();
         },
         onJumpToFinding: (item) => {
-          void jumpToFinding(item, false);
+          void jumpToFinding(item, false).catch(reportFailure);
         },
         onJumpUpstream: (item) => {
-          void jumpToFinding(item, true);
+          void jumpToFinding(item, true).catch(reportFailure);
         },
-        onInspectCone: (item) => {
-          void ctx.get('schematic')?.openConeForDiagnostic(item.providerId, item.id);
-        },
+        onInspectCone: inspect,
         onRequestQuickWaive: (item) => {
           quickWaiveTarget = item;
           rerenderFindings();
         },
         onSubmitQuickWaive: (entry, providerId) => {
           quickWaiveTarget = undefined;
-          void addWaiver(entry, providerId);
+          void addWaiver(entry, providerId).catch(reportFailure);
         },
         onExportSarif: () => {
           void handleUiExportSarif();
@@ -370,20 +448,21 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
           menu.show(pos, [
             {
               label: 'Jump to Source',
-              action: () => void jumpToFinding(item, false),
+              action: () => void jumpToFinding(item, false).catch(reportFailure),
             },
             {
               label: 'Jump to Upstream Source',
-              action: () => void jumpToFinding(item, true),
+              action: () => void jumpToFinding(item, true).catch(reportFailure),
             },
             {
               label: 'Inspect Logic Cone (Schematic)',
-              action: () => void ctx.get('schematic')?.openConeForDiagnostic(item.providerId, item.id),
+              disabled: !canInspect(item),
+              action: () => inspect(item),
             },
             { separator: true },
             {
               label: item.waived_by ? `Already Waived (${item.waived_by})` : 'Quick Waive Finding…',
-              disabled: Boolean(item.waived_by),
+              disabled: !canWaive(item),
               tooltip: item.waived_by
                 ? `Waived by ${item.waived_by}`
                 : 'Create an object-level waiver for this diagnostic',
@@ -603,8 +682,11 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
         const clampedWin = getCurrentWindow();
         await store.ensureRangeLoaded(clampedWin.startIndex, clampedWin.endIndex);
       }
-    } catch {
-      // Graceful degradation when a diagnostic provider is unavailable.
+    } catch (error) {
+      if (!disposed && gen === refreshGen) {
+        queryError = error instanceof Error ? error.message : String(error);
+        store.setFilter({});
+      }
     }
   };
 
@@ -676,7 +758,12 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
   const refreshAll = async (): Promise<void> => {
     if (disposed) return;
     const gen = ++refreshGen;
+    statusMessage = undefined;
+    selected = undefined;
+    quickWaiveTarget = undefined;
+    queryError = undefined;
     store.invalidate();
+    void refreshSummary();
     await Promise.all([
       loadVisibleFindings(gen),
       refreshClusters(gen),
@@ -690,7 +777,20 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
 
   const applyFilter = async (patch: Partial<DiagnosticFilterState>): Promise<void> => {
     scrollTop = 0;
+    const previous = store.getFilter();
+    selected = undefined;
+    quickWaiveTarget = undefined;
+    queryError = undefined;
     store.setFilter(patch);
+    const next = store.getFilter();
+    const providersChanged = previous.providerIds?.join('\0') !== next.providerIds?.join('\0');
+    if (providersChanged && !running) runStatus = undefined;
+    if (providersChanged || previous.file !== next.file || previous.hierPrefix !== next.hierPrefix ||
+        previous.includeWaived !== next.includeWaived) {
+      void refreshSummary();
+    } else {
+      renderReview();
+    }
     const gen = ++refreshGen;
     await Promise.all([
       loadVisibleFindings(gen),
@@ -707,7 +807,12 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
     // Immediate O(visibleRows) render using already-cached rows so scrolling stays 60fps.
     rerenderFindings();
     const gen = refreshGen;
-    await store.ensureRangeLoaded(win.startIndex, win.endIndex);
+    try {
+      await store.ensureRangeLoaded(win.startIndex, win.endIndex);
+    } catch (error) {
+      if (gen === refreshGen) reportFailure(error);
+      return;
+    }
     if (!disposed && gen === refreshGen) {
       rerenderFindings();
     }
@@ -739,6 +844,9 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
     item: EvaluatedDiagnostic,
     preferUpstream = false,
   ): Promise<void> => {
+    selected = item;
+    renderReview();
+    rerenderFindings();
     let targetSpan = item.span;
     if (preferUpstream) {
       const sm = ctx.get('sourcemap');
@@ -757,13 +865,18 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
       await ctx.command.executeCommand('editor.openSpan', targetSpan).catch(() => {});
     }
 
-    if (item.hier_path) {
-      activeHierPath = item.hier_path;
-      const modName = item.hier_path.split('.')[0] ?? item.hier_path;
+    if (!disposed && selected === item && item.hier_path) {
+      // A provider may return an instance path or a fully qualified signal.
+      // Preserve the original object for waivers and publish only the instance to other tools.
+      const exact = hierarchyRaw.find(node => node.hierPath === item.hier_path);
+      activeHierPath = !exact && item.signal && item.hier_path.endsWith(`.${item.signal}`)
+        ? item.hier_path.slice(0, -item.signal.length - 1) : item.hier_path;
+      const node = exact ?? hierarchyRaw.find(n => n.hierPath === activeHierPath);
+      const modName = node?.module ?? activeHierPath.split('.').pop() ?? activeHierPath;
       ctx.hierarchy.setActiveInstance({
         providerId: item.providerId,
         revision: localRevision,
-        activeHierPath: item.hier_path,
+        activeHierPath,
         moduleName: modName,
         resolvedParams: {},
       });
@@ -927,11 +1040,12 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
       );
     }
 
-    const allWaivers: WaiverEntry[] = [];
+    const allWaivers: Array<WaiverEntry & { providerId: string }> = [];
     for (const wp of ctx.waiver.listProviders()) {
+      if (!selectedProviders.some(p => p.id === wp.id)) continue;
       try {
         const listed = await wp.list();
-        allWaivers.push(...listed.waivers);
+        for (const waiver of listed.waivers) allWaivers.push({ ...waiver, providerId: wp.id });
       } catch {
         // Ignore degraded waiver provider during SARIF export.
       }
@@ -1016,8 +1130,11 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
       revision: localRevision,
       filter: store.getFilter(),
       findingsTotal: getEffectiveTotalCount(),
+      selectedFinding: selected,
+      runningProviderId: running?.providerId,
+      ruleSummary: summary,
       hiddenDerivedCount: folded?.hiddenDerivedCount ?? 0,
-      expandedClusterIds: Array.from(expandedClusterIds),
+      expandedClusterIds: [...new Set(Array.from(expandedClusterIds, key => key.slice(key.indexOf('\0') + 1)))],
       virtualWindow: win,
       visibleRows: getVisibleRowsForWindow(win),
       clusters,
@@ -1030,7 +1147,65 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
     };
   };
 
+  const runAnalysis = async (id?: string) => {
+    const snapshot = ctx.get('workspace')?.getActiveSnapshot();
+    if (!snapshot) throw new Error('Open a workspace before running analysis');
+    if (running) throw new Error('Analysis already running');
+    const requested = id ? [id] : store.getFilter().providerIds;
+    const candidates = ctx.diagnostics.listProviders().filter(p =>
+      p.runAnalysis && (!requested?.length || requested.includes(p.id)));
+    const provider = candidates[0];
+    if (!provider?.runAnalysis) throw new Error('No runnable analysis provider for this selection');
+    if (candidates.length > 1) throw new Error('Select a provider to run analysis');
+    running = { providerId: provider.id, snapshotId: snapshot.snapshotId };
+    runStatus = `Running ${provider.displayName}…`;
+    renderReview();
+    const current = () => !disposed &&
+      ctx.get('workspace')?.getActiveSnapshot()?.snapshotId === snapshot.snapshotId &&
+      ctx.diagnostics.listProviders().includes(provider);
+    try {
+      await provider.runAnalysis(snapshot);
+      if (!current()) throw new Error('Analysis target or provider changed');
+      runStatus = `${provider.displayName} completed`;
+      await refreshAll();
+    } catch (error) {
+      if (current()) runStatus = error instanceof Error ? error.message : String(error);
+      throw error;
+    } finally {
+      running = undefined;
+      if (!current()) runStatus = undefined;
+      renderReview();
+    }
+    return getStateSnapshot();
+  };
+
   // ---------------- Neutral Commands (LIFO auto-disposed on unmount) ----------------
+
+  ctx.command.registerCommand({
+    id: 'chipinsight.open',
+    title: 'Open ChipInsight',
+    category: 'ChipInsight',
+    handler: openReview,
+  });
+
+  ctx.command.registerCommand({
+    id: 'chipinsight.showFile',
+    title: 'Show File Findings in ChipInsight',
+    category: 'ChipInsight',
+    handler: async (path: unknown) => {
+      if (typeof path !== 'string' || !path.trim()) throw new Error('A source path is required');
+      await applyFilter({ ...DEFAULT_DIAGNOSTIC_FILTER, providerIds: undefined, file: path });
+      openReview();
+      return getStateSnapshot();
+    },
+  });
+
+  ctx.command.registerCommand({
+    id: 'chipinsight.runAnalysis',
+    title: 'Run Target Analysis',
+    category: 'ChipInsight',
+    handler: (id?: unknown) => runAnalysis(typeof id === 'string' ? id : undefined),
+  });
 
   ctx.command.registerCommand({
     id: 'chipinsight.refresh',
@@ -1213,6 +1388,33 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
 
   // ---------------- Dockview Panels (LIFO auto-disposed on unmount) ----------------
 
+  ctx.layout.registerPanelComponent('chipinsight-review', el => {
+    const view = createReview(el, {
+      filter: patch => {
+        ctx.layout.openPanel(findingsPanel);
+        void applyFilter(patch);
+      },
+      run: id => {
+        void runAnalysis(id).catch(error => ctx.get('activity')?.failure('ChipInsight', 'Analysis failed', error));
+      },
+      jump: item => { void jumpToFinding(item).catch(reportFailure); },
+      inspect,
+      waive: item => {
+        ctx.layout.openPanel(findingsPanel);
+        quickWaiveTarget = item;
+        rerenderFindings();
+      },
+    });
+    review = view;
+    void refreshSummary();
+    return () => {
+      if (review !== view) return;
+      summaryRequest++;
+      review = undefined;
+      summary = undefined;
+    };
+  });
+
   ctx.layout.registerPanelComponent('chipinsight-findings', (el) => {
     findingsContainer = el;
     rerenderFindings();
@@ -1239,18 +1441,8 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
   });
 
   if (config.openPanelsOnStart ?? true) {
-    ctx.layout.openPanel({
-      id: 'vp-chipinsight-findings',
-      title: 'Findings',
-      component: 'chipinsight-findings',
-      location: 'bottom',
-    });
-    ctx.layout.openPanel({
-      id: 'vp-chipinsight-hierarchy',
-      title: 'Hierarchy',
-      component: 'chipinsight-hierarchy',
-      location: 'left',
-    });
+    ctx.layout.openPanel(findingsPanel);
+    ctx.layout.openPanel(hierarchyPanel);
     ctx.layout.openPanel({
       id: 'vp-chipinsight-waivers',
       title: 'Waivers',
@@ -1261,15 +1453,38 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
 
   // ---------------- Reactive Bus Subscriptions ----------------
 
+  ctx.on('analysis/providersChanged', () => {
+    // Allow the registering plugin to finish installing its optional providers.
+    queueMicrotask(() => {
+      if (disposed) return;
+      const ids = store.getFilter().providerIds;
+      if (ids?.some(id => !ctx.diagnostics.listProviders().some(p => p.id === id))) {
+        store.setFilter({ providerIds: undefined, ruleId: '', clusterId: '' });
+      }
+      runStatus = undefined;
+      if (review || ctx.get('workspace')?.getActiveSnapshot() || store.getTotalCount()) {
+        void refreshAll();
+      } else {
+        rerenderFindings();
+      }
+    });
+  });
+
   ctx.on('analysis/revisionChanged', (ev) => {
     observedRevisionEvents += 1;
     localRevision = Math.max(localRevision, ev.revision);
-    if (suppressAutoRefreshDepth === 0) {
+    const publishedByRun = running?.providerId === ev.providerId && running.snapshotId === ev.snapshotId;
+    if (suppressAutoRefreshDepth === 0 && !publishedByRun) {
       void refreshAll();
     }
   });
 
   ctx.on('workspace/snapshotChanged', () => {
+    store.setFilter({ file: '', hierPrefix: '', clusterId: '' });
+    activeHierPath = undefined;
+    runStatus = undefined;
+    statusMessage = undefined;
+    expandedClusterIds.clear();
     scrollTop = 0;
     hierarchyRaw = [];
     hierarchyNotice = undefined;

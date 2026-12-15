@@ -27,6 +27,7 @@ export interface DiagnosticFilterState {
   readonly includeWaived: boolean;
   readonly ruleId: string;
   readonly hierPrefix: string;
+  readonly file?: string;
   readonly clusterId: string;
   readonly severity: DiagSeverity | 'All';
   readonly groupByCluster: boolean;
@@ -36,6 +37,7 @@ export const DEFAULT_DIAGNOSTIC_FILTER: DiagnosticFilterState = {
   includeWaived: false,
   ruleId: '',
   hierPrefix: '',
+  file: '',
   clusterId: '',
   severity: 'All',
   groupByCluster: false,
@@ -126,7 +128,8 @@ export class VirtualDiagnosticStore {
   }
 
   needsClientIndex(): boolean {
-    return this.filter.severity !== 'All' || this.filter.groupByCluster;
+    return this.filter.severity !== 'All' || this.filter.groupByCluster ||
+      Boolean(this.filter.file || this.filter.clusterId.trim());
   }
 
   getClientFilteredItems(): ReadonlyArray<EvaluatedDiagnostic> {
@@ -232,7 +235,7 @@ export class VirtualDiagnosticStore {
     }
 
     const gen = this.generation;
-    const targetSeverity = this.filter.severity;
+    const { severity, file, clusterId } = this.filter;
     const batchSize = Math.max(this.pageSize, 1000);
     const promise = (async () => {
       const matched: EvaluatedDiagnostic[] = [];
@@ -243,7 +246,9 @@ export class VirtualDiagnosticStore {
         if (gen !== this.generation) return;
         total = Math.max(0, res.total);
         for (const item of res.items) {
-          if (targetSeverity === 'All' || item.severity === targetSeverity) {
+          if ((!file || item.span.file === file) &&
+              (!clusterId.trim() || item.cluster_id === clusterId.trim()) &&
+              (severity === 'All' || item.severity === severity)) {
             matched.push(item);
           }
         }

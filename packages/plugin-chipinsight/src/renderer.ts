@@ -23,13 +23,16 @@ export interface FindingsPanelRenderModel {
   readonly hiddenDerivedCount?: number;
   readonly quickWaiveTarget?: EvaluatedDiagnostic;
   readonly statusMessage?: string;
+  readonly selected?: EvaluatedDiagnostic;
+  canWaive?(item: EvaluatedDiagnostic): boolean;
+  canInspect?(item: EvaluatedDiagnostic): boolean;
 }
 
 export interface FindingsPanelCallbacks {
   onFilterChange(patch: Partial<DiagnosticFilterState>): void;
   onScroll(scrollTop: number): void;
   onViewportResize?(height: number): void;
-  onToggleCluster?(clusterId: string): void;
+  onToggleCluster?(clusterId: string, providerId?: string): void;
   onCollapseAllClusters?(): void;
   onExpandAllClusters?(): void;
   onJumpToFinding(item: EvaluatedDiagnostic): void;
@@ -65,6 +68,8 @@ interface RecycledFindingRow {
 interface FindingsDomScaffold {
   readonly root: HTMLElement;
   readonly summaryEl: HTMLElement;
+  readonly fileBtn: HTMLButtonElement;
+  readonly header: HTMLElement;
   readonly providerSelect: HTMLSelectElement;
   readonly severitySelect: HTMLSelectElement;
   readonly ruleInput: HTMLInputElement;
@@ -109,6 +114,7 @@ export function disposeFindingsScaffold(container: HTMLElement | undefined): voi
 function createRecycledRow(scaffold: FindingsDomScaffold): RecycledFindingRow {
   const root = document.createElement('div');
   root.className = 'vp-ci-row';
+  root.tabIndex = 0;
 
   const rcaBtn = document.createElement('button');
   rcaBtn.type = 'button';
@@ -140,7 +146,10 @@ function createRecycledRow(scaffold: FindingsDomScaffold): RecycledFindingRow {
   coneBtn.textContent = 'Cone';
   actions.append(upstreamBtn, waiveBtn, coneBtn);
 
-  root.append(rcaBtn, sevSpan, tierSpan, ruleSpan, hierSpan, locSpan, msgSpan, provSpan, actions);
+  const ruleCell = document.createElement('span');
+  ruleCell.className = 'vp-ci-rule-cell';
+  ruleCell.append(rcaBtn, ruleSpan);
+  root.append(sevSpan, ruleCell, msgSpan, hierSpan, locSpan, tierSpan, provSpan, actions);
 
   const rec: RecycledFindingRow = {
     root,
@@ -159,10 +168,13 @@ function createRecycledRow(scaffold: FindingsDomScaffold): RecycledFindingRow {
 
   rcaBtn.addEventListener('click', (ev) => {
     ev.stopPropagation?.();
-    if (rec.clusterId) scaffold.callbacks.onToggleCluster?.(rec.clusterId);
+    if (rec.clusterId) scaffold.callbacks.onToggleCluster?.(rec.clusterId, rec.item?.providerId);
   });
   root.addEventListener('click', () => {
     if (rec.item) scaffold.callbacks.onJumpToFinding(rec.item);
+  });
+  root.addEventListener('keydown', ev => {
+    if (ev.target === root && ev.key === 'Enter' && rec.item) scaffold.callbacks.onJumpToFinding(rec.item);
   });
   root.addEventListener('contextmenu', (ev) => {
     if (!rec.item || !scaffold.callbacks.onRowContextMenu) return;
@@ -260,6 +272,22 @@ function ensureFindingsScaffold(
     refreshBtn,
   );
 
+  const fileBtn = document.createElement('button');
+  fileBtn.className = 'vp-ci-file-scope';
+  fileBtn.addEventListener('click', () => scaffold.callbacks.onFilterChange({ file: '' }));
+  toolbar.append(fileBtn);
+  const header = document.createElement('div');
+  header.className = 'vp-ci-columns';
+  for (const [text, cls] of [
+    ['Severity', 'sev'], ['Rule', 'rule-cell'], ['Message', 'msg'], ['Object', 'hier'],
+    ['Location', 'loc'], ['Tier', 'tier'], ['Provider', 'prov'], ['Actions', 'actions'],
+  ] as const) {
+    const label = document.createElement('span');
+    label.className = 'vp-ci-' + cls;
+    label.textContent = text;
+    header.append(label);
+  }
+
   const clusterBar = document.createElement('div');
   clusterBar.className = 'vp-ci-clusters';
   clusterBar.style.flex = '0 0 auto';
@@ -293,12 +321,14 @@ function ensureFindingsScaffold(
 
   spacerEl.append(rowsLayer);
   scrollEl.append(spacerEl);
-  root.append(toolbar, clusterBar, quickWaiveSlot, emptyEl, scrollEl);
+  root.append(toolbar, clusterBar, quickWaiveSlot, header, emptyEl, scrollEl);
   container.append(root);
 
   let resizeObserver: { disconnect(): void } | undefined;
   const scaffold: FindingsDomScaffold = {
     root,
+    fileBtn,
+    header,
     summaryEl,
     providerSelect,
     severitySelect,
@@ -328,9 +358,11 @@ function ensureFindingsScaffold(
     resizeObserver = ro;
   }
 
+  providerSelect.ariaLabel = 'Filter by provider';
+  severitySelect.ariaLabel = 'Filter by severity';
   providerSelect.addEventListener('change', () => {
     const val = providerSelect.value;
-    scaffold.callbacks.onFilterChange({ providerIds: val ? [val] : undefined });
+    scaffold.callbacks.onFilterChange({ providerIds: val ? [val] : undefined, ruleId: '', clusterId: '' });
   });
   severitySelect.addEventListener('change', () => {
     scaffold.callbacks.onFilterChange({
@@ -347,7 +379,7 @@ function ensureFindingsScaffold(
     scaffold.callbacks.onFilterChange({ includeWaived: waivedCheckbox.checked });
   });
   clusterCheckbox.addEventListener('change', () => {
-    scaffold.callbacks.onFilterChange({ groupByCluster: clusterCheckbox.checked });
+    scaffold.callbacks.onFilterChange({ groupByCluster: clusterCheckbox.checked, clusterId: '' });
   });
   sarifBtn.addEventListener('click', () => scaffold.callbacks.onExportSarif());
   refreshBtn.addEventListener('click', () => scaffold.callbacks.onRefresh());
@@ -369,17 +401,21 @@ export function renderFindingsPanel(
   const s = ensureFindingsScaffold(container, callbacks);
 
   const { window: win } = model;
-  const shownFrom = win.totalCount > 0 ? win.startIndex + 1 : 0;
-  const shownTo = win.endIndex;
   const foldedSuffix =
     model.filter.groupByCluster && (model.hiddenDerivedCount ?? 0) > 0
       ? ` (${model.hiddenDerivedCount} derived folded)`
       : '';
   const statusSuffix = model.statusMessage ? ` | ${model.statusMessage}` : '';
-  s.summaryEl.textContent =
-    win.totalCount > 0
-      ? `Findings ${shownFrom}–${shownTo} / ${win.totalCount}${foldedSuffix}${statusSuffix}`
-      : `0 Findings (${model.providers.length} provider(s))${statusSuffix}`;
+  s.summaryEl.textContent = `${win.totalCount} Findings${foldedSuffix}${statusSuffix}`;
+  s.summaryEl.title = s.summaryEl.textContent;
+  const file = model.filter.file;
+  s.fileBtn.hidden = !file;
+  s.fileBtn.textContent = file ? `${file.split('/').pop()} ×` : '';
+  s.fileBtn.title = file ? `Clear file filter: ${file}` : '';
+  s.header.hidden = win.totalCount === 0;
+  s.emptyEl.textContent = model.statusMessage || (!model.providers.length
+    ? 'No diagnostic provider registered. Open a project and check the analysis plugins.'
+    : 'No findings in this scope. Check the filters or run analysis in ChipInsight.');
 
   // Sync provider dropdown options only when list or selection changes.
   const selectedProvider = model.filter.providerIds?.[0] ?? '';
@@ -432,6 +468,7 @@ export function renderFindingsPanel(
     s.clusterBar.append(foldAllBtn, expandAllBtn);
 
     for (const c of model.clusters) {
+      if (model.filter.providerIds?.length && !model.filter.providerIds.includes(c.providerId)) continue;
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className =
@@ -441,7 +478,7 @@ export function renderFindingsPanel(
       btn.textContent = `[${c.cluster_id}] ${c.summary} (+${c.derived_count})`;
       btn.addEventListener('click', () => {
         const next = model.filter.clusterId === c.cluster_id ? '' : c.cluster_id;
-        s.callbacks.onFilterChange({ clusterId: next });
+        s.callbacks.onFilterChange({ clusterId: next, providerIds: [c.providerId] });
       });
       s.clusterBar.append(btn);
     }
@@ -450,7 +487,7 @@ export function renderFindingsPanel(
   }
 
   // Render inline object-level quick-waive form only when target changes.
-  const nextQuickId = model.quickWaiveTarget?.id;
+  const nextQuickId = model.quickWaiveTarget && JSON.stringify([model.quickWaiveTarget.providerId, model.quickWaiveTarget.id]);
   if (s.quickWaiveId !== nextQuickId) {
     s.quickWaiveId = nextQuickId;
     s.quickWaiveSlot.innerHTML = '';
@@ -572,6 +609,11 @@ export function renderFindingsPanel(
       ? `vp-ci-row vp-ci-sev-${item.severity.toLowerCase()} vp-ci-waived${rcaClass}`
       : `vp-ci-row vp-ci-sev-${item.severity.toLowerCase()}${rcaClass}`;
 
+    if (model.selected?.id === item.id && model.selected.providerId === item.providerId) {
+      rec.root.className += ' vp-ci-selected';
+    }
+    rec.waiveBtn.disabled = Boolean(item.waived_by) || model.canWaive?.(item) === false;
+    rec.coneBtn.disabled = model.canInspect?.(item) === false;
     if (rca?.kind === 'cluster-root' && rca.derivedCount > 0) {
       rec.rcaBtn.style.display = '';
       rec.rcaBtn.textContent = rca.collapsed ? `▸ +${rca.derivedCount}` : `▾ -${rca.derivedCount}`;
@@ -587,12 +629,14 @@ export function renderFindingsPanel(
     rec.sevSpan.textContent = item.waived_by ? `${item.severity} [W]` : item.severity;
     rec.tierSpan.textContent = item.tier;
     rec.ruleSpan.textContent = item.rule_id;
-    rec.hierSpan.textContent = item.signal ? `${item.hier_path}.${item.signal}` : item.hier_path;
+    rec.hierSpan.textContent = item.signal && !item.hier_path.endsWith(`.${item.signal}`)
+      ? [item.hier_path, item.signal].filter(Boolean).join('.') : item.hier_path;
     const baseFile = item.span.file.split('/').pop() ?? item.span.file;
     rec.locSpan.textContent = `${baseFile}:${item.span.start_line}:${item.span.start_col}`;
     rec.msgSpan.textContent =
       rca?.kind === 'cluster-derived' ? `↳ ${item.message}` : item.message;
     rec.provSpan.textContent = item.providerId;
+    rec.root.title = `${item.rule_id} · ${item.rule_name} · ${item.providerId}\n${item.message}\n${rec.hierSpan.textContent} · ${item.span.file}:${item.span.start_line}`;
   }
 }
 

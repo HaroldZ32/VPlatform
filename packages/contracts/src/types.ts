@@ -571,6 +571,9 @@ export interface RootCauseCluster {
 export interface DiagnosticProvider {
   readonly id: string;
   readonly displayName: string;
+  /** Re-analyze the active target and publish analysis/revisionChanged when results are ready.
+   * Report-only providers can omit this operation. Reject on failure or a stale snapshot. */
+  runAnalysis?(snapshot: TargetSnapshot): Promise<void>;
   getDiagnostics(
     query: DiagnosticPageQuery,
   ): Promise<{ total: number; revision: number; items: EvaluatedDiagnostic[] }>;

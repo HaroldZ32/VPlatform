@@ -217,6 +217,9 @@ export class VEditEditorService extends Service implements EditorService {
     ctx.on('analysis/revisionChanged', () => {
       void this.refreshActiveDocumentDiagnosticsFromProviders();
     });
+    ctx.on('analysis/providersChanged', () => {
+      if (this.docs.size || this.problems) void this.refreshActiveDocumentDiagnosticsFromProviders();
+    });
 
     // When a language server activates lazily AFTER documents are already open, sync `didOpen`.
     ctx.on('lsp/serverRegistered', ({ languageIds }) => {
@@ -981,6 +984,10 @@ export class VEditEditorService extends Service implements EditorService {
       },
       { separator: true },
       { sectionHeader: 'Project' },
+      ...(this.ctx.get('command')?.listCommands().some(cmd => cmd.id === 'chipinsight.showFile') ? [{
+        label: 'Show File Findings in ChipInsight',
+        action: async () => { await this.ctx.command.executeCommand('chipinsight.showFile', doc.path); },
+      }] : []),
       {
         label: searchToken ? `Search '${searchToken}' in Workspace` : 'Search in Workspace…',
         shortcut: 'Ctrl+Shift+F',

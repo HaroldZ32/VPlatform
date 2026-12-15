@@ -506,6 +506,18 @@ test('M1-T2 E2E (dynamic engine plugin via $VPLATFORM_PLUGIN_PATH): discovers, a
           'ChipInsight hierarchy tree must populate from live engine plugin',
         );
 
+        const rerun = await ctx.command.executeCommand('chipinsight.runAnalysis');
+        assert.ok(rerun.findingsTotal > 0);
+        const scoped = await ctx.command.executeCommand('chipinsight.showFile', loopSv);
+        const loop = scoped.visibleRows.find(row => row.item?.rule_id === 'VC-L3-COMB-LOOP')?.item;
+        assert.ok(loop, 'file scope must contain the real combinational loop');
+        assert.ok(scoped.visibleRows.every(row => row.item.span.file === loopSv));
+        await ctx.command.executeCommand('chipinsight.jumpToFinding', loop);
+        const openedLoop = ctx.editor.getOpenDocuments().find(doc => doc.path === loopSv);
+        assert.equal(openedLoop?.activeRange?.start.line, loop.span.start_line - 1);
+        assert.equal(ctx.hierarchy.getActiveInstance()?.activeHierPath, 'loop_blk');
+        assert.equal(ctx.hierarchy.getActiveInstance()?.moduleName, 'loop_blk');
+
         // Open Chinese-comment leaf module and measure single-module body edit + diagnostics refresh.
         await ctx.editor.openFile(targetSv);
         const t0 = performance.now();

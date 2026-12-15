@@ -388,16 +388,15 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
     cachedClusterRev = targetRevision ?? lastRevision;
   };
 
-  const emitRevisionChanged = async (affectedUris: string[] = []): Promise<void> => {
+  type FindingCounts = { active_findings?: number; waived_findings?: number };
+  const emitRevisionChanged = async (affectedUris: string[] = [], counts?: FindingCounts): Promise<void> => {
     const current = handle;
     if (disposed || !current) return;
     const snapshotId = lastSnapshotId;
     clearAnalysisCaches();
     try {
-      const audit = await current.request<
-        Record<string, never>,
-        { active_findings?: number; waived_findings?: number }
-      >('vericore/waiver/audit', {});
+      const audit = counts?.active_findings !== undefined && counts.waived_findings !== undefined
+        ? counts : await current.request<Record<string, never>, FindingCounts>('vericore/waiver/audit', {});
       if (disposed || handle !== current || lastSnapshotId !== snapshotId) return;
       lastRevision += 1;
       ctx[Context.root].emit('analysis/revisionChanged', {
@@ -620,6 +619,35 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
   ctx.diagnostics.registerProvider({
     id: PROVIDER_ID,
     displayName: 'CI-VeriCore RTL Lint',
+    runAnalysis(snapshot) {
+      const session = transportRevision;
+      const checkTarget = () => {
+        if (disposed || session !== transportRevision ||
+            ctx.workspace.getActiveSnapshot()?.snapshotId !== snapshot.snapshotId) {
+          throw new Error('Analysis target or daemon session changed');
+        }
+      };
+      // Serialize explicit builds with target configuration on the same daemon.
+      const run = snapshotSync.then(async () => {
+        checkTarget();
+        const d = await ensureDaemon();
+        checkTarget();
+        if (!d) throw new Error('CI-VeriCore daemon unavailable. Check the workspace toolchain.');
+        let counts: FindingCounts | undefined;
+        if (configuredSnapshotId === snapshot.snapshotId) {
+          counts = await d.request<Record<string, never>, FindingCounts>('vericore/workspace/buildIndex', {});
+        } else if (!(await configureWorkspace(d, snapshot))) {
+          throw new Error('Failed to configure and build target');
+        }
+        checkTarget();
+        if (handle !== d) throw new Error('Analysis daemon restarted');
+        configuredSnapshotId = snapshot.snapshotId;
+        lastSnapshotId = snapshot.snapshotId;
+        await emitRevisionChanged(snapshot.sourceFiles.map(file => `file://${file}`), counts);
+      });
+      snapshotSync = run.catch(() => {});
+      return run;
+    },
     getDiagnostics: async (query: DiagnosticPageQuery) => {
       const d = await ensureDaemon();
       if (!d) return { total: 0, revision: lastRevision, items: [] };

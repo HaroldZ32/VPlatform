@@ -41,12 +41,8 @@ export function buildRcaFoldedRows(
   expandedClusterIds: ReadonlySet<string>,
 ): RcaFoldedResult {
   const clusterByKey = new Map<string, RootCauseCluster>();
-  const clusterByIdFallback = new Map<string, RootCauseCluster>();
   for (const c of clusters) {
     clusterByKey.set(`${c.providerId}\0${c.cluster_id}`, c);
-    if (!clusterByIdFallback.has(c.cluster_id)) {
-      clusterByIdFallback.set(c.cluster_id, c);
-    }
   }
 
   // Group items by (providerId, cluster_id) while preserving first-seen order.
@@ -88,7 +84,7 @@ export function buildRcaFoldedRows(
 
     const members = clusterMembers.get(key)!;
     const cid = item.cluster_id!.trim();
-    const meta = clusterByKey.get(key) ?? clusterByIdFallback.get(cid);
+    const meta = clusterByKey.get(key);
 
     let rootIdx = -1;
     if (meta?.root_diagnostic_id) {

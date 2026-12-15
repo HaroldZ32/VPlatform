@@ -73,7 +73,7 @@ function toArtifactUri(filePath: string): string {
 
 export interface BuildSarifInput {
   readonly diagnostics: ReadonlyArray<EvaluatedDiagnostic>;
-  readonly waivers?: ReadonlyArray<WaiverEntry>;
+  readonly waivers?: ReadonlyArray<WaiverEntry & { readonly providerId?: string }>;
   readonly providerNames?: ReadonlyMap<string, string>;
 }
 
@@ -84,7 +84,7 @@ export interface BuildSarifInput {
 export function buildSarif210Report(input: BuildSarifInput): Sarif210Log {
   const waiverById = new Map<string, WaiverEntry>();
   for (const w of input.waivers ?? []) {
-    waiverById.set(w.id, w);
+    waiverById.set(w.providerId ? `${w.providerId}\0${w.id}` : w.id, w);
   }
 
   const byProvider = new Map<string, EvaluatedDiagnostic[]>();
@@ -111,7 +111,8 @@ export function buildSarif210Report(input: BuildSarifInput): Sarif210Log {
         });
       }
 
-      const matchedWaiver = d.waived_by ? waiverById.get(d.waived_by) : undefined;
+      const matchedWaiver = d.waived_by
+        ? waiverById.get(`${providerId}\0${d.waived_by}`) ?? waiverById.get(d.waived_by) : undefined;
       const suppressions = d.waived_by
         ? [
             {

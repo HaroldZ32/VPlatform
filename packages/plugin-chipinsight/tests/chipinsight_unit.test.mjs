@@ -641,6 +641,11 @@ test('ChipInsightPlugin supports 0-provider startup, object-level waiver lifecyc
   });
   assert.equal(openedSpans[0].file, '/proj/src/Alu.scala');
   assert.equal(openedSpans[0].start_line, 42);
+  assert.equal(root.hierarchy.getActiveInstance().moduleName, 'alu');
+  await assert.rejects(root.command.executeCommand('chipinsight.addWaiver', {
+    id: 'W-OTHER', rule_id: 'LINT-LATCH', hier_path: 'soc_top.u_alu', author: 'test', reason: 'test',
+  }, 'different-engine'), /No waiver provider/);
+  assert.equal(waiversList.length, 1);
 
   // 4. Add object-level waiver -> broadcasts analysis/revisionChanged & refreshes tree counts to 0!
   const revEvents = [];
@@ -1197,4 +1202,76 @@ test('Hierarchy presents an invalid Top notice and still lets users open a sourc
   } finally {
     globalThis.document = previous;
   }
+});
+
+test('review counts all pages per provider, filters exact file and discards obsolete responses', async () => {
+  const { collectRules, createReview } = await import('../dist/review.js');
+  const file = '/proj/rtl/mod_0.sv';
+  const items = [makeFinding(0), makeFinding(5), makeFinding(50)];
+  const provider = {
+    id: 'mock-lint', displayName: 'Lint',
+    async getDiagnostics(q) {
+      assert.equal(q.hier_prefix, 'soc_top');
+      return { revision: 1, total: items.length, items: items.slice(q.offset, q.offset + 1) };
+    },
+  };
+  const report = {
+    id: 'report', displayName: 'Imported',
+    async getDiagnostics() {
+      return { revision: 1, total: 1, items: [makeFinding(0, { providerId: 'report', severity: 'Hint' })] };
+    },
+  };
+  const store = new VirtualDiagnosticStore(q => provider.getDiagnostics(q));
+  store.setFilter({ file, hierPrefix: 'soc_top' });
+  await store.ensureRangeLoaded(0, 20);
+  assert.equal(store.getTotalCount(), 2);
+  assert.equal(store.getRow(1).id, 'diag-50');
+  const filter = store.getFilter();
+  const providers = [provider, report];
+  const summary = await collectRules(providers, filter, () => true);
+  assert.deepEqual(summary.counts, { All: 3, Error: 2, Warning: 0, Info: 0, Hint: 1 });
+  assert.deepEqual(summary.rules.map(r => [r.providerId, r.id, r.counts.All]),
+    [['mock-lint', 'RULE-1', 2], ['report', 'RULE-1', 1]]);
+  let current = true;
+  const obsolete = collectRules(providers, filter, () => current);
+  current = false;
+  assert.equal(await obsolete, undefined);
+  await assert.rejects(collectRules([{ ...provider, getDiagnostics: async () =>
+    ({ total: 1, items: [], revision: 1 }) }], filter, () => true), /Incomplete/);
+
+  const prevDoc = globalThis.document;
+  const prevOption = globalThis.Option;
+  globalThis.document = { createElement: tag => new MockElement(tag) };
+  globalThis.Option = MockElement;
+  try {
+    const host = new MockElement('div');
+    const changes = [];
+    const view = createReview(host, { filter: patch => changes.push(patch) });
+    view({ providers, filter, summary, target: 'top', selected: items[0] });
+    assert.equal(findByClass(host, 'vp-ci-run').disabled, true);
+    assert.equal(findByClass(host, 'vp-ci-detail-message').textContent, items[0].message);
+    assert.equal(findByClass(host, 'vp-ci-waive'), undefined);
+    findByClass(host, 'vp-ci-rules').children[2].click();
+    assert.deepEqual(changes.pop(), { providerIds: ['report'], ruleId: 'RULE-1', clusterId: '' });
+    findByClass(host, 'vp-ci-totals').children[1].click();
+    assert.equal(changes.pop().severity, 'Error');
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.Option = prevOption;
+  }
+});
+
+test('RCA roots and exported waiver reasons are scoped to the originating provider', () => {
+  const findings = ['a', 'b'].flatMap(providerId => [0, 1].map(i =>
+    makeFinding(i, { providerId, cluster_id: 'shared', waived_by: 'W1' })));
+  const folded = buildRcaFoldedRows(findings, [{
+    providerId: 'a', cluster_id: 'shared', root_diagnostic_id: 'diag-1', derived_count: 1,
+  }], new Set(['a\0shared']));
+  assert.deepEqual(folded.rows.map(row => [row.item.providerId, row.item.id]),
+    [['a', 'diag-1'], ['a', 'diag-0'], ['b', 'diag-0']]);
+  const sarif = buildSarif210Report({
+    diagnostics: findings,
+    waivers: ['a', 'b'].map(providerId => ({ providerId, id: 'W1', reason: 'From ' + providerId })),
+  });
+  assert.deepEqual(sarif.runs.map(run => run.results[0].suppressions[0].justification), ['From a', 'From b']);
 });
