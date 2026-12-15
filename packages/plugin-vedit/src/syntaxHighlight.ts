@@ -32,7 +32,7 @@ export function splitHighlightBlocks(source: string, plain: boolean): readonly s
   return blocks;
 }
 
-const SV_KEYWORDS = new Set([
+export const SV_KEYWORDS: ReadonlySet<string> = new Set([
   'module', 'endmodule', 'interface', 'endinterface', 'package', 'endpackage',
   'program', 'endprogram', 'class', 'endclass', 'function', 'endfunction',
   'task', 'endtask', 'generate', 'endgenerate', 'genvar', 'begin', 'end',
@@ -50,14 +50,14 @@ const SV_KEYWORDS = new Set([
   'before', 'bind', 'let', 'checker', 'endchecker', 'specify', 'endspecify',
 ]);
 
-const SV_TYPES = new Set([
+export const SV_TYPES: ReadonlySet<string> = new Set([
   'logic', 'reg', 'wire', 'tri', 'tri0', 'tri1', 'wand', 'wor', 'supply0',
   'supply1', 'bit', 'byte', 'shortint', 'int', 'longint', 'integer', 'time',
   'realtime', 'real', 'shortreal', 'string', 'void', 'chandle', 'event',
   'input', 'output', 'inout', 'ref', 'signed', 'unsigned', 'uwire',
 ]);
 
-const VHDL_KEYWORDS = new Set([
+export const VHDL_KEYWORDS: ReadonlySet<string> = new Set([
   'library', 'use', 'entity', 'architecture', 'configuration', 'package',
   'body', 'is', 'of', 'begin', 'end', 'port', 'generic', 'map', 'signal',
   'variable', 'constant', 'shared', 'file', 'alias', 'attribute', 'component',
@@ -70,7 +70,7 @@ const VHDL_KEYWORDS = new Set([
   'sla', 'sra', 'rol', 'ror', 'rising_edge', 'falling_edge',
 ]);
 
-const VHDL_TYPES = new Set([
+export const VHDL_TYPES: ReadonlySet<string> = new Set([
   'std_logic', 'std_logic_vector', 'std_ulogic', 'std_ulogic_vector',
   'unsigned', 'signed', 'bit', 'bit_vector', 'boolean', 'integer', 'natural',
   'positive', 'real', 'time', 'character', 'string',

@@ -9,6 +9,7 @@ use crate::streams::StreamIds;
 use crate::supervisor::{DaemonRestartPolicy, DaemonSupervisor, DynamicDaemonSpec, NotifySink};
 use crate::sys_unix::{count_listening_tcp_sockets, inspect_self_loader_maps};
 use crate::tasks::{BinarySink, TaskRunner, TaskSpawnRequest};
+use crate::text_encoding::TextEncoding;
 use semver::Version;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -28,7 +29,7 @@ use vp_protocol::{
     read_jsonrpc_frame, read_mux_frame, write_binary_frame, write_jsonrpc_frame, write_mux_binary,
     write_mux_control,
 };
-use vp_search::{ReplaceRequest, ReplaceSession, TreeOptions, search_tree_page};
+use vp_search::{ReplaceRequest, ReplaceSession, TreeOptions, search_buffer, search_tree_page};
 use vp_vcs::runner::{CommandOutput, CommandRunner, ensure_read_only};
 use vp_vcs::write::{
     WriteError, WriteInvocation, WriteOp, WriteRequest, WriteRunner, ensure_write_allowed,
@@ -341,6 +342,7 @@ impl HostServer {
                 let res = self.on_tool_resolve(&params);
                 (reply_opt(id, res), false)
             }
+            "host/search.buffer" => (reply_opt(id, Self::on_search_buffer(&params)), false),
             "host/search.query" => {
                 let res = self.on_search_query(&params);
                 (reply_opt(id, res), false)
@@ -371,6 +373,10 @@ impl HostServer {
             }
             "host/vcs.compare" => {
                 let res = self.on_vcs_compare(&params);
+                (reply_opt(id, res), false)
+            }
+            "host/vcs.svnCompare" => {
+                let res = self.on_vcs_svn_compare(&params);
                 (reply_opt(id, res), false)
             }
             "host/vcs.blame" => {
@@ -961,21 +967,21 @@ impl HostServer {
                 ),
             ));
         }
-        let text = std::fs::read_to_string(&path).map_err(|e| {
-            (
-                -32045,
-                format!("failed to read UTF-8 file '{}': {e}", path.display()),
-            )
-        })?;
+        let requested = TextEncoding::requested(params)?;
+        let content = std::fs::read(&path)
+            .map_err(|e| (-32045, format!("failed to read '{}': {e}", path.display())))?;
+        let (encoding, bom, text) = TextEncoding::decode(&content, requested)
+            .map_err(|e| (-32045, format!("cannot decode '{}': {e}", path.display())))?;
         let canon = std::fs::canonicalize(&path).unwrap_or(path);
         let line_count = text.lines().count().max(1);
-        let bytes = text.len();
         let path_str = canon.to_string_lossy().into_owned();
         Ok(json!({
             "path": path_str,
             "uri": format!("file://{path_str}"),
             "text": text,
-            "bytes": bytes,
+            "encoding": encoding,
+            "bom": bom,
+            "bytes": content.len(),
             "lineCount": line_count,
         }))
     }
@@ -989,6 +995,10 @@ impl HostServer {
             .get("text")
             .and_then(Value::as_str)
             .ok_or_else(|| (-32602, "missing 'text' parameter".to_string()))?;
+        let encoding = TextEncoding::requested(params)?.unwrap_or_default();
+        let bytes = encoding
+            .encode(text, params.get("bom").and_then(Value::as_bool))
+            .map_err(|e| (-32047, e.to_owned()))?;
         let path = resolve_file_uri_or_path(raw_path)?;
         let parent = path
             .parent()
@@ -1007,7 +1017,7 @@ impl HostServer {
             .and_then(|n| n.to_str())
             .unwrap_or("buffer");
         let tmp_path = parent.join(format!(".{file_name}.vplatform-tmp-{}", std::process::id()));
-        write_temp_file(&tmp_path, text.as_bytes(), existing_perms.is_some()).map_err(|e| {
+        write_temp_file(&tmp_path, &bytes, existing_perms.is_some()).map_err(|e| {
             (
                 -32047,
                 format!("failed to write temp file '{}': {e}", tmp_path.display()),
@@ -1038,7 +1048,8 @@ impl HostServer {
             "ok": true,
             "path": path_str,
             "uri": format!("file://{path_str}"),
-            "bytes": text.len(),
+            "bytes": bytes.len(),
+            "encoding": encoding,
         }))
     }
 
@@ -1343,6 +1354,25 @@ impl HostServer {
         opts
     }
 
+    fn on_search_buffer(params: &Value) -> Result<Value, (i32, String)> {
+        let Some(text) = params.get("text").and_then(Value::as_str) else {
+            return Err((-32602, "Missing text buffer".into()));
+        };
+        let Some(query) = params.get("query").and_then(Value::as_str) else {
+            return Err((-32602, "Missing query".into()));
+        };
+        let opts = TreeOptions {
+            regex: params["regex"] == true,
+            whole_word: params["whole_word"] == true,
+            case_sensitive: params["case_sensitive"] == true,
+            ..Default::default()
+        };
+        let replacement = params.get("replacement").and_then(Value::as_str);
+        let hits = search_buffer(text, query, &opts, replacement)
+            .map_err(|err| (-32060, err.to_string()))?;
+        Ok(json!(hits))
+    }
+
     fn on_search_query(&self, params: &Value) -> Result<Value, (i32, String)> {
         let root = self.resolve_root_param(params)?;
         let query = params.get("query").and_then(Value::as_str).unwrap_or("");
@@ -1479,6 +1509,20 @@ impl HostServer {
         let diff = vp_vcs::compare_with(&root, from_rev, to_rev, &self.vcs_runner());
         serde_json::to_value(diff)
             .map_err(|e| (-32062, format!("failed to serialize vcs compare: {e}")))
+    }
+
+    fn on_vcs_svn_compare(&self, params: &Value) -> Result<Value, (i32, String)> {
+        let root = self.resolve_root_param(params)?;
+        let result = vp_vcs::svn_compare::compare_with(
+            &root,
+            params.get("path").and_then(Value::as_str),
+            params.get("from").and_then(Value::as_str),
+            params.get("to").and_then(Value::as_str),
+            &self.vcs_runner(),
+        )
+        .map_err(|error| (-32062, error))?;
+        serde_json::to_value(result)
+            .map_err(|error| (-32062, format!("cannot serialize SVN snapshots: {error}")))
     }
 
     fn on_vcs_blame(&self, params: &Value) -> Result<Value, (i32, String)> {
@@ -2024,6 +2068,12 @@ struct HostCleanVcsRunner<'a> {
 }
 
 impl CommandRunner for HostCleanVcsRunner<'_> {
+    fn decode_source(&self, bytes: &[u8]) -> Result<String, String> {
+        TextEncoding::decode(bytes, None)
+            .map(|(_, _, text)| text.into_owned())
+            .map_err(str::to_owned)
+    }
+
     fn run(
         &self,
         program: &str,
@@ -2046,7 +2096,7 @@ impl CommandRunner for HostCleanVcsRunner<'_> {
             .map_err(|e| format!("cannot run {program}: {e}"))?;
         Ok(CommandOutput {
             success: out.status.success(),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stdout: self.decode_stdout(program, args, &out.stdout)?,
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         })
     }

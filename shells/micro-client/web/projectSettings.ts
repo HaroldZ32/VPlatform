@@ -1,8 +1,7 @@
-import type { ProjectSettings, ProjectUi, TargetKind, TargetSnapshot } from '@vplatform/contracts';
+import type { ProjectSettings, TargetKind, TargetSnapshot } from '@vplatform/contracts';
 
 interface DialogOptions {
   snapshot: TargetSnapshot;
-  ui: ProjectUi;
   pickFilelists?: (dir: string) => Promise<string[]>;
   pickDirectory?: () => Promise<string | null>;
   save: (settings: ProjectSettings) => Promise<void>;
@@ -15,7 +14,7 @@ function entries(value: string): string[] {
 }
 
 export function renderProjectSettings(dialog: HTMLElement, options: DialogOptions): void {
-  const { snapshot: snap, ui } = options;
+  const { snapshot: snap } = options;
   const prefix = snap.rootDir.replace(/\/+$/, '') + '/';
   const relative = (path: string) => path.startsWith(prefix) ? path.slice(prefix.length) || '.' : path;
   const header = document.createElement('div');
@@ -109,8 +108,6 @@ export function renderProjectSettings(dialog: HTMLElement, options: DialogOption
   makeDefault.name = 'makeDefault';
   makeDefault.checked = snap.defaultTarget === snap.targetName;
   defaults.append(makeDefault, ' Open this target by default');
-  const summary = document.createElement('div');
-  summary.textContent = `Save current UI · ${ui.theme} · ${ui.fontSize}px · VNC Crisp ${ui.vncCrisp ? 'on' : 'off'}`;
   const actions = document.createElement('div');
   actions.className = 'vp-modal-actions';
   const fresh = button('New Target', () => {
@@ -126,7 +123,7 @@ export function renderProjectSettings(dialog: HTMLElement, options: DialogOption
   save.className = 'vp-btn vp-btn-primary';
   save.textContent = 'Save Project';
   actions.append(fresh, button('Cancel', options.cancel), save);
-  form.append(info, grid, defaults, summary, error, actions);
+  form.append(info, grid, defaults, error, actions);
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
     if (save.disabled) return;
@@ -137,7 +134,7 @@ export function renderProjectSettings(dialog: HTMLElement, options: DialogOption
         snapshotId: snap.snapshotId, targetName: target.value.trim(), kind: kind.value as TargetKind,
         topModule: top.value.trim(), makeDefault: makeDefault.checked, projectFilelists: entries(projectFiles.value),
         targetFilelists: entries(targetFiles.value), libSearchPaths: entries(paths.value),
-        libNames: entries(names.value), ...ui,
+        libNames: entries(names.value),
       });
     } catch (err) { fail(err); }
     finally { save.disabled = false; }

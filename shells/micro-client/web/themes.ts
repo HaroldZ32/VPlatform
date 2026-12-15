@@ -1,3 +1,5 @@
+import type { ProjectUi } from '@vplatform/contracts';
+
 /**
  * VEdit UI-Mosaic 6-Theme Product Design System (ported faithfully from `VEdit/src/app/product_theme.cpp`).
  *
@@ -127,6 +129,47 @@ export const PRODUCT_THEMES: ReadonlyArray<ResolvedProductTheme> = [
 
 const THEME_STORAGE_KEY = 'vplatform.ui.theme';
 const FONT_SIZE_STORAGE_KEY = 'vplatform.ui.fontSize';
+const VNC_STORAGE_KEY = 'vplatform.ui.vncCrisp';
+
+/** Seed only missing preferences. Opening another workspace never replaces a user's choices. */
+export function migrateUiPreferences(ui?: Partial<ProjectUi>): boolean {
+  if (!ui) return false;
+  let changed = false;
+  const seed = (key: string, value?: string | number | boolean) => {
+    if (value === undefined) return;
+    try {
+      if (window.localStorage.getItem(key) !== null) return;
+      window.localStorage.setItem(key, String(value));
+      changed = true;
+    } catch {
+      // A session with disabled storage still supports interactive settings.
+    }
+  };
+  if (PRODUCT_THEMES.some(theme => theme.id === ui.theme)) seed(THEME_STORAGE_KEY, ui.theme);
+  if (ui.fontSize !== undefined && ui.fontSize >= 11 && ui.fontSize <= 18) {
+    seed(FONT_SIZE_STORAGE_KEY, ui.fontSize);
+  }
+  seed(VNC_STORAGE_KEY, ui.vncCrisp);
+  seed('vplatform.ui.language', ui.language);
+  return changed;
+}
+
+export function loadSavedVncCrisp(fallback: boolean): boolean {
+  try {
+    const value = window.localStorage.getItem(VNC_STORAGE_KEY);
+    return value === 'true' || (value !== 'false' && fallback);
+  } catch {
+    return fallback;
+  }
+}
+
+export function saveVncCrisp(enabled: boolean): void {
+  try {
+    window.localStorage.setItem(VNC_STORAGE_KEY, String(enabled));
+  } catch {
+    // Ignore restricted storage.
+  }
+}
 
 export function getThemeById(id?: string | null): ResolvedProductTheme {
   return PRODUCT_THEMES.find((t) => t.id === id) ?? PRODUCT_THEMES[0]!;

@@ -616,3 +616,21 @@ test('ContextMenuKernelService manages menu lifecycle, headers, submenus, and di
     await kernel.fiber.dispose();
   }
 });
+
+test('signal trace requests use provider priority and distinguish unsupported from empty results', async () => {
+  const ctx = await createWorkbenchKernel({ transport: new InMemoryHostTransport() });
+  const query = { moduleName: 'leaf', direction: 'loads', signal: 'data' };
+  assert.equal(await ctx.hierarchy.traceSignal(query), undefined);
+  const calls = [];
+  const register = (id, priority, result) => ctx.hierarchy.registerProvider({
+    id, priority, getTree: async () => [],
+    async traceSignal(q) { calls.push(id); assert.deepEqual(q, query); return result; },
+  });
+  const empty = { instancePaths: ['top.u1'], edges: [], truncated: false };
+  register('other', 1, empty);
+  register('graph', 2, empty);
+  register('unavailable', 3, undefined);
+  assert.deepEqual(await ctx.hierarchy.traceSignal(query), empty);
+  assert.deepEqual(calls, ['unavailable', 'graph']);
+  await ctx.fiber.dispose();
+});

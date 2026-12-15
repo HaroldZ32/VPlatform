@@ -100,6 +100,22 @@ fn host_search_vcs_pty_host_clean_and_fim_e2e() {
     assert_eq!(search_res["result"]["total"], 1);
     assert_eq!(search_res["result"]["hits"][0]["byte_start_col"], 22);
 
+    // The single-file matcher has no path or workspace dependency. It returns
+    // UTF-16 offsets and capture expansions without touching files on disk.
+    let buffer = send_req(
+        &mut writer,
+        &mut reader,
+        900,
+        "host/search.buffer",
+        json!({"text":"中文🧪 wire x;\r\nwire y;", "query":r"wire (\w+)|$",
+            "regex":true, "replacement":"reg $1"}),
+        &mut notifs,
+    );
+    assert_eq!(
+        buffer["result"],
+        json!([[5, 11, "reg x"], [14, 20, "reg y"]])
+    );
+
     let replace = json!({
         "root": proj.to_string_lossy(),
         "query": "target_sig",

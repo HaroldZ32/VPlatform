@@ -364,9 +364,9 @@ export function buildConfigureParams(snapshot: TargetSnapshot): Record<string, u
     vcilm_files: vcilmFiles,
     sgdc_files: snapshot.constraintPaths,
   };
-  if (snapshot.topModule) {
-    params.top_modules = [snapshot.topModule];
-  }
+  // configure updates only fields present in the request. Auto must clear an earlier Top.
+  const top = snapshot.topModule?.trim();
+  params.top_modules = top ? [top] : [];
   if (snapshot.policyPaths[0]) {
     params.policy_path = snapshot.policyPaths[0];
   }

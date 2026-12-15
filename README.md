@@ -24,7 +24,9 @@ cd "vplatform-${version}-linux-x86_64"
 
 用 **Open Folder** 选择工程根目录，再用 **Import .f** 选择共享 filelist。未指定 filelist 时会预览根目录的 `*.f` 和 `*.F`，第一次手动导入只保存选中的文件。已配置的工程可以用 **File → Open Project File…** 或 `./vplatform --workspace /path/to/vplatform.toml` 打开。**Ctrl+O** 单独编辑文件，无需加载工程，也不会自动导入 filelist。
 
-在 **Project → Project Settings & Libraries…** 中填写 Target 名称、用途、Top Module、共享和专属 filelist、库搜索路径和库名。每行一项，路径相对工程根目录。点击 **Save Project** 会同时保存当前主题、字号和 VNC Crisp 设置。用 **New Target** 新建另一套配置，工具栏可切换，勾选 **Open this target by default** 设置下次打开的默认项。**Hierarchy → Set Top…** 可直接设置当前 Target 的顶层模块，留空继承 `[project].top_module` 或交给分析引擎推断。生成层次树需要可用的分析引擎。
+在 **Project → Project Settings & Libraries…** 中填写 Target 名称、用途、Top Module、共享和专属 filelist、库搜索路径和库名。每行一项，路径相对工程根目录。点击 **Save Project** 保存工程。用 **New Target** 新建另一套配置，工具栏可切换，勾选 **Open this target by default** 设置下次打开的默认项。**Hierarchy → Set Top…** 可直接设置当前 Target 的顶层模块，留空继承 `[project].top_module` 或交给分析引擎推断。生成层次树需要可用的分析引擎。
+
+主题、字号和 VNC Crisp 在修改时立即保存在当前用户的工作台本地存储中，切换工程时保留。首次迁移时，尚未设置的选项优先从个人 `$XDG_CONFIG_HOME/vplatform/vplatform.toml` 读取，再从旧工程的 `[ui]` 读取。打开旧工程不会修改文件，下一次 **Save Project** 会移除工程的 `[ui]`。
 
 根目录 `vplatform.toml` 示例
 
@@ -46,14 +48,41 @@ top_module = "tb_top"
 filelists = ["tb/sim.f"]
 lib_search_paths = ["libs/sim"]
 lib_names = ["stdcells.v", "sram.sv"]
-
-[ui]
-theme = "shenye"
-font_size = 13
-vnc_crisp = true
 ```
 
 库按搜索路径顺序取第一个匹配项，未指定目录时在工程根目录查找。建议写完整文件名。省略后缀时，仿真优先查找 HDL 模型，其他用途优先查找单元库。未找到的库在 Project 面板报告。原有 `libdb_paths` 与 filelist 中的 `-y`、`+libext+` 保持有效。手工修改 TOML 后在 Project 面板点击 **Reload**。界面写入会重新格式化 TOML，请将需要保留的注释另行记录。
+
+---
+
+## VEdit 编辑和定位
+
+微端随包提供 Monaco、TextMate 语法和 Oniguruma。打开 Verilog 或 SystemVerilog 文件即可离线高亮。条件编译灰化使用当前工程宏及本文件里的定义，未展开外部头文件。底栏可以切换缩进类型、宽度、编码和换行符。**Reopen as** 用指定编码重读磁盘，要求先保存当前编辑。**Save as** 用指定编码写回当前文件。无法无损转换时会保留原文件并提示错误。格式化请求传递当前缩进设置，实际排版还取决于外部格式化器。
+
+| 操作 | 默认快捷键或入口 |
+|---|---|
+| 选中矩形区域，或增加光标 | Shift+Alt+拖动，或 Alt+单击 |
+| 选中多行，在每行末尾插入光标 | Shift+Alt+I |
+| 同时选中各行的末字符（跳过空行） | Shift+Alt+End |
+| 在当前缓冲区查找、替换，可预览全部替换 | Ctrl+F、Ctrl+H。先选中文字可直接带入，包括多行 |
+| 下一个、上一个匹配 | F3、Shift+F3 |
+| 定义、引用、返回、前进 | F12、Shift+F12、Alt+←、Alt+→ |
+| 下一个、上一个诊断 | F8、Shift+F8 |
+| 问题分组和筛选 | Ctrl+Shift+M 或单击底栏 Problems |
+| 追踪信号驱动、负载 | Alt+Shift+D、Alt+Shift+L 或在标识符上右击 |
+| 修改 VEdit 常用快捷键 | Edit → VEdit Keyboard Shortcuts… |
+| 比较两个已打开的文件 | 右击文件标签 → Compare With… |
+
+**Problems** 按严重性和规则分组，默认跟随光标所在模块。可以固定范围，或改看文件、工程。没有可识别的模块边界时显示当前文件。点击问题、搜索命中或追踪结果会定位并高亮对应源码。
+
+**Hierarchy** 的 Top 留空时显示全部。指定 Top 后显示对应模块和可达子模块。找不到时会提示并尝试显示完整树。驱动和负载使用引擎提供的直接连接，自动查找实例时最多展开 64 个并标识部分结果。仅有普通语言服务器时，只展示它明确标注的本文件读写位置。
+
+## SVN 文本比较和合并
+
+在 **Source Control** 中选中变更文件，查看基线与工作副本。也可以在历史中选择两个版本，再选择具体文件。历史版本只读。斜线区域用于对齐行，保存时不会写入文件。可写侧支持按块复制、直接编辑、撤销和保存。两个普通本地文件可以双向复制。
+
+文本冲突使用左侧远端、中间结果、右侧本机的三栏布局。默认先合入无冲突修改，**From base** 可改为从共同基线开始。箭头接受该侧，× 拒绝该侧，**L + R** 和 **R + L** 按指定顺序保留双方。手动修改中间结果后，检查对应区块并点击 **Keep edit**。处理完所有区块后先 **Save result**，检查保存内容后再 **Mark resolved**。两步都不会提交到仓库。
+
+合并草稿仅在本次会话内保留最近四个文件，输入版本或工作文件有变化时不会恢复旧草稿。SVN 比较支持总计不超过 8 MiB 的文本快照。二进制文件、树冲突、属性冲突需单独处理。
 
 ---
 

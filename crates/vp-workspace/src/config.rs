@@ -366,9 +366,6 @@ pub struct ProjectSettings {
     pub target_filelists: Vec<String>,
     pub lib_search_paths: Vec<String>,
     pub lib_names: Vec<String>,
-    pub theme: String,
-    pub font_size: u8,
-    pub vnc_crisp: bool,
 }
 
 impl ProjectSettings {
@@ -380,9 +377,6 @@ impl ProjectSettings {
             return Err(
                 "Enter a target name without surrounding whitespace or control characters".into(),
             );
-        }
-        if !(11..=18).contains(&self.font_size) || self.theme.trim().is_empty() {
-            return Err("Invalid UI font size or theme".into());
         }
         update_project_file(root, |doc| {
             let project = section(doc, "project")?;
@@ -407,10 +401,9 @@ impl ProjectSettings {
             target.insert("filelists".into(), strings(&self.target_filelists));
             target.insert("lib_search_paths".into(), strings(&self.lib_search_paths));
             target.insert("lib_names".into(), strings(&self.lib_names));
-            let ui = section(doc, "ui")?;
-            ui.insert("theme".into(), self.theme.clone().into());
-            ui.insert("font_size".into(), i64::from(self.font_size).into());
-            ui.insert("vnc_crisp".into(), self.vnc_crisp.into());
+            // Old projects are read for migration, never rewritten on open.
+            // An explicit Save Project drops the obsolete presentation settings.
+            doc.remove("ui");
             Ok(())
         })
     }
@@ -550,7 +543,13 @@ fn apply_toml_layer(
         }
     };
 
-    if let Ok(json_layer) = serde_json::to_value(table) {
+    if let Ok(mut json_layer) = serde_json::to_value(table) {
+        if source == ConfigSource::Project
+            && let Some(ui) = json_layer.get_mut("ui").and_then(Value::as_object_mut)
+        {
+            // The user's XDG settings take priority over legacy project UI values.
+            ui.retain(|key, _| !provenance.is_from_user(&format!("ui.{key}")));
+        }
         provenance.record_layer(source, &json_layer);
         deep_merge(merged, json_layer);
     }
@@ -620,7 +619,8 @@ mod tests {
 
         fs::write(
             proj.join("vplatform.toml"),
-            "[editor]\ntab_width = 8\n\
+            "[ui]\nvnc_crisp = false\ntheme = \"bohe\"\n\
+             [editor]\ntab_width = 8\n\
              [project]\n\
              default_target = \"lint\"\n\
              top_module = \"soc_top\"\n\
@@ -637,6 +637,7 @@ mod tests {
         assert_eq!(loaded.root_source, RootSource::VplatformToml);
         assert_eq!(loaded.config.editor.tab_width, 8);
         assert!(loaded.config.ui.vnc_crisp);
+        assert_eq!(loaded.config.ui.theme, "bohe");
         assert_eq!(loaded.config.project.top_module.as_deref(), Some("soc_top"));
         assert!(loaded.config.targets.contains_key("sim"));
 
@@ -647,6 +648,26 @@ mod tests {
             .expect("provenance for tab_width");
         assert_eq!(tw_prov.source, ConfigSource::Project);
         assert_eq!(tw_prov.overridden_by, Some(ConfigSource::User));
+
+        let project_path = proj.join("vplatform.toml");
+        assert!(fs::read_to_string(&project_path).unwrap().contains("[ui]"));
+        super::ProjectSettings {
+            snapshot_id: "id".into(),
+            target_name: "lint".into(),
+            kind: super::TargetKind::Lint,
+            make_default: true,
+            top_module: "soc_top".into(),
+            project_filelists: vec!["rtl/soc.f".into()],
+            target_filelists: vec![],
+            lib_search_paths: vec![],
+            lib_names: vec![],
+        }
+        .persist(&proj, "lint")
+        .unwrap();
+        assert!(!fs::read_to_string(&project_path).unwrap().contains("[ui]"));
+        let reloaded = load_workspace_config(&proj, &env);
+        assert!(reloaded.config.ui.vnc_crisp);
+        assert_eq!(reloaded.config.editor.tab_width, 8);
 
         // Unknown key emits parse warning without crashing.
         fs::write(proj.join("vplatform.toml"), "nonexistent_flag = true\n").expect("write bad");

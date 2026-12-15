@@ -19,6 +19,7 @@ function buildMinimalKernel({
   onGetDiagnostics = undefined,
   onGetClusters = undefined,
   onGetCone = undefined,
+  hierarchyRequests = {},
   onRunFormal = undefined,
   onBuildIndex = undefined,
   socketPath = '/tmp/vplatform-1000/vp-plugin-vericore_daemon-1.sock',
@@ -183,6 +184,7 @@ function buildMinimalKernel({
               ],
             };
           }
+          if (hierarchyRequests[method]) return hierarchyRequests[method](params);
           if (method === 'vericore/hierarchy/getTree') {
             return {
               modules: [
@@ -1267,4 +1269,68 @@ test('canonicalizeSpanFilePath normalizes relative and ../.. daemon spans back t
     canonicalizeSpanFilePath('file:///tmp/rtl-proj/rtl/../rtl/top_mixed.sv', pathCtx),
     '/tmp/rtl-proj/rtl/top_mixed.sv',
   );
+});
+
+test('Top scopes the full DAG and signal traces follow elaborated instances and directed edges', async () => {
+  const span = { file: 'rtl/alu.sv', start_line: 5, start_col: 13, end_line: 5, end_col: 18 };
+  const modules = [
+    { module: 'soc_top', file: 'rtl/top.sv', children: ['sub'] },
+    { module: 'sub', file: 'rtl/top.sv', children: ['alu'] },
+    { module: 'alu', file: 'rtl/alu.sv', children: [] },
+    { module: 'unrelated', children: ['alu'] },
+  ];
+  const env = buildMinimalKernel({
+    extraExtensions: ['vericore/hierarchy/resolveSymbol'],
+    hierarchyRequests: {
+      'vericore/hierarchy/getTree': ({ module }) => ({
+        modules: module ? modules.filter(node => node.module === module) : modules,
+      }),
+      'textDocument/documentSymbol': () => [
+        { kind: 2, name: 'soc_top' },
+        { kind: 19, name: 'u_slice', detail: 'sub (0-bit)' },
+        { kind: 2, name: 'sub' },
+        { kind: 19, name: 'u0', detail: 'alu (0-bit)' },
+        { kind: 19, name: 'u1', detail: 'alu (0-bit)' },
+      ],
+      'vericore/hierarchy/resolveSymbol': ({ hier_path }) => {
+        const path = hier_path.slice(0, -2);
+        const edge = {
+          from_hier: path, from_net: 'a', from_msb: 3, from_lsb: 0,
+          to_hier: path, to_net: 'y', to_msb: 0, to_lsb: 0, kind: 'CombAssign', span,
+        };
+        return {
+          span, drivers: [edge],
+          loads: [{ ...edge, kind: 'PortBindOut', from_net: 'y', from_msb: 0,
+            to_hier: 'soc_top.u_slice', to_net: 'out' }],
+        };
+      },
+    },
+  });
+  await env.init();
+  const fiber = env.root.use(VeriCorePlugin);
+  await fiber;
+  try {
+    const tree = await env.root.hierarchy.getTree('soc_top');
+    assert.deepEqual(tree.map(node => node.module), ['soc_top', 'sub', 'alu']);
+    assert.equal(tree[0].file, '/proj/soc/rtl/top.sv');
+    assert.deepEqual(await env.root.hierarchy.getTree('missing'), []);
+    assert.equal((await env.root.hierarchy.getTree()).length, 4);
+    const provider = env.hierProviders.values().next().value;
+    const query = { moduleName: 'alu', signal: 'y', direction: 'drivers' };
+    const drivers = await provider.traceSignal(query);
+    assert.deepEqual(drivers.instancePaths, ['soc_top.u_slice.u0', 'soc_top.u_slice.u1']);
+    assert.equal(drivers.edges[1].span.__coordBrand, 'eda-1based-utf8');
+    assert.equal(drivers.edges[1].span.file, '/proj/soc/rtl/alu.sv');
+    assert.equal(drivers.edges[1].from, 'soc_top.u_slice.u1.a[3:0]');
+    assert.equal(drivers.edges[1].to, 'soc_top.u_slice.u1.y');
+    const loads = await provider.traceSignal({ ...query, instancePath: 'soc_top.u_slice.u0', direction: 'loads' });
+    assert.equal(loads.edges.length, 1);
+    assert.equal(loads.edges[0].to, 'soc_top.u_slice.out');
+    assert.equal(loads.edges[0].kind, 'PortBindOut');
+    assert.equal(env.daemonCalls.filter(c => c.method === 'textDocument/documentSymbol').length, 1);
+    assert.deepEqual(buildConfigureParams({ ...env.root.workspace.getActiveSnapshot(), topModule: '' }).top_modules, []);
+  } finally {
+    await fiber.dispose();
+    await env.root.fiber.dispose();
+  }
 });

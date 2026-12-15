@@ -11,6 +11,7 @@ import ChipInsightPlugin, {
   disposeFindingsScaffold,
   getFindingsViewportHeight,
   renderFindingsPanel,
+  renderHierarchyPanel,
   triggerSarifBrowserDownload,
 } from '../dist/index.js';
 
@@ -1172,4 +1173,28 @@ test('M2-T2 Graph-RCA folding collapses derived warnings under root cause and ex
 
   await ciFiber.dispose();
   await root.fiber.dispose();
+});
+
+test('Hierarchy presents an invalid Top notice and still lets users open a source node', () => {
+  const previous = globalThis.document;
+  globalThis.document = { createElement: tag => new MockElement(tag) };
+  try {
+    const host = new MockElement('div');
+    const roots = buildHierarchyTree([{
+      module: 'top', hierPath: 'top', file: '/proj/rtl/top.sv', children: [], activeFindings: 0,
+    }]);
+    const notice = 'Top "bad" not found. Showing all modules.';
+    let opened;
+    renderHierarchyPanel(host, { roots, notice, filterText: '', topModule: 'bad' }, {
+      onOpenSource: node => { opened = node; },
+      onSetTop() {}, onFilterChange() {}, onSelectNode() {},
+      onOpenBlockSchematic() {}, onClearSelection() {}, onRefresh() {},
+    });
+    assert.ok(findByClass(host, 'vp-ci-hier-tree').children.some(el => el.textContent === notice));
+    const row = findByClass(host, 'vp-ci-hier-row');
+    row.dispatchEvent('dblclick', { target: row });
+    assert.equal(opened.file, '/proj/rtl/top.sv');
+  } finally {
+    globalThis.document = previous;
+  }
 });

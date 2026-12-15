@@ -1,4 +1,5 @@
 import { Context } from 'cordis';
+import { openSvnComparison, type SvnComparisonQuery, type SvnComparisonResult } from './svnCompare.js';
 import type { ContextMenuItem } from '@vplatform/contracts';
 import {
   getCapabilitySummaryLine,
@@ -114,6 +115,8 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
   let latestCommitDetail: VcsCommitDetailResponse | undefined;
   let latestBlame: VcsBlameResponse | undefined;
   let latestCompare: VcsDiffResponse | undefined;
+  let svnFiles: { query: SvnComparisonQuery; files: string[] } | undefined;
+  let comparisonGeneration = 0;
   let pendingConfirm: { params: VcsWriteParams; prompt: string } | undefined;
 
   let activeTab: TopTab = 'working-tree';
@@ -220,7 +223,7 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
     panelError = '';
     await fetchStatus(root, checkRemote);
     await fetchInfo(root);
-    if (selectedChangePath && latestStatus?.backend !== 'none') {
+    if (selectedChangePath && latestStatus?.backend === 'git') {
       await fetchDiff(selectedChangePath, root, selectedChangeStaged).catch(() => {});
     }
     if (activeTab === 'history' && latestStatus?.backend !== 'none') {
@@ -228,11 +231,43 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
     }
   };
 
+  // Keep headless VCS clients working when no editor plugin is loaded.
+  const editorCanCompare = () => ctx.command.listCommands().some((cmd) => cmd.id === 'editor.compare');
+
+  const compareSvn = async (query: SvnComparisonQuery): Promise<SvnComparisonResult> => {
+    const generation = ++comparisonGeneration;
+    const current = () => !disposed && generation === comparisonGeneration;
+    const result = await openSvnComparison(ctx, query, current, async () => {
+      if (disposed || !query.path || latestStatus?.working_tree !== query.root) {
+        throw new Error('The active working copy changed. Reopen this SVN conflict.');
+      }
+      const resolved = await executeWrite({
+        op: 'svn_resolve', root: query.root, paths: [query.path], mode: 'working',
+      });
+      if (!resolved.outcome?.success) throw new Error(resolved.outcome?.stderr || 'SVN resolve failed.');
+    });
+    if (current() && query.from && query.to) {
+      svnFiles = { query, files: result.files };
+      activeTab = 'history';
+      historySubTab = 'compare';
+      rerender();
+    }
+    return result;
+  };
+
   const fetchDiff = async (
     filePath: string,
     root?: string,
     staged = false,
-  ): Promise<VcsDiffResponse> => {
+  ): Promise<VcsDiffResponse | SvnComparisonResult> => {
+    if (editorCanCompare()) {
+      const status = !latestStatus || root ? await fetchStatus(root) : latestStatus;
+      if (status.backend === 'svn' && status.working_tree) {
+        selectedChangePath = filePath;
+        selectedChangeStaged = false;
+        return compareSvn({ root: status.working_tree, path: filePath });
+      }
+    }
     const params: Record<string, unknown> = { path: filePath };
     if (root) params.root = root;
     if (staged) params.staged = true;
@@ -289,7 +324,14 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
     return res;
   };
 
-  const fetchCompare = async (fromRev: string, toRev: string, root?: string): Promise<VcsDiffResponse> => {
+  const fetchCompare = async (fromRev: string, toRev: string, root?: string, path?: string): Promise<VcsDiffResponse | SvnComparisonResult> => {
+    if (editorCanCompare()) {
+      const status = !latestStatus || root ? await fetchStatus(root) : latestStatus;
+      if (status.backend === 'svn' && status.working_tree) {
+        return compareSvn({ root: status.working_tree, from: fromRev, to: toRev, path });
+      }
+    }
+    svnFiles = undefined;
     const res = await ctx.transport.request<Record<string, unknown>, VcsDiffResponse>(
       'host/vcs.compare',
       { from: fromRev, to: toRev, ...(root ? { root } : {}) },
@@ -400,7 +442,7 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
     const backend = latestStatus?.backend ?? 'none';
     const items: ContextMenuItem[] = [
       { label: 'Open File in Editor', action: () => openFileInEditor(ch.path) },
-      { label: 'View Diff', action: () => void runPanelAction(() => fetchDiff(ch.path, undefined, ch.staged)) },
+      { label: backend === 'svn' ? (ch.kind === 'conflict' ? 'Open Three-Way Merge' : 'Compare in VEdit') : 'View Diff', action: () => void runPanelAction(() => fetchDiff(ch.path, undefined, ch.staged)) },
       { label: 'File History', action: () => void runPanelAction(() => fetchLog({ path: ch.path, limit: HISTORY_PAGE_SIZE })) },
       { label: 'Blame / Annotate', action: () => void runPanelAction(() => fetchBlame(ch.path)) },
       { separator: true },
@@ -439,6 +481,10 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
           submenu:
             ch.kind === 'conflict'
               ? [
+                  {
+                    label: 'Open Three-Way Merge…',
+                    action: () => void runPanelAction(() => fetchDiff(ch.path)),
+                  },
                   {
                     label: 'Accept Working Copy (--accept=working)',
                     action: () =>
@@ -1023,6 +1069,15 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
     title.textContent = `Resolve Subversion Conflict: ${dlg.path}`;
     const btnRow = document.createElement('div');
     btnRow.className = 'vp-vcs-drawer-actions';
+    const merge = document.createElement('button');
+    merge.type = 'button';
+    merge.className = 'vp-btn vp-btn-primary vp-btn-sm';
+    merge.textContent = 'Open Three-Way Merge…';
+    merge.addEventListener('click', () => {
+      activeDialog = undefined;
+      void runPanelAction(() => fetchDiff(dlg.path));
+    });
+    btnRow.append(merge);
     for (const [mode, label] of [
       ['working', 'Accept Working'],
       ['mine-full', 'Accept Mine'],
@@ -1455,7 +1510,7 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
     const diffHdr = document.createElement('div');
     diffHdr.className = 'vp-vcs-col-title vp-vcs-diff-title';
     const diffLbl = document.createElement('span');
-    diffLbl.textContent = latestDiff?.path ? `Diff — ${latestDiff.path}` : 'Diff';
+    diffLbl.textContent = isSvn ? 'VEdit' : latestDiff?.path ? `Diff — ${latestDiff.path}` : 'Diff';
     diffHdr.append(diffLbl);
     if (selectedChangePath) {
       const quickBtns = document.createElement('span');
@@ -1480,15 +1535,30 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
     }
     const diffBody = document.createElement('div');
     diffBody.className = 'vp-vcs-diff';
-    renderColorizedDiff(
-      diffBody,
-      latestDiff?.patch ?? '',
-      latestDiff?.note
-        ? `${latestDiff.path}: ${latestDiff.note}`
-        : selectedChangePath
-          ? 'No textual diff (untracked or unchanged).'
-          : 'Select a changed file to inspect its unified diff.',
-    );
+    if (isSvn) {
+      if (sel) {
+        const action = document.createElement('button');
+        action.type = 'button';
+        action.className = 'vp-btn vp-btn-sm vp-btn-primary';
+        action.textContent = sel.kind === 'conflict' ? 'Open Three-Way Merge' : 'Compare with BASE';
+        action.addEventListener('click', () => void runPanelAction(() => fetchDiff(sel.path)));
+        const pathLabel = document.createElement('p');
+        pathLabel.textContent = sel.path;
+        diffBody.append(pathLabel, action);
+      } else {
+        diffBody.textContent = 'Select a changed file to compare in VEdit.';
+      }
+    } else {
+      renderColorizedDiff(
+        diffBody,
+        latestDiff?.patch ?? '',
+        latestDiff?.note
+          ? `${latestDiff.path}: ${latestDiff.note}`
+          : selectedChangePath
+            ? 'No textual diff (untracked or unchanged).'
+            : 'Select a changed file to inspect its unified diff.',
+      );
+    }
     col3.append(diffHdr, diffBody);
 
     cols.append(col1, col2, col3);
@@ -1724,7 +1794,19 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
         }
         meta.textContent = lines.join('\n');
         const patchEl = document.createElement('div');
-        renderColorizedDiff(patchEl, latestCommitDetail.patch, latestCommitDetail.note ?? '(no patch)');
+        if (backend === 'svn') {
+          const rev = Number(latestCommitDetail.revision.replace(/^r/, ''));
+          const compare = document.createElement('button');
+          compare.type = 'button';
+          compare.className = 'vp-btn vp-btn-sm';
+          compare.textContent = 'Compare this revision in VEdit';
+          compare.disabled = !(rev > 0);
+          compare.addEventListener('click', () =>
+            void runPanelAction(() => fetchCompare(String(rev - 1), String(rev))));
+          patchEl.append(compare);
+        } else {
+          renderColorizedDiff(patchEl, latestCommitDetail.patch, latestCommitDetail.note ?? '(no patch)');
+        }
         detailBody.append(meta, patchEl);
       }
     } else if (historySubTab === 'file-history') {
@@ -1761,7 +1843,23 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
         detailBody.append(pre);
       }
     } else {
-      if (!latestCompare) {
+      if (backend === 'svn' && svnFiles) {
+        const { files, query } = svnFiles;
+        const header = document.createElement('p');
+        header.textContent = `${query.from} → ${query.to} · ${files.length} changed file(s)`;
+        detailBody.append(header);
+        for (const path of files) {
+          const row = document.createElement('div');
+          const compare = document.createElement('button');
+          compare.type = 'button';
+          compare.className = 'vp-btn vp-btn-sm';
+          compare.textContent = path;
+          compare.title = 'Compare in VEdit';
+          compare.addEventListener('click', () => void runPanelAction(() => compareSvn({ ...query, path })));
+          row.append(compare);
+          detailBody.append(row);
+        }
+      } else if (!latestCompare) {
         detailBody.textContent = 'Check 2 commits in the table and click "Compare selected".';
       } else {
         renderColorizedDiff(
@@ -1895,11 +1993,11 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
     id: 'vcs.compare',
     title: 'VCS: Compare Two Revisions',
     category: 'VCS',
-    handler: async (fromRev: unknown, toRev: unknown, root?: unknown) => {
+    handler: async (fromRev: unknown, toRev: unknown, root?: unknown, path?: unknown) => {
       if (typeof fromRev !== 'string' || typeof toRev !== 'string') {
         throw new Error('vcs.compare requires (fromRev, toRev)');
       }
-      return fetchCompare(fromRev, toRev, typeof root === 'string' ? root : undefined);
+      return fetchCompare(fromRev, toRev, typeof root === 'string' ? root : undefined, typeof path === 'string' ? path : undefined);
     },
   });
 
@@ -1969,6 +2067,8 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
     latestCommitDetail = undefined;
     latestBlame = undefined;
     latestCompare = undefined;
+    svnFiles = undefined;
+    comparisonGeneration++;
     selectedChangePath = undefined;
     checkedCommitPaths.clear();
     compareSelection.length = 0;

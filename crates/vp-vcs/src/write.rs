@@ -827,7 +827,13 @@ impl WriteRequest {
                 }
                 args.push("--non-interactive".to_string());
                 args.push(format!("--accept={accept}"));
-                args.extend(self.paths.iter().cloned());
+                args.extend(self.paths.iter().map(|p| {
+                    if p.contains('@') {
+                        format!("{p}@")
+                    } else {
+                        p.clone()
+                    }
+                }));
             }
             WriteOp::SvnLock => {
                 args.push("--non-interactive".to_string());

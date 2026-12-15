@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod runner;
+pub mod svn_compare;
 pub mod write;
 
 use runner::{CommandRunner, SystemRunner};
@@ -1413,6 +1414,7 @@ pub fn parse_svn_status(text: &str) -> Vec<Change> {
     for line in text.lines() {
         if line.is_empty()
             || line.starts_with("Status against revision:")
+            || line.starts_with("Summary of conflicts:")
             || line.starts_with("---")
             || line.starts_with('>')
         {

@@ -600,6 +600,7 @@ export function renderFindingsPanel(
 
 export interface HierarchyPanelRenderModel {
   readonly topModule?: string;
+  readonly notice?: string;
   readonly filterText: string;
   readonly activeHierPath?: string;
   readonly roots: ReadonlyArray<HierarchyTreeNodeView>;
@@ -609,6 +610,7 @@ export interface HierarchyPanelCallbacks {
   onSetTop?(): void;
   onFilterChange(text: string): void;
   onSelectNode(node: HierarchyTreeNodeView): void;
+  onOpenSource?(node: HierarchyTreeNodeView): void;
   onOpenBlockSchematic(node: HierarchyTreeNodeView): void;
   onClearSelection(): void;
   onRefresh(): void;
@@ -715,6 +717,12 @@ function renderHierarchyNodes(
     row.append(blockBtn);
 
     row.addEventListener('click', () => scaffold.callbacks.onSelectNode(node));
+    if (node.file && scaffold.callbacks.onOpenSource) {
+      row.title = `Double-click to open ${node.module} in ${node.file}`;
+      row.addEventListener('dblclick', ev => {
+        if (ev.target !== blockBtn) scaffold.callbacks.onOpenSource?.(node);
+      });
+    }
     row.addEventListener('contextmenu', (ev) => {
       if (!scaffold.callbacks.onNodeContextMenu) return;
       ev.preventDefault();
@@ -748,7 +756,13 @@ export function renderHierarchyPanel(
     top.addEventListener('click', callbacks.onSetTop);
     s.treeSlot.append(top);
   }
+  if (model.notice) {
+    const notice = document.createElement('p');
+    notice.textContent = model.notice;
+    s.treeSlot.append(notice);
+  }
   if (model.roots.length === 0) {
+    if (model.notice && !model.filterText) return;
     const p = document.createElement('p');
     p.textContent = model.filterText ? 'No matching modules or instances.'
       : 'No hierarchy available. Check the top module, filelists and analysis provider.';

@@ -16,7 +16,7 @@ import SearchPlugin from '@vplatform/plugin-search';
 import TerminalPlugin from '@vplatform/plugin-terminal';
 import { createXtermAdapter } from '@vplatform/plugin-terminal/xterm';
 import VcsPlugin from '@vplatform/plugin-vcs';
-import VEditEditorService from '@vplatform/plugin-vedit';
+import VEditEditorService, { shortcut } from '@vplatform/plugin-vedit';
 import WaveformPlugin from '@vplatform/plugin-waveform';
 import WorkspacePlugin from '@vplatform/plugin-workspace';
 import { installActivity, LOG_PANEL } from './activity.js';
@@ -28,6 +28,9 @@ import {
   applyUiFontSize,
   loadSavedFontSize,
   loadSavedThemeId,
+  loadSavedVncCrisp,
+  migrateUiPreferences,
+  saveVncCrisp,
   type ResolvedProductTheme,
 } from './themes.js';
 
@@ -68,6 +71,7 @@ const KNOWN_PANELS: ReadonlyArray<PanelSpec> = [
   { id: 'vp-welcome', title: 'Workbench', component: 'welcome', location: 'center' },
   { id: 'vp-schematic-canvas', title: 'Schematic', component: 'schematic-canvas', location: 'center' },
   { id: 'vp-ai-fixer-panel', title: 'AI Fixer', component: 'ai-fixer-panel', location: 'right' },
+  { id: 'vp-vedit-problems', title: 'Problems', component: 'vedit-problems', location: 'bottom' },
   { id: 'vp-chipinsight-findings', title: 'Findings', component: 'chipinsight-findings', location: 'bottom' },
   { id: 'vp-chipinsight-waivers', title: 'Waivers', component: 'chipinsight-waivers', location: 'bottom' },
   LOG_PANEL,
@@ -76,8 +80,8 @@ const KNOWN_PANELS: ReadonlyArray<PanelSpec> = [
 ];
 
 async function main(): Promise<void> {
-  let activeTheme: ResolvedProductTheme = applyProductTheme(loadSavedThemeId());
-  let currentFontSize = applyUiFontSize(loadSavedFontSize());
+  let activeTheme: ResolvedProductTheme = applyProductTheme(loadSavedThemeId(), false);
+  let currentFontSize = applyUiFontSize(loadSavedFontSize(), false);
 
   const rootEl = document.getElementById('vp-workbench-root');
   const menubarEl = document.getElementById('vp-menubar');
@@ -104,7 +108,7 @@ async function main(): Promise<void> {
     activityStorage,
     transport: bridge,
     container: rootEl,
-    vncCrisp: initialCrisp,
+    vncCrisp: loadSavedVncCrisp(initialCrisp),
     pluginAssetUrl: window.vplatformPluginAssetUrl,
   });
 
@@ -122,7 +126,7 @@ async function main(): Promise<void> {
     catch (error) { ctx.activity.failure(id, 'Built-in plugin activation failed', error); }
   };
   // Mount in spatial order so VEdit establishes the center stage, then left/bottom dock cleanly around it.
-  await mount('VEditEditorService', () => ctx.use(VEditEditorService));
+  await mount('VEditEditorService', () => ctx.use(VEditEditorService, { useMonaco: true }));
   await mount('WorkspacePlugin', () => ctx.use(WorkspacePlugin));
   await mount('ChipInsightPlugin', () => ctx.use(ChipInsightPlugin));
   await mount('SearchPlugin', () => ctx.use(SearchPlugin, { openPanelOnStart: true }));
@@ -347,15 +351,11 @@ async function main(): Promise<void> {
     input.select();
   };
 
-  let appliedUiKey = '';
-  function applyProjectUi(snap: TargetSnapshot, force = false): void {
-    const ui = snap.projectUi;
-    const key = JSON.stringify([snap.rootDir, ui]);
-    if (!force && appliedUiKey === key) return;
-    appliedUiKey = key;
-    activeTheme = applyProductTheme(ui?.theme ?? loadSavedThemeId(), false);
-    currentFontSize = applyUiFontSize(ui?.fontSize ?? loadSavedFontSize(), false);
-    ctx.layout.setVncCrispMode(ui?.vncCrisp ?? initialCrisp);
+  function toggleVncCrisp(): void {
+    const enabled = !ctx.layout.isVncCrispMode();
+    ctx.layout.setVncCrispMode(enabled);
+    saveVncCrisp(enabled);
+    updateStatusBar();
   }
 
   function projectSettings(focus?: unknown): void {
@@ -368,7 +368,6 @@ async function main(): Promise<void> {
     overlayBackdrop.hidden = false;
     renderProjectSettings(overlayDialog, {
       snapshot,
-      ui: { theme: activeTheme.id, fontSize: currentFontSize, vncCrisp: ctx.layout.isVncCrispMode() },
       pickFilelists: window.vplatformBridge?.openFilelistsDialog,
       pickDirectory: window.vplatformBridge?.openFolderDialog,
       cancel: closeOverlay,
@@ -398,7 +397,6 @@ async function main(): Promise<void> {
       focusOrOpenPanel('vp-workspace-files');
       const opened = await ctx.workspace.openWorkspace(trimmed);
       const snap = opened.snapshot;
-      applyProjectUi(snap, true);
       workspaceStatusText = `Workspace ready: ${snap.rootDir} | target=${snap.targetName} | files=${snap.sourceFiles.length} | top=${snap.topModule ?? '(auto)'}`;
       if (opened.configWarnings.length) {
         showToast(`Configuration warning: ${opened.configWarnings[0]!.code}. Check vplatform.toml.`, 7000, 'error');
@@ -743,6 +741,13 @@ async function main(): Promise<void> {
       ['F12 / Shift + F12', 'Go to Definition / Find References'],
       ['F8 / Shift + F8', 'Next / Previous Diagnostic in File'],
       ['Shift + Alt + F', 'Format Document (active LSP provider)'],
+      ['Ctrl+F / Ctrl+H', 'Find and replace in the current file (F3 / Shift+F3)'],
+      ['Shift+Alt+Drag', 'Rectangular column selection'],
+      ['Alt+Click', 'Add a cursor'],
+      ['Shift+Alt+I / End', 'Cursors at line ends / select last character per line'],
+      ['Alt+Shift+D / L', 'Trace signal drivers / loads'],
+      ['Alt+← / →', 'Go back / forward'],
+      ['Ctrl+Shift+M', 'Problems for current module, file or workspace'],
       ['Right-Click', 'Context Menus in Editor, Tabs, Files, Project, VCS, Findings, Terminal, Schematic'],
       ['F1', 'Show this Quick Guide'],
     ];
@@ -782,13 +787,13 @@ async function main(): Promise<void> {
   };
 
   const setTheme = (id: string): void => {
-    activeTheme = applyProductTheme(id, !ctx.workspace.getActiveSnapshot());
+    activeTheme = applyProductTheme(id);
     updateStatusBar();
     showToast(`Theme switched to ${activeTheme.name} (${activeTheme.zhName})`);
   };
 
   const adjustFontSize = (delta: number): void => {
-    currentFontSize = applyUiFontSize(delta === 0 ? 13 : currentFontSize + delta, !ctx.workspace.getActiveSnapshot());
+    currentFontSize = applyUiFontSize(delta === 0 ? 13 : currentFontSize + delta);
     showToast(`UI font size: ${currentFontSize}px`);
   };
 
@@ -953,7 +958,42 @@ async function main(): Promise<void> {
     }
 
     if (menuName === 'Edit') {
+      const edit = (label: string, shortcut: string, id: string): MenuEntry => ({
+        label, shortcut, action: () => {
+          focusOrOpenPanel('vp-vedit-editor');
+          void ctx.command.executeCommand('editor.edit', id);
+        },
+      });
       return [
+        { label: 'VEdit Keyboard Shortcuts…', action: () => {
+          ctx.layout.openPanel({ id: 'vp-vedit-keys', title: 'VEdit Shortcuts', component: 'vedit-shortcuts', location: 'center' });
+        } },
+        edit('Undo', 'Ctrl+Z', 'undo'), edit('Redo', 'Ctrl+Y', 'redo'),
+        edit('Cut', 'Ctrl+X', 'cut'), edit('Copy', 'Ctrl+C', 'copy'), edit('Paste', 'Ctrl+V', 'paste'),
+        edit('Select All', 'Ctrl+A', 'selectAll'),
+        { separator: true },
+        edit('Find in File…', shortcut('Ctrl+f'), 'find'), edit('Replace…', shortcut('Ctrl+h'), 'replace'),
+        edit('Go to Line…', 'Ctrl+G', 'editor.action.gotoLine'),
+        edit('Select Next Match', 'Ctrl+D', 'editor.action.addSelectionToNextFindMatch'),
+        edit('Select All Matches', 'Ctrl+Shift+L', 'editor.action.selectHighlights'),
+        { label: 'Problems', shortcut: 'Ctrl+Shift+M', action: () => focusOrOpenPanel('vp-vedit-problems') },
+        { label: 'Trace Drivers', shortcut: shortcut('Alt+Shift+d'), action: () => void ctx.command.executeCommand('editor.drivers') },
+        { label: 'Trace Loads', shortcut: shortcut('Alt+Shift+l'), action: () => void ctx.command.executeCommand('editor.loads') },
+        { separator: true },
+        edit('Cursors at Line Ends', shortcut('Alt+Shift+i'), 'lineEnds'),
+        edit('Select Last Character of Each Line', shortcut('Alt+Shift+end'), 'lastColumn'),
+        edit('Add Cursor Above', 'Ctrl+Alt+↑', 'editor.action.insertCursorAbove'),
+        edit('Add Cursor Below', 'Ctrl+Alt+↓', 'editor.action.insertCursorBelow'),
+        edit('Move Line Up', 'Alt+↑', 'editor.action.moveLinesUpAction'),
+        edit('Move Line Down', 'Alt+↓', 'editor.action.moveLinesDownAction'),
+        edit('Copy Line Up', 'Shift+Alt+↑', 'editor.action.copyLinesUpAction'),
+        edit('Copy Line Down', 'Shift+Alt+↓', 'editor.action.copyLinesDownAction'),
+        edit('Delete Line', 'Ctrl+Shift+K', 'editor.action.deleteLines'),
+        edit('Indent', 'Tab', 'editor.action.indentLines'),
+        edit('Outdent', 'Shift+Tab', 'editor.action.outdentLines'),
+        edit('Toggle Line Comment', 'Ctrl+/', 'editor.action.commentLine'),
+        edit('Toggle Block Comment', 'Shift+Alt+A', 'editor.action.blockComment'),
+        { separator: true },
         {
           label: 'Search in Workspace…',
           shortcut: 'Ctrl+Shift+F',
@@ -967,15 +1007,15 @@ async function main(): Promise<void> {
         { separator: true },
         {
           label: 'Go to Definition',
-          shortcut: 'F12',
+          shortcut: shortcut('f12'),
           action: () => void ctx.command.executeCommand('editor.gotoDefinition'),
         },
         {
           label: 'Format Document',
-          shortcut: 'Shift+Alt+F',
+          shortcut: shortcut('Alt+Shift+f'),
           action: async () => {
-            await ctx.command.executeCommand('editor.format');
-            showToast('Document formatted');
+            const edits = await ctx.command.executeCommand<unknown[]>('editor.format');
+            showToast(edits?.length ? 'Document formatted' : 'No formatting changes available');
           },
         },
         {
@@ -1008,10 +1048,7 @@ async function main(): Promise<void> {
         {
           label: 'VNC Crisp Mode',
           checked: ctx.layout.isVncCrispMode(),
-          action: () => {
-            ctx.layout.setVncCrispMode(!ctx.layout.isVncCrispMode());
-            updateStatusBar();
-          },
+          action: toggleVncCrisp,
         },
         { separator: true },
         { label: 'Reset Default Layout', action: () => resetDefaultLayout() },
@@ -1269,10 +1306,7 @@ async function main(): Promise<void> {
   }
 
   // ---------------- Status Bar Click Wiring ----------------
-  vncBtn?.addEventListener('click', () => {
-    ctx.layout.setVncCrispMode(!ctx.layout.isVncCrispMode());
-    updateStatusBar();
-  });
+  vncBtn?.addEventListener('click', toggleVncCrisp);
   projectStatusEl?.addEventListener('click', () => void promptOpenFolder());
   vcsStatusEl?.addEventListener('click', () => focusOrOpenPanel('vp-vcs-panel'));
   findingsStatusEl?.addEventListener('click', () => focusOrOpenPanel('vp-chipinsight-findings'));
@@ -1427,7 +1461,11 @@ async function main(): Promise<void> {
 
   // Reactive workbench bus subscriptions.
   ctx.on('workspace/snapshotChanged', (snapshot) => {
-    applyProjectUi(snapshot);
+    if (migrateUiPreferences(snapshot.projectUi)) {
+      activeTheme = applyProductTheme(loadSavedThemeId(), false);
+      currentFontSize = applyUiFontSize(loadSavedFontSize(), false);
+      ctx.layout.setVncCrispMode(loadSavedVncCrisp(initialCrisp));
+    }
     workspaceStatusText = `Workspace ready: ${snapshot.rootDir} | target=${snapshot.targetName} | files=${snapshot.sourceFiles.length} | top=${snapshot.topModule ?? '(auto)'}`;
     updateStatusBar();
     void activateWorkspacePlugins(snapshot.rootDir);
@@ -1510,6 +1548,11 @@ async function main(): Promise<void> {
     if (mod && !ev.shiftKey && ev.key.toLowerCase() === 'o') {
       ev.preventDefault();
       void promptOpenFile();
+      return;
+    }
+    if (mod && ev.shiftKey && ev.key.toLowerCase() === 'm') {
+      ev.preventDefault();
+      focusOrOpenPanel('vp-vedit-problems');
       return;
     }
     if (mod && ev.shiftKey && ev.key.toLowerCase() === 'f') {

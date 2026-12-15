@@ -434,6 +434,114 @@ fn compile_matcher(needle: &str, options: &TreeOptions) -> Result<regex::Regex, 
         .map_err(|error| SearchError::InvalidQuery(error.to_string()))
 }
 
+/// Half-open UTF-16 offsets in the editor's unsaved buffer and optional expanded replacement.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct BufferHit(pub usize, pub usize, pub Option<String>);
+
+/// Match in memory using the workspace matcher's Unicode boundaries and capture syntax.
+/// Preserve the model's CRLF offsets and skip zero-width hits exactly as Replace does.
+pub fn search_buffer(
+    text: &str,
+    query: &str,
+    options: &TreeOptions,
+    replacement: Option<&str>,
+) -> Result<Vec<BufferHit>, SearchError> {
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+    let matcher = compile_matcher(query, options)?;
+    let mut hits = Vec::new();
+    let mut offset = 0;
+    let mut output_size = 0;
+    let references = replacement.map_or(0, |template| template.matches('$').count());
+    let mut scan = |body: &str, ending_len: usize| -> Result<(), SearchError> {
+        let mut last = 0;
+        for captures in matcher.captures_iter(body) {
+            let matched = captures.get(0).unwrap();
+            if matched.is_empty() {
+                continue;
+            }
+            if hits.len() == 100_000 {
+                return Err(SearchError::InvalidQuery(
+                    "More than 100,000 matches. Narrow your search.".into(),
+                ));
+            }
+            offset += body[last..matched.start()].encode_utf16().count();
+            let start = offset;
+            offset += matched.as_str().encode_utf16().count();
+            last = matched.end();
+            let expanded = if let Some(template) = replacement {
+                // Keep the JSON response within the transport budget, even with
+                // repeated capture references and control characters.
+                const MAX_OUTPUT: usize = 8 * 1024 * 1024;
+                if template
+                    .len()
+                    .saturating_add(references.saturating_mul(matched.len()))
+                    > MAX_OUTPUT
+                {
+                    return Err(SearchError::InvalidQuery(
+                        "Replacement output too large".into(),
+                    ));
+                }
+                let mut value = String::new();
+                captures.expand(template, &mut value);
+                output_size += value.len();
+                if output_size > MAX_OUTPUT {
+                    return Err(SearchError::InvalidQuery(
+                        "Replacement output too large".into(),
+                    ));
+                }
+                Some(value)
+            } else {
+                None
+            };
+            hits.push(BufferHit(start, offset, expanded));
+        }
+        offset += body[last..].encode_utf16().count() + ending_len;
+        Ok(())
+    };
+    if query.contains('\n') || (options.regex && query.contains(r"\n")) {
+        scan(text, 0)?;
+    } else {
+        for segment in text.split_inclusive('\n') {
+            let body = segment.strip_suffix('\n').unwrap_or(segment);
+            let body = body.strip_suffix('\r').unwrap_or(body);
+            scan(body, segment.len() - body.len())?;
+        }
+    }
+    Ok(hits)
+}
+
+#[test]
+fn buffer_search_aligns_with_workspace_regex_and_preserves_crlf_offsets() {
+    let opts = TreeOptions {
+        regex: true,
+        whole_word: true,
+        ..Default::default()
+    };
+    let hits = search_buffer(
+        "线💡 out1\r\nOUT2 OUT3_ $out4 out5字",
+        r"(?P<sig>out)(\d)|$",
+        &opts,
+        Some("${sig}_$2$$"),
+    )
+    .unwrap();
+    assert_eq!(
+        hits,
+        vec![
+            BufferHit(4, 8, Some("out_1$".into())),
+            BufferHit(10, 14, Some("OUT_2$".into())),
+            BufferHit(22, 26, Some("out_4$".into())),
+        ]
+    );
+    assert_eq!(
+        search_buffer("a\r\nx\r\ny", "a\r\nx", &TreeOptions::default(), None).unwrap(),
+        vec![BufferHit(0, 4, None)]
+    );
+    assert!(search_buffer("x", "(?", &opts, None).is_err());
+    assert!(search_buffer("x", "$", &opts, None).unwrap().is_empty());
+}
+
 fn snippet_of(line: &str) -> String {
     let trimmed = line.trim();
     let mut snippet: String = trimmed.chars().take(TREE_SNIPPET_CHARS).collect();

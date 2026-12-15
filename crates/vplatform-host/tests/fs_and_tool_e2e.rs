@@ -105,6 +105,60 @@ fn host_fs_atomic_roundtrip_and_tool_resolve_precedence() {
         json!({ "path": format!("file://{}", sv_file.to_string_lossy()) }),
     );
     assert_eq!(read2["result"]["text"], updated);
+    assert_eq!(read2["result"]["encoding"], "utf-8");
+
+    let legacy = dir.path().join("legacy.sv");
+    let gbk = b"// \xd6\xd0\xce\xc4\r\n";
+    fs::write(&legacy, gbk).unwrap();
+    let opened = send_req(
+        &mut writer,
+        &mut reader,
+        20,
+        "host/fs.readText",
+        json!({"path":legacy}),
+    );
+    assert_eq!(opened["result"]["encoding"], "gbk");
+    assert_eq!(opened["result"]["bytes"], gbk.len());
+    assert_eq!(opened["result"]["text"], "// 中文\r\n");
+    let invalid = send_req(
+        &mut writer,
+        &mut reader,
+        21,
+        "host/fs.readText",
+        json!({"path":legacy,"encoding":"utf-8"}),
+    );
+    assert!(invalid.get("error").is_some());
+    for encoding in ["gbk", "unrecognized"] {
+        let failed = send_req(
+            &mut writer,
+            &mut reader,
+            22,
+            "host/fs.writeText",
+            json!({"path":legacy, "text":"// 🧪", "encoding":encoding}),
+        );
+        assert!(failed.get("error").is_some());
+        assert_eq!(fs::read(&legacy).unwrap(), gbk);
+    }
+    let utf16 = send_req(
+        &mut writer,
+        &mut reader,
+        23,
+        "host/fs.writeText",
+        json!({"path":legacy,"encoding":"utf-16le","text":opened["result"]["text"]}),
+    );
+    assert_eq!(utf16["result"]["encoding"], "utf-16le");
+    assert_eq!(utf16["result"]["bytes"], 16);
+    assert!(fs::read(&legacy).unwrap().starts_with(&[0xff, 0xfe]));
+    let reopened = send_req(
+        &mut writer,
+        &mut reader,
+        24,
+        "host/fs.readText",
+        json!({"path":legacy}),
+    );
+    assert_eq!(reopened["result"]["text"], "// 中文\r\n");
+    assert_eq!(reopened["result"]["bom"], true);
+    assert_eq!(reopened["result"]["encoding"], "utf-16le");
 
     // 3. Tool resolve: explicit wins over env; env works when explicit absent; missing degrades cleanly.
     let res_explicit = send_req(
