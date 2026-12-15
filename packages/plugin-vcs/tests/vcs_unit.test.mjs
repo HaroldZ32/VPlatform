@@ -302,7 +302,7 @@ test('VcsPlugin exposes VEdit-aligned SVN capability gating and extended info/sh
   await root.fiber.dispose();
 });
 
-test('VcsPlugin commit drawer settles and resets commitPending when host write rejects', async () => {
+async function withSvnPanel(request, verify, changes = [{ path: 'rtl/alu.sv', kind: 'modified', staged: false }]) {
   class MiniEl {
     constructor(tag) {
       this.tagName = tag.toUpperCase();
@@ -353,13 +353,14 @@ test('VcsPlugin commit drawer settles and resets commitPending when host write r
   };
 
   const prevDoc = globalThis.document;
-  globalThis.document = { createElement: (tag) => new MiniEl(tag) };
+  globalThis.document = {
+    createElement: (tag) => new MiniEl(tag),
+    createDocumentFragment: () => new MiniEl('fragment'),
+  };
   try {
     const root = new Context();
     const commands = new Map();
     const panelFactories = new Map();
-    let shouldReject = true;
-    let commitAttempts = 0;
 
     class MockTransport extends Service {
       constructor(ctx) {
@@ -372,7 +373,7 @@ test('VcsPlugin commit drawer settles and resets commitPending when host write r
             backend: 'svn',
             working_tree: '/proj/soc',
             branch: 'trunk',
-            changes: [{ path: 'rtl/alu.sv', kind: 'modified', staged: false }],
+            changes,
             note: null,
           };
         }
@@ -387,17 +388,7 @@ test('VcsPlugin commit drawer settles and resets commitPending when host write r
             stashes: [],
           };
         }
-        if (method === 'host/vcs.write' && params.op === 'svn_commit') {
-          commitAttempts += 1;
-          if (shouldReject) {
-            throw new Error('simulated transport disconnect');
-          }
-          return {
-            requires_confirmation: false,
-            outcome: { backend: 'svn', op: 'svn_commit', success: true, stdout: 'Committed r11', stderr: '' },
-          };
-        }
-        return {};
+        return request(method, params);
       }
       notify() {}
       onNotification() {
@@ -459,6 +450,34 @@ test('VcsPlugin commit drawer settles and resets commitPending when host write r
     await root.command.executeCommand('vcs.status');
     await new Promise((r) => setImmediate(r));
 
+    try {
+      await verify({ root, container, findAll });
+    } finally {
+      disposePanel?.();
+      await fiber.dispose();
+      await root.fiber.dispose();
+    }
+  } finally {
+    globalThis.document = prevDoc;
+  }
+}
+
+test('VcsPlugin commit drawer settles and resets commitPending when host write rejects', async () => {
+  let shouldReject = true;
+  let commitAttempts = 0;
+  await withSvnPanel((method, params) => {
+    if (method === 'host/vcs.write' && params.op === 'svn_commit') {
+      commitAttempts += 1;
+      if (shouldReject) {
+        throw new Error('simulated transport disconnect');
+      }
+      return {
+        requires_confirmation: false,
+        outcome: { backend: 'svn', op: 'svn_commit', success: true, stdout: 'Committed r11', stderr: '' },
+      };
+    }
+    return {};
+  }, async ({ container, findAll }) => {
     // Open Commit drawer.
     const commitTrigger = findAll(container, (e) => e.tagName === 'BUTTON' && e.textContent === 'Commit…')[0];
     assert.ok(commitTrigger, 'Commit… action button must exist');
@@ -490,11 +509,68 @@ test('VcsPlugin commit drawer settles and resets commitPending when host write r
       0,
       'Commit drawer must close after successful retry',
     );
+  });
+});
 
-    disposePanel?.();
-    await fiber.dispose();
-    await root.fiber.dispose();
-  } finally {
-    globalThis.document = prevDoc;
-  }
+test('SVN panel displays working and historical patches until editor.compare is registered', async () => {
+  let reads = 0;
+  await withSvnPanel((method, params) => {
+    if (method === 'host/vcs.diff') {
+      reads++;
+      return { backend: 'svn', path: params.path, patch: '-old\n+new' + reads, note: null };
+    }
+    if (method === 'host/vcs.log') return { commits: [], offset: 0 };
+    if (method === 'host/vcs.show') {
+      return { revision: 'r10', changed_paths: ['rtl/alu.sv'], patch: '+historical', time: 0 };
+    }
+    throw new Error('Unexpected ' + method);
+  }, async ({ root, container, findAll }) => {
+    const byText = text => findAll(container, e => e.textContent === text)[0];
+    const click = async el => {
+      await el.dispatchEvent('click');
+      await new Promise(resolve => setImmediate(resolve));
+    };
+    await click(findAll(container, e => e.className.includes('vp-vcs-change-row'))[0]);
+    assert.equal(reads, 1);
+    assert.ok(byText('Diff — rtl/alu.sv'));
+    assert.match(byText('-old').className, /vp-vcs-diff-del/);
+    assert.match(byText('+new1').className, /vp-vcs-diff-add/);
+    assert.equal(byText('Compare with BASE'), undefined);
+    await click(byText('Refresh'));
+    assert.ok(byText('+new2'));
+
+    await click(byText('History'));
+    await root.command.executeCommand('vcs.show', 'r10');
+    assert.ok(byText('+historical'));
+    assert.equal(byText('Compare this revision in VEdit'), undefined);
+
+    root.command.registerCommand({ id: 'editor.compare', handler: () => assert.fail('Unexpected compare') });
+    await click(byText('Working tree'));
+    await click(byText('Refresh'));
+    assert.equal(reads, 2);
+    assert.ok(byText('Compare with BASE'));
+    assert.equal(byText('+new2'), undefined);
+    await click(byText('History'));
+    assert.ok(byText('Compare this revision in VEdit'));
+    assert.equal(byText('+historical'), undefined);
+  });
+});
+
+test('SVN conflicts retain manual resolution without advertising an unavailable merge editor', async () => {
+  const changes = [{ path: 'rtl/alu.sv', kind: 'conflict', staged: false }];
+  await withSvnPanel(() => ({ patch: '', path: 'rtl/alu.sv', note: 'No textual changes' }),
+    async ({ root, container, findAll }) => {
+      const byText = text => findAll(container, e => e.textContent === text)[0];
+      await root.command.executeCommand('vcs.diff', 'rtl/alu.sv');
+      assert.ok(byText('rtl/alu.sv: No textual changes'));
+      await byText('Resolve…').dispatchEvent('click');
+      assert.ok(byText('Accept Working'));
+      assert.equal(byText('Open Three-Way Merge…'), undefined);
+      assert.equal(byText('Open Three-Way Merge'), undefined);
+
+      root.command.registerCommand({ id: 'editor.compare', handler: () => assert.fail('Unexpected compare') });
+      await root.command.executeCommand('vcs.status');
+      assert.ok(byText('Open Three-Way Merge…'));
+      assert.ok(byText('Open Three-Way Merge'));
+    }, changes);
 });

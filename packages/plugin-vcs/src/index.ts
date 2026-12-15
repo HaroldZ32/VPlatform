@@ -180,6 +180,9 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
         payload,
       );
       if (!disposed) {
+        if (latestStatus?.working_tree !== res.working_tree || latestStatus?.backend !== res.backend) {
+          latestDiff = undefined;
+        }
         latestStatus = res;
         // Prune checked paths no longer present.
         const alive = new Set(res.changes.map((c) => c.path));
@@ -187,6 +190,7 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
           if (!alive.has(p)) checkedCommitPaths.delete(p);
         }
         if (selectedChangePath && !alive.has(selectedChangePath)) {
+          latestDiff = undefined;
           selectedChangePath = res.changes[0]?.path;
           selectedChangeStaged = Boolean(res.changes[0]?.staged);
         } else if (!selectedChangePath && res.changes.length > 0) {
@@ -219,20 +223,21 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
     }
   };
 
+  const editorCanCompare = () => ctx.command.listCommands().some((cmd) => cmd.id === 'editor.compare');
+  // The VCS panel also works without VEdit. Match the routing used by fetchDiff and fetchCompare.
+  const canCompareSvnInEditor = () => latestStatus?.backend === 'svn' && !!latestStatus.working_tree && editorCanCompare();
+
   const refreshAll = async (root?: string, checkRemote = false): Promise<void> => {
     panelError = '';
     await fetchStatus(root, checkRemote);
     await fetchInfo(root);
-    if (selectedChangePath && latestStatus?.backend === 'git') {
+    if (selectedChangePath && latestStatus && latestStatus.backend !== 'none' && !canCompareSvnInEditor()) {
       await fetchDiff(selectedChangePath, root, selectedChangeStaged).catch(() => {});
     }
     if (activeTab === 'history' && latestStatus?.backend !== 'none') {
       await fetchLog({ root, offset: historyOffset, limit: HISTORY_PAGE_SIZE, query: historyQuery || undefined }).catch(() => {});
     }
   };
-
-  // Keep headless VCS clients working when no editor plugin is loaded.
-  const editorCanCompare = () => ctx.command.listCommands().some((cmd) => cmd.id === 'editor.compare');
 
   const compareSvn = async (query: SvnComparisonQuery): Promise<SvnComparisonResult> => {
     const generation = ++comparisonGeneration;
@@ -440,9 +445,10 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
     const menu = ctx.get('contextMenu');
     if (!menu) return;
     const backend = latestStatus?.backend ?? 'none';
+    const useVEdit = canCompareSvnInEditor();
     const items: ContextMenuItem[] = [
       { label: 'Open File in Editor', action: () => openFileInEditor(ch.path) },
-      { label: backend === 'svn' ? (ch.kind === 'conflict' ? 'Open Three-Way Merge' : 'Compare in VEdit') : 'View Diff', action: () => void runPanelAction(() => fetchDiff(ch.path, undefined, ch.staged)) },
+      { label: useVEdit ? (ch.kind === 'conflict' ? 'Open Three-Way Merge' : 'Compare in VEdit') : 'View Diff', action: () => void runPanelAction(() => fetchDiff(ch.path, undefined, ch.staged)) },
       { label: 'File History', action: () => void runPanelAction(() => fetchLog({ path: ch.path, limit: HISTORY_PAGE_SIZE })) },
       { label: 'Blame / Annotate', action: () => void runPanelAction(() => fetchBlame(ch.path)) },
       { separator: true },
@@ -481,10 +487,10 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
           submenu:
             ch.kind === 'conflict'
               ? [
-                  {
+                  ...(useVEdit ? [{
                     label: 'Open Three-Way Merge…',
                     action: () => void runPanelAction(() => fetchDiff(ch.path)),
-                  },
+                  }] : []),
                   {
                     label: 'Accept Working Copy (--accept=working)',
                     action: () =>
@@ -1069,15 +1075,17 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
     title.textContent = `Resolve Subversion Conflict: ${dlg.path}`;
     const btnRow = document.createElement('div');
     btnRow.className = 'vp-vcs-drawer-actions';
-    const merge = document.createElement('button');
-    merge.type = 'button';
-    merge.className = 'vp-btn vp-btn-primary vp-btn-sm';
-    merge.textContent = 'Open Three-Way Merge…';
-    merge.addEventListener('click', () => {
-      activeDialog = undefined;
-      void runPanelAction(() => fetchDiff(dlg.path));
-    });
-    btnRow.append(merge);
+    if (canCompareSvnInEditor()) {
+      const merge = document.createElement('button');
+      merge.type = 'button';
+      merge.className = 'vp-btn vp-btn-primary vp-btn-sm';
+      merge.textContent = 'Open Three-Way Merge…';
+      merge.addEventListener('click', () => {
+        activeDialog = undefined;
+        void runPanelAction(() => fetchDiff(dlg.path));
+      });
+      btnRow.append(merge);
+    }
     for (const [mode, label] of [
       ['working', 'Accept Working'],
       ['mine-full', 'Accept Mine'],
@@ -1510,7 +1518,8 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
     const diffHdr = document.createElement('div');
     diffHdr.className = 'vp-vcs-col-title vp-vcs-diff-title';
     const diffLbl = document.createElement('span');
-    diffLbl.textContent = isSvn ? 'VEdit' : latestDiff?.path ? `Diff — ${latestDiff.path}` : 'Diff';
+    const useVEdit = canCompareSvnInEditor();
+    diffLbl.textContent = useVEdit ? 'VEdit' : latestDiff?.path ? `Diff — ${latestDiff.path}` : 'Diff';
     diffHdr.append(diffLbl);
     if (selectedChangePath) {
       const quickBtns = document.createElement('span');
@@ -1535,7 +1544,7 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
     }
     const diffBody = document.createElement('div');
     diffBody.className = 'vp-vcs-diff';
-    if (isSvn) {
+    if (useVEdit) {
       if (sel) {
         const action = document.createElement('button');
         action.type = 'button';
@@ -1794,7 +1803,7 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
         }
         meta.textContent = lines.join('\n');
         const patchEl = document.createElement('div');
-        if (backend === 'svn') {
+        if (canCompareSvnInEditor()) {
           const rev = Number(latestCommitDetail.revision.replace(/^r/, ''));
           const compare = document.createElement('button');
           compare.type = 'button';
@@ -1843,7 +1852,7 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
         detailBody.append(pre);
       }
     } else {
-      if (backend === 'svn' && svnFiles) {
+      if (svnFiles && canCompareSvnInEditor()) {
         const { files, query } = svnFiles;
         const header = document.createElement('p');
         header.textContent = `${query.from} → ${query.to} · ${files.length} changed file(s)`;
