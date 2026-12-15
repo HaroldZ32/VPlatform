@@ -711,3 +711,37 @@ test('SVN metadata for a selected file is separate from the project and a single
     assert.equal(compares, 1);
   });
 });
+
+test('SVN quick commit accepts directory properties at the working copy and nested project roots', async () => {
+  const writes = [];
+  const dirs = ['.', 'rtl', 'other'].map(path => ({ path, is_directory: true, kind: 'modified', staged: false }));
+  await withSvnPanel((method, params) => {
+    assert.equal(method, 'host/vcs.write');
+    writes.push([params.op, params.paths]);
+    return { outcome: { success: true, stdout: 'done' } };
+  }, async ({ root, container, findAll }) => {
+    const first = tag => findAll(container, el => el.tagName === tag)[0];
+    const rows = () => findAll(container, el => el.className?.includes('vp-vcs-change-row'));
+    const commitDir = async path => {
+      const row = rows().find(el => el.title.startsWith(path + ' (Directory properties)'));
+      assert.ok(row, 'missing property row for ' + path);
+      await findAll(row, el => el.className === 'vp-vcs-select')[0].dispatchEvent('click');
+      assert.ok(findAll(container, el => el.textContent === 'Remove selected…')[0].disabled);
+      const msg = first('TEXTAREA');
+      msg.value = 'ignore generated files';
+      await msg.dispatchEvent('input');
+      await first('FORM').dispatchEvent('submit');
+    };
+    await commitDir('.');
+    root.emit('workspace/snapshotChanged', {
+      rootDir: '/proj/soc/rtl', sourceFiles: ['/proj/soc/rtl/top.sv'], filelists: [],
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    const check = findAll(container, el => el.type === 'checkbox')[0];
+    check.checked = true;
+    await check.dispatchEvent('change');
+    assert.equal(rows().length, 2);
+    await commitDir('rtl');
+    assert.deepEqual(writes, [['svn_commit', ['.']], ['svn_commit', ['rtl']]]);
+  }, [...dirs, { path: 'rtl/top.sv', kind: 'modified', staged: false }]);
+});

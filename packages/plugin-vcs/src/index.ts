@@ -173,21 +173,35 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
   let projectOnly = false;
   let snapshot = ctx.get?.('workspace')?.getActiveSnapshot();
   let projectFiles = new Set<string>();
+  const projectDirs = new Set<string>();
   const syncProject = (snap?: TargetSnapshot) => {
     snapshot = snap;
     projectFiles = new Set(snap ? [
       ...snap.sourceFiles, ...snap.filelists, ...snap.librarySourceFiles ?? [],
       ...snap.libdbPaths ?? [], ...snap.constraintPaths ?? [], ...snap.policyPaths ?? [], ...snap.waiverPaths ?? [],
     ].map(p => p.startsWith('/') ? p : snap.rootDir + '/' + p) : []);
+    projectDirs.clear();
+    if (snap) projectDirs.add(snap.rootDir);
+    for (const file of projectFiles) {
+      for (let i = file.lastIndexOf('/'); i > 0; i = file.lastIndexOf('/', i - 1)) {
+        const dir = file.slice(0, i);
+        if (projectDirs.has(dir)) break;
+        projectDirs.add(dir);
+      }
+    }
   };
   syncProject(snapshot);
   const visibleChanges = () => {
     const scope = scopePath();
     const all = latestStatus?.changes ?? [];
-    const changes = scope && latestStatus?.backend === 'svn' ? all.filter(ch => ch.path.startsWith(scope + '/')) : all;
+    const changes = scope && latestStatus?.backend === 'svn' ? all.filter(ch =>
+      ch.path.startsWith(scope + '/') || (ch.is_directory && ch.path === scope)) : all;
     if (!projectOnly || !snapshot || latestStatus?.backend !== 'svn') return changes;
-    const prefix = latestStatus.working_tree?.replace(/\/+$/, '') + '/';
-    return changes.filter(ch => projectFiles.has(prefix + ch.path));
+    const root = latestStatus.working_tree?.replace(/\/+$/, '') ?? '';
+    return changes.filter(ch => {
+      const path = ch.path === '.' ? root : root + '/' + ch.path;
+      return (ch.is_directory ? projectDirs : projectFiles).has(path);
+    });
   };
   const canSelect = (ch: VcsChange) => ch.kind !== 'conflict' && ch.raw_status !== '*' && ch.raw_status !== '!';
   const tr = (key: string, fallback: string) => ctx.get('i18n')?.t('vcs.' + key, fallback) ?? fallback;
@@ -325,7 +339,8 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
     panelError = '';
     await fetchStatus(root, checkRemote);
     await fetchInfo(root);
-    if (selectedChangePath && latestStatus && latestStatus.backend !== 'none' && !canCompareSvnInEditor()) {
+    if (selectedChangePath && latestStatus && latestStatus.backend !== 'none'
+        && !selectedChange()?.is_directory && !canCompareSvnInEditor()) {
       await fetchDiff(selectedChangePath, root, selectedChangeStaged).catch(() => {});
     }
     if (activeTab === 'history' && historySubTab === 'file-history') {
@@ -640,6 +655,13 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
     const menu = ctx.get('contextMenu');
     if (!menu) return;
     const backend = latestStatus?.backend ?? 'none';
+    if (backend === 'svn' && ch.is_directory) {
+      menu.show(pos, [
+        { label: 'View Directory Patch', action: () => exportPatch([ch]) },
+        { label: 'Copy Relative Path', action: () => copyText(ch.path) },
+      ]);
+      return;
+    }
     const useVEdit = canCompareSvnInEditor();
     const items: ContextMenuItem[] = [
       { label: 'Open File in Editor', action: () => openFileInEditor(ch.path) },
@@ -1033,7 +1055,7 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
       const selCount = checkedCommitPaths.size;
       const scopeHint = document.createElement('div');
       scopeHint.className = 'vp-vcs-drawer-hint';
-      scopeHint.textContent = svn ? `Selected files only (${selCount})` :
+      scopeHint.textContent = svn ? `Selected paths only (${selCount})` :
         selCount > 0 ? `Committing ${selCount} checked file(s) only.` : 'Committing currently staged changes.';
       if (!quick || !svn) form.append(scopeHint);
 
@@ -1066,7 +1088,7 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
       submitBtn.type = 'submit';
       submitBtn.className = 'vp-btn vp-btn-sm vp-btn-primary';
       submitBtn.textContent = commitPending ? tr('committing', 'Committing…') : tr('commit', 'Commit');
-      submitBtn.title = svn ? 'Commit only selected files (Ctrl+Enter)' : scopeHint.textContent;
+      submitBtn.title = svn ? 'Commit only selected paths (Ctrl+Enter)' : scopeHint.textContent;
       submitBtn.disabled = disabled();
       actions.append(submitBtn);
       if (!quick) actions.append(closeBtn());
@@ -1084,7 +1106,7 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
           const ok = await runPanelAction(async () => {
             if (svn) {
               const selected = visibleChanges().filter(ch => checkedCommitPaths.has(ch.path) && canSelect(ch));
-              if (!paths?.length || selected.length !== paths.length || !root) throw new Error('Review selected files before committing.');
+              if (!paths?.length || selected.length !== paths.length || !root) throw new Error('Review selected paths before committing.');
               const untracked = selected.filter(ch => ch.untracked).map(ch => ch.path);
               if (untracked.length && !await writeFromPanel({ op: 'svn_add', root, paths: untracked })) return false;
               if (latestStatus?.working_tree !== root) return false;
@@ -1489,10 +1511,12 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
           if (!checkedCommitPaths.size && selectedChangePath) checkedCommitPaths.add(selectedChangePath);
           activeDialog = { kind: 'commit' };
           rerender();
-        }, 'Review selected files or commit the current file'),
+        }, 'Review selected paths or commit the current path'),
       );
       const selected = visibleChanges().filter(c => checkedCommitPaths.has(c.path));
       const tracked = selected.filter(c => !c.untracked).map(c => c.path);
+      // Do not let a directory selection turn a file action into a recursive operation.
+      const filesOnly = tracked.length > 0 && !selected.some(c => c.is_directory);
       const write = (params: VcsWriteParams) => void runPanelAction(() => writeFromPanel(params));
       const branch = (op: string, label: string) => action(label, () => ask(label,
         op === 'svn_branch' ? ['^/branches/name', 'Commit message'] : ['^/branches/name'],
@@ -1502,11 +1526,11 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
         action('Select all', () => selectFiles(visibleChanges())),
         action('Clear selection', () => selectFiles([]), !selected.length),
         action('Changelist…', () => ask('Selected files', ['Changelist name'],
-          ([name]) => write({op:'svn_changelist', paths:tracked, name})), !tracked.length),
+          ([name]) => write({op:'svn_changelist', paths:tracked, name})), !filesOnly),
         action('Add selected', () => write({op:'svn_add', paths:selected.filter(c => c.untracked).map(c => c.path)}), !selected.some(c => c.untracked)),
-        action('Remove selected…', () => write({op:'svn_remove', paths:tracked}), !tracked.length),
-        action('Update selected', () => write({op:'svn_update', paths:tracked}), !tracked.length),
-        action('Revert selected…', () => write({op:'svn_revert', paths:tracked}), !tracked.length),
+        action('Remove selected…', () => write({op:'svn_remove', paths:tracked}), !filesOnly),
+        action('Update selected', () => write({op:'svn_update', paths:tracked}), !filesOnly),
+        action('Revert selected…', () => write({op:'svn_revert', paths:tracked}), !filesOnly),
         action('Resolve conflicts…', () => {
           const paths = visibleChanges().filter(c => c.kind === 'conflict').map(c => c.path);
           if (paths.length && window.confirm('Accept the working files as resolved?\n' + paths.join('\n'))) {
@@ -1526,7 +1550,7 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
         closedCopies.add(selectedRoot!);
         void runPanelAction(() => switchCopy());
       }));
-      if (sel?.kind === 'conflict') row1.append(mkActionBtn('resolve', true, () => {
+      if (sel?.kind === 'conflict' && !sel.is_directory) row1.append(mkActionBtn('resolve', true, () => {
         activeDialog = { kind: 'resolve', path: sel.path };
         rerender();
       }));
@@ -1810,6 +1834,12 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
             pathSpan.append(name, folder);
           } else pathSpan.textContent = ch.path;
 
+          if (ch.is_directory) {
+            const label = document.createElement('small');
+            label.textContent = ch.kind === 'modified' ? 'Directory properties' : 'Directory';
+            pathSpan.append(label);
+            li.title = ch.path + ' (' + label.textContent + ') — double-click to view patch';
+          }
           if (ch.changelist) {
             const group = document.createElement('small');
             group.textContent = '[' + ch.changelist + ']';
@@ -1851,12 +1881,17 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
             if (isSvn) {
               parent.querySelector?.('.vp-vcs-selected')?.classList.remove('vp-vcs-selected');
               li.classList?.add('vp-vcs-selected');
+              if (ch.is_directory) {
+                fileLabel.textContent = '';
+                return;
+              }
               void inspectFile(ch.path, fileLabel);
               if (editorCanCompare()) return;
             }
             void runPanelAction(() => fetchDiff(ch.path, undefined, ch.staged));
           });
           li.addEventListener('dblclick', () => {
+            if (ch.is_directory) return exportPatch([ch]);
             if (isSvn && editorCanCompare()) void runPanelAction(() => fetchDiff(ch.path));
             else openFileInEditor(ch.path);
           });
@@ -1865,7 +1900,8 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
             ev.stopPropagation();
             selectedChangePath = ch.path;
             selectedChangeStaged = ch.staged;
-            if (isSvn) void inspectFile(ch.path, fileLabel);
+            if (ch.is_directory) fileLabel.textContent = '';
+            else if (isSvn) void inspectFile(ch.path, fileLabel);
             showChangeContextMenu({ x: ev.clientX, y: ev.clientY }, ch);
           });
           return li;
@@ -1901,13 +1937,18 @@ export function apply(ctx: Context, config: VcsPluginConfig = {}): void {
       if (checkedCommitPaths.size) renderChangeList('Selected', changes.filter(c => checkedCommitPaths.has(c.path)));
       renderChangeList('Changes', changes.filter(c => !checkedCommitPaths.has(c.path)));
       parent.append(col2);
+      if (sel?.is_directory) return;
       if (canCompareSvnInEditor()) {
         if (sel && !sel.untracked) {
           const compare = document.createElement('button');
           compare.type = 'button';
           compare.className = 'vp-btn vp-btn-sm';
           compare.textContent = sel.kind === 'conflict' ? 'Open Three-Way Merge' : 'Compare with BASE';
-          compare.addEventListener('click', () => void runPanelAction(() => fetchDiff(selectedChangePath!)));
+          compare.addEventListener('click', () => {
+            const current = selectedChange();
+            if (current?.is_directory) exportPatch([current]);
+            else if (current && !current.untracked) void runPanelAction(() => fetchDiff(current.path));
+          });
           more.append(compare);
         }
         return;

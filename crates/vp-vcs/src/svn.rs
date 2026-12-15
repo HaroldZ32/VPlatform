@@ -38,6 +38,7 @@ pub(crate) fn status_xml(xml: &str) -> Result<Vec<Change>, String> {
             _ => continue,
         };
         changes.push(Change {
+            is_directory: false,
             path: path.to_string(),
             kind: ChangeKind::from_svn_code(code),
             staged: false,
@@ -105,6 +106,8 @@ pub fn patch(root: &Path, paths: &[String], runner: &impl CommandRunner) -> Resu
     let mut args = vec![
         "diff".into(),
         "--internal-diff".into(),
+        "--depth".into(),
+        "empty".into(),
         "--non-interactive".into(),
         "--".into(),
     ];

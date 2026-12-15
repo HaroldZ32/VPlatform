@@ -60,6 +60,7 @@ lib_names = ["stdcells.v", "sram.sv"]
 
 - **Project BASE** 显示当前工程目录本地修订号。系统有 `svnversion` 时，混合版本工作副本还会显示 **Mixed** 范围。**Last app update** 记录本应用上次成功执行整体 Update 后的目录版本。外部 SVN 命令和单文件更新只影响实际本地版本，不会改写这条记录。
 - 单击工作树文件可查看本地 **BASE** 和 **Last changed**。如文件在 r97 修改，随后工作副本整体更新到 r120，显示的两个版本分别是 r120 和 r97。底部状态栏跟随 VEdit 当前文件。
+- 目录自身有版本变更时会单独列出。比如忽略文件会修改父目录的 `svn:ignore`，可用 **+** 单独提交该目录的属性。工作副本根目录显示为 `.`。只修改文件内容不会额外列出父目录。
 - 双击变更文件可比较工作副本与 BASE。右击 **SVN Revert…**，核对文件名并确认即可还原。编辑器有未保存修改时会阻止还原。
 - **Project files only** 按当前工程快照过滤，隐藏的文件会移出本次提交。Files 中右击文件，选择 **Add to Project** 或 **Remove from Project**。结果写入 `vplatform.toml` 的 `[project].source_files` 和 `excluded_files`，对所有 Target 生效。移除保留磁盘文件和原始 filelist。
 - **File history** 跟随当前编辑窗格。双击修订与文件上一次实际修改比较，勾选两条或填两个修订号可做任意版本比较。右击可与 BASE、HEAD 或当前缓冲区比较，也能打开只读快照。File 菜单也提供当前文件的 SVN 历史和 BASE 比较。

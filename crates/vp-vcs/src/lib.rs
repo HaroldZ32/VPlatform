@@ -81,6 +81,8 @@ pub struct Change {
     pub raw_status: Option<String>,
     #[serde(default)]
     pub untracked: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_directory: bool,
     #[serde(default)]
     pub out_of_date: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -319,19 +321,21 @@ pub fn status_with_remote<R: CommandRunner>(
                     } else {
                         parse_svn_status(&out.stdout)
                     };
-                    // SVN reports directory properties and scheduled directories alongside files.
+                    // A versioned directory is reported for its own changes (e.g. svn:ignore).
+                    // Ancestors help identify removed directories but never create extra rows.
                     let parents: std::collections::HashSet<_> = changes
                         .iter()
                         .flat_map(|c| Path::new(&c.path).ancestors().skip(1).map(Path::to_owned))
                         .collect();
-                    changes.retain(|c| {
+                    changes.retain_mut(|c| {
                         let path = Path::new(&c.path);
-                        path != Path::new(".")
-                            && !parents.contains(path)
-                            && !working_tree
+                        c.is_directory = path == Path::new(".")
+                            || parents.contains(path)
+                            || working_tree
                                 .join(path)
                                 .symlink_metadata()
-                                .is_ok_and(|m| m.is_dir())
+                                .is_ok_and(|m| m.is_dir());
+                        !(c.is_directory && c.untracked)
                     });
                     RepoStatus {
                         backend,
@@ -1508,6 +1512,7 @@ pub fn parse_git_status_z(text: &str) -> (Option<String>, Vec<Change>) {
         let staged = x != ' ' && x != '?';
         let untracked = x == '?' && y == '?';
         changes.push(Change {
+            is_directory: false,
             changelist: None,
             path: path.to_string(),
             kind: ChangeKind::from_git_pair(code),
@@ -1544,6 +1549,7 @@ pub fn parse_git_status(text: &str) -> (Option<String>, Vec<Change>) {
         let staged = x != ' ' && x != '?';
         let untracked = x == '?' && y == '?';
         changes.push(Change {
+            is_directory: false,
             changelist: None,
             path: decode_git_quoted_path(path),
             kind: ChangeKind::from_git_pair(code),
@@ -1637,6 +1643,7 @@ pub fn parse_svn_status(text: &str) -> Vec<Change> {
             raw.push('*');
         }
         changes.push(Change {
+            is_directory: false,
             changelist: None,
             path: rest.to_string(),
             kind,

@@ -321,3 +321,65 @@ fn repository_targets_and_local_versions_use_narrow_commands() {
         }
     }
 }
+
+#[test]
+fn svn_directory_properties_commit_without_unselected_children() {
+    use vp_vcs::write::{SystemWriteRunner, WriteOp, WriteRequest};
+    use vp_vcs::{run_write_with, status};
+
+    if ["svn", "svnadmin"]
+        .iter()
+        .any(|cmd| Command::new(cmd).arg("--version").output().is_err())
+    {
+        eprintln!("svn and svnadmin are required for real SVN tests");
+        return;
+    }
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let wc = root.join("wc");
+    checked(root, "svnadmin", &["create", "repo"]);
+    checked(
+        root,
+        "svn",
+        &["checkout", &format!("file://{}/repo", root.display()), "wc"],
+    );
+    fs::create_dir(wc.join("rtl")).unwrap();
+    fs::write(wc.join("rtl/top.sv"), "initial").unwrap();
+    checked(&wc, "svn", &["add", "rtl"]);
+    checked(&wc, "svn", &["commit", "-m", "initial"]);
+    checked(&wc, "svn", &["update"]);
+
+    let ignore = |file: &str| {
+        fs::write(wc.join(file), "generated").unwrap();
+        let mut req = WriteRequest::new(&wc, WriteOp::SvnIgnore);
+        req.paths = vec![file.into()];
+        req.message =
+            Some(vp_vcs::svn::ignore_property(&wc, &req.paths, None, &SystemRunner).unwrap());
+        let result = run_write_with(&req, &SystemWriteRunner).unwrap();
+        assert!(result.success, "{}", result.stderr);
+    };
+    ignore("build.log");
+    let root_only = status(&wc);
+    assert_eq!(root_only.changes.len(), 1);
+    assert_eq!(root_only.changes[0].path, ".");
+
+    fs::create_dir(wc.join("untracked")).unwrap();
+    fs::write(wc.join("rtl/top.sv"), "pending").unwrap();
+    ignore("rtl/sim.log");
+    let mut commit = WriteRequest::new(&wc, WriteOp::SvnCommit);
+    commit.message = Some("ignore generated logs".into());
+    for dir in [".", "rtl"] {
+        let st = status(&wc);
+        assert!(st.changes.iter().any(|c| c.path == dir && c.is_directory));
+        let patch = vp_vcs::svn::patch(&wc, &[dir.into()], &SystemRunner).unwrap();
+        assert!(patch.contains("svn:ignore"));
+        assert!(!patch.contains("pending"));
+        commit.paths = vec![dir.into()];
+        let result = run_write_with(&commit, &SystemWriteRunner).unwrap();
+        assert!(result.success, "{}", result.stderr);
+        assert!(!status(&wc).changes.iter().any(|c| c.path == dir));
+    }
+    let remaining = status(&wc).changes;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].path, "rtl/top.sv");
+}

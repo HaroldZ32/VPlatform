@@ -8,6 +8,7 @@ export interface VcsChange {
   readonly staged: boolean;
   readonly raw_status?: string | null;
   readonly untracked?: boolean;
+  readonly is_directory?: boolean;
   readonly out_of_date?: boolean;
   readonly changelist?: string;
 }
