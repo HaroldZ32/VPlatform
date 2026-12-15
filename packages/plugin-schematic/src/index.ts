@@ -328,11 +328,14 @@ export function apply(ctx: Context, config: SchematicPluginConfig = {}): void {
     // Sync active hierarchy instance context when hierarchy service is mounted.
     const hierarchy = ctx.get('hierarchy');
     if (hierarchy && activeGraph) {
+      // VEdit appends the next traced signal to this instance path.
+      const node = targetNode.node;
+      const isInstance = node.kind === 'module_box' || node.kind === 'blackbox_cell';
       hierarchy.setActiveInstance({
         providerId: activeGraph.providerId,
         revision: activeGraph.revision,
-        activeHierPath: targetNode.node.hier_path,
-        moduleName: targetNode.node.moduleName ?? activeGraph.moduleName ?? targetNode.node.label,
+        activeHierPath: isInstance ? node.hier_path : activeGraph.instancePath ?? node.hier_path,
+        moduleName: node.moduleName ?? activeGraph.moduleName ?? node.label,
         resolvedParams: {},
       });
     }

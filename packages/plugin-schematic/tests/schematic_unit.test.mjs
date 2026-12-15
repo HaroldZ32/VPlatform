@@ -421,6 +421,15 @@ test('SchematicPlugin integrates ctx.schematic, ctx.sourcemap upstream jump, liv
     }
   }
 
+  class MockHierarchy extends Service {
+    constructor(c) {
+      super(c, 'hierarchy');
+    }
+    setActiveInstance(instance) {
+      this.active = instance;
+    }
+  }
+
   const genSpan = createSourceSpan1Based({
     file: '/proj/build/Alu.sv',
     start_line: 42,
@@ -452,6 +461,7 @@ test('SchematicPlugin integrates ctx.schematic, ctx.sourcemap upstream jump, liv
   await ctx.use(MockLayout);
   await ctx.use(MockSchematic);
   await ctx.use(MockEditor);
+  await ctx.use(MockHierarchy);
   await ctx.use(MockSourceMap);
 
   const moduleRequests = [];
@@ -461,7 +471,11 @@ test('SchematicPlugin integrates ctx.schematic, ctx.sourcemap upstream jump, liv
       moduleRequests.push([moduleName, instancePath]);
       return {
         providerId: 'mock-provider', revision: moduleRequests.length, moduleName, instancePath: 'top.u_alu',
-        nodes: [{ id: 'in', kind: 'port_feedthrough', label: 'a', hier_path: 'top.u_alu.a' }], edges: [],
+        nodes: [
+          { id: 'in', kind: 'port_feedthrough', label: 'a', hier_path: 'top.u_alu.a', span: genSpan },
+          { id: 'op', kind: 'comb_op', label: 'sum', hier_path: 'top.u_alu.sum', span: genSpan },
+          { id: 'reg', kind: 'module_box', label: 'r · reg8', moduleName: 'reg8', hier_path: 'top.u_alu.r', span: genSpan },
+        ], edges: [],
       };
     },
     getConeForDiagnostic: async (diagId) => ({
@@ -539,6 +553,7 @@ test('SchematicPlugin integrates ctx.schematic, ctx.sourcemap upstream jump, liv
   });
   assert.equal(rtlJump.usedUpstream, false);
   assert.equal(openedSpans[1].file, '/proj/build/Alu.sv');
+  assert.equal(ctx.hierarchy.active.activeHierPath, 'soc_top.u_alu', 'diagnostic cones retain the node path');
 
   // 6. Analysis revision drift flags cone as stale non-intrusively.
   ctx.emit('analysis/revisionChanged', {
@@ -554,6 +569,14 @@ test('SchematicPlugin integrates ctx.schematic, ctx.sourcemap upstream jump, liv
 
   // A module refresh must use its definition and instance, even when the first node is a port.
   await ctx.command.executeCommand('schematic.openModuleBlock', 'alu');
+  for (const id of ['in', 'op']) {
+    await ctx.command.executeCommand('schematic.jumpToNodeSource', id, { preferUpstream: false });
+    assert.equal(ctx.hierarchy.active.moduleName, 'alu');
+    assert.equal(ctx.hierarchy.active.activeHierPath, 'top.u_alu', 'the next trace must start at the instance');
+  }
+  await ctx.command.executeCommand('schematic.jumpToNodeSource', 'reg', { preferUpstream: false });
+  assert.equal(ctx.hierarchy.active.moduleName, 'reg8');
+  assert.equal(ctx.hierarchy.active.activeHierPath, 'top.u_alu.r');
   const panelOpens = ctx.layout.listPanels().length;
   ctx.emit('analysis/revisionChanged', { providerId: 'mock-provider', revision: 2 });
   await new Promise(resolve => setImmediate(resolve));
