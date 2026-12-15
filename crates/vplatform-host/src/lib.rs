@@ -19,6 +19,7 @@ mod streams;
 pub mod supervisor;
 pub mod sys_unix;
 pub mod tasks;
+mod text_encoding;
 
 /// Current host SemVer version string.
 pub const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");

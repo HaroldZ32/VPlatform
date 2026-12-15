@@ -154,6 +154,25 @@ pub struct CommandOutput {
 
 /// Injectable runner seam for read-only VCS commands.
 pub trait CommandRunner {
+    /// Use the editor's decoder for source snapshots where available. Never
+    /// substitute invalid bytes with a replacement character in editable text.
+    fn decode_source(&self, bytes: &[u8]) -> Result<String, String> {
+        let text = std::str::from_utf8(bytes).map_err(|_| "SVN source is not valid UTF-8")?;
+        Ok(text.strip_prefix('\u{feff}').unwrap_or(text).to_owned())
+    }
+
+    fn decode_stdout(
+        &self,
+        program: &str,
+        args: &[String],
+        bytes: &[u8],
+    ) -> Result<String, String> {
+        if program == "svn" && subcommand_of(program, args) == "cat" {
+            return self.decode_source(bytes);
+        }
+        Ok(String::from_utf8_lossy(bytes).into_owned())
+    }
+
     fn run(
         &self,
         program: &str,
@@ -183,7 +202,7 @@ impl CommandRunner for SystemRunner {
             .map_err(|e| format!("cannot run {program}: {e}"))?;
         Ok(CommandOutput {
             success: out.status.success(),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stdout: self.decode_stdout(program, args, &out.stdout)?,
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         })
     }
