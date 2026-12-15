@@ -1,0 +1,24 @@
+[package]
+name = "vp-wave"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Engine-neutral waveform data plane (pure-Rust wellen VCD/FST/GHW + LOD binary framing + external WaveformBackend subprocess slot)"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+vp-protocol = { path = "../vp-protocol" }
+wellen = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["process"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }

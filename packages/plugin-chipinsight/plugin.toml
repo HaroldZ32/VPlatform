@@ -1,0 +1,23 @@
+schema_version = 1
+
+[plugin]
+id = "vp-plugin-chipinsight"
+name = "ChipInsight Analysis & Review Workbench"
+version = "0.1.0"
+license = "MIT"
+description = "Provider-neutral target analysis, rule review, source navigation, hierarchy, waivers and SARIF export"
+kind = "builtin"
+
+[engines]
+vplatform = ">=0.1.0, <1.0.0"
+
+[activation]
+events = ["*"]
+
+[services]
+provide = []
+consume = ["diagnostics", "waiver", "hierarchy", "layout", "command", "lsp", "editor", "workspace", "schematic", "sourcemap"]
+
+[web]
+entry = "dist/index.js"
+export_name = "default"

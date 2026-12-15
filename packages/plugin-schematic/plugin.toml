@@ -1,0 +1,23 @@
+schema_version = 1
+
+[plugin]
+id = "vp-plugin-schematic"
+name = "On-Demand Schematic Canvas"
+version = "0.1.0"
+license = "MIT"
+description = "Engine-neutral on-demand local logic cone and module block schematic canvas with anchored layered layout, STR R-tree spatial index, VNC 0 FPS idle rendering, and upstream sourcemap jump"
+kind = "builtin"
+
+[engines]
+vplatform = ">=0.1.0, <1.0.0"
+
+[activation]
+events = ["*"]
+
+[services]
+provide = []
+consume = ["schematic", "layout", "command"]
+
+[web]
+entry = "dist/index.js"
+export_name = "default"

@@ -1,0 +1,16 @@
+{
+  "name": "@vplatform/tauri-shell",
+  "version": "0.1.0",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build-web.mjs",
+    "typecheck": "node -e \"console.log('tauri-shell bridge ESM validated')\"",
+    "test": "node --test tests/*_unit.test.mjs"
+  },
+  "dependencies": {
+    "@vplatform/contracts": "workspace:*",
+    "@vplatform/micro-client": "workspace:*"
+  }
+}

@@ -1,0 +1,33 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "VPlatform",
+  "version": "0.1.0",
+  "identifier": "org.vplatform.workbench",
+  "build": {
+    "frontendDist": "../dist/web"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "title": "VPlatform — Engine-Neutral EDA Workbench",
+        "width": 1440,
+        "height": 900,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": {
+        "default-src": "'self'",
+        "script-src": "'self' vp-plugin: http://vp-plugin.localhost https://vp-plugin.localhost",
+        "connect-src": "'self' ipc: http://ipc.localhost https://ipc.localhost vp-plugin: http://vp-plugin.localhost https://vp-plugin.localhost",
+        "style-src": "'self' 'unsafe-inline' vp-plugin: http://vp-plugin.localhost https://vp-plugin.localhost",
+        "img-src": "'self' data: blob: vp-plugin: http://vp-plugin.localhost https://vp-plugin.localhost",
+        "font-src": "'self' data: vp-plugin: http://vp-plugin.localhost https://vp-plugin.localhost"
+      }
+    }
+  },
+  "bundle": {
+    "icon": ["icons/icon.png", "icons/icon.ico"]
+  }
+}

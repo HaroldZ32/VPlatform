@@ -1,0 +1,39 @@
+commit b3643df20ed2ee9f60927bb7c2f2fc4c42aa50ed
+tree 1fa0a40c320d25c8592d5c9a76071ce1cc902b9f
+Start UTC 2026-12-15T09:42:18Z
+GITHUB_BASE_REF=main bash scripts/gates.sh --job all
+conventional commits OK (85 commit(s) checked against origin/main)
+advisories ok, bans ok, licenses ok
+boundaries self-test: PASS (6 negative controls rejected, 1 positive control accepted)
+boundaries audit: PASS (0 DAG violations, 0 engine-neutrality leaks)
+     Summary [   1.615s] 91 tests run: 91 passed, 0 skipped
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.39s
+ℹ tests 24
+ℹ pass 24
+ℹ fail 0
+ℹ skipped 0
+vplatform-0.1.1-linux-x86_64.tar.zst: OK
+vplatform-sdk-0.1.1.tar.gz: OK
+PASS: negative control rejected missing glycin-data (exit=124)
+==> gate 'all' PASSED
+End UTC 2026-12-15T09:44:41Z
+cargo +1.90.0 check --locked --workspace --all-targets
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 11.99s
+bash packaging/runtime/hostmatrix.sh
+==> [hostmatrix] Testing portable bundle inside centos:7 (centos7)...
+container_os="CentOS Linux 7 (Core)"
+container_glibc=ldd (GNU libc) 2.17
+HOSTMATRIX_PASS=1
+==> [hostmatrix] Testing portable bundle inside ubuntu:24.04 (ubuntu2404)...
+container_os="Ubuntu 24.04.5 LTS"
+container_glibc=ldd (Ubuntu GLIBC 2.39-0ubuntu8.9) 2.39
+HOSTMATRIX_PASS=1
+==> hostmatrix verification PASSED
+2026-12-15T09:45:01Z
+Verified distro notices for 119 system libraries from 98 packages
+Verified distro notices for 119 system libraries from 98 packages
+    PASS: tcp_listeners=0 confirmed in both selfcheck and headless RPC
+    PASS: negative control rejected polluted LD_LIBRARY_PATH (exit=1)
+    PASS: FIVE_FD_LAUNCHER_OK tcp_listeners=0 discovered=vp-ext-verify fd4_vpw1_bytes=54
+vp-plugin --version = 0.1.1
+create-vp-plugin --version = 0.1.1

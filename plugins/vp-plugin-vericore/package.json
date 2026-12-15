@@ -1,0 +1,17 @@
+{
+  "name": "@vplatform/vp-plugin-vericore",
+  "version": "0.1.0",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "main": "./web/index.mjs",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node scripts/build-plugin.mjs",
+    "test": "node --test tests/*_unit.test.mjs"
+  },
+  "dependencies": {
+    "@vplatform/contracts": "workspace:*",
+    "cordis": "^4.0.0-rc.15"
+  }
+}

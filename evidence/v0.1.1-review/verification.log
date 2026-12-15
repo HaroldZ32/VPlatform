@@ -1,0 +1,52 @@
+commit 3028c70bdef241d07586af7657632a240ef42489
+tree 83f6f2abcce50f4bef79c86b7ab8bc64fd6a4bce
+Start UTC 2026-12-15T09:59:45Z
+GITHUB_BASE_REF=main bash scripts/gates.sh --job all
+conventional commits OK (88 commit(s) checked against origin/main)
+advisories ok, bans ok, licenses ok
+boundaries self-test: PASS (6 negative controls rejected, 1 positive control accepted)
+boundaries audit: PASS (0 DAG violations, 0 engine-neutrality leaks)
+        PASS [   0.010s] (68/93) vplatform-host::fs_and_tool_e2e host_fs_atomic_roundtrip_and_tool_resolve_precedence
+        PASS [   0.171s] (82/93) vplatform-host processes::tests::command_timeout_allows_next_command_and_drains_both_pipes
+        PASS [   0.753s] (88/93) vplatform-host::host_lifecycle_e2e closing_stdin_terminates_stalled_vcs_reads_writes_and_descendants
+     Summary [   1.607s] 93 tests run: 93 passed, 0 skipped
+packages/contracts test: ℹ pass 4
+packages/plugin-ai-fixer test: ℹ pass 4
+packages/plugin-fim test: ℹ pass 1
+packages/kernel test: ℹ pass 18
+packages/plugin-chipinsight test: ℹ pass 11
+packages/plugin-search test: ℹ pass 1
+packages/plugin-terminal test: ℹ pass 1
+packages/plugin-schematic test: ℹ pass 9
+packages/plugin-vcs test: ℹ pass 13
+packages/plugin-workspace test: ℹ pass 8
+packages/plugin-vedit test: ✔ save passes the preflight byte revision and keeps edits dirty if disk advances before write (4.573838ms)
+packages/plugin-vedit test: ℹ pass 48
+packages/plugin-waveform test: ℹ pass 5
+shells/micro-client test: ℹ pass 8
+plugins/vp-plugin-vericore test: ℹ pass 19
+shells/tauri test: ℹ pass 5
+packages/create-vp-plugin test: ℹ pass 9
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.40s
+ℹ tests 24
+ℹ pass 24
+ℹ fail 0
+ℹ skipped 0
+vplatform-0.1.1-linux-x86_64.tar.zst: OK
+vplatform-sdk-0.1.1.tar.gz: OK
+PASS: negative control rejected missing glycin-data (exit=124)
+==> gate 'all' PASSED
+End UTC 2026-12-15T10:01:32Z
+cargo +1.90.0 check --locked --workspace --all-targets
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.67s
+bash packaging/runtime/hostmatrix.sh
+==> [hostmatrix] Testing portable bundle inside centos:7 (centos7)...
+container_os="CentOS Linux 7 (Core)"
+container_glibc=ldd (GNU libc) 2.17
+HOSTMATRIX_PASS=1
+==> [hostmatrix] Testing portable bundle inside ubuntu:24.04 (ubuntu2404)...
+container_os="Ubuntu 24.04.5 LTS"
+container_glibc=ldd (Ubuntu GLIBC 2.39-0ubuntu8.9) 2.39
+HOSTMATRIX_PASS=1
+==> hostmatrix verification PASSED
+2026-12-15T10:01:36Z

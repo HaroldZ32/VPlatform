@@ -1,0 +1,23 @@
+schema_version = 1
+
+[plugin]
+id = "vp-plugin-ai-fixer"
+name = "Sandbox-Verified AI Fixer & MCP Bridge"
+version = "0.1.0"
+license = "MIT"
+description = "Engine-neutral sandbox-verified RTL patch harness consuming ctx.diagnostics, ctx.schematic, ctx.ai.verifyCandidatePatch, and ctx.editor.previewPatchDiff with zero-port MCP tool introspection"
+kind = "builtin"
+
+[engines]
+vplatform = ">=0.1.0, <1.0.0"
+
+[activation]
+events = ["*"]
+
+[services]
+provide = []
+consume = ["diagnostics", "schematic", "ai", "layout", "command"]
+
+[web]
+entry = "dist/index.js"
+export_name = "default"

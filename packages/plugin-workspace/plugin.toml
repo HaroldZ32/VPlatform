@@ -1,0 +1,23 @@
+schema_version = 1
+
+[plugin]
+id = "vp-plugin-workspace"
+name = "Workspace & Filelist Explorer"
+version = "0.1.0"
+license = "MIT"
+description = "Engine-neutral Files tree (with From filelist external IP group), Project multi-target panel, and missing-variable resolver"
+kind = "builtin"
+
+[engines]
+vplatform = ">=0.1.0, <1.0.0"
+
+[activation]
+events = ["*"]
+
+[services]
+provide = []
+consume = ["workspace", "layout", "command", "diagnostics"]
+
+[web]
+entry = "dist/index.js"
+export_name = "default"
