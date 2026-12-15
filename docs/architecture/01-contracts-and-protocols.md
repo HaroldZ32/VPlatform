@@ -621,6 +621,7 @@ export interface AiHarnessService {
 - `host/vcs.info` 可选 `local_versions: true` 让宿主返回工程目录的 `project_revision` 和可用的 `revision_range`。提供绝对路径 `local_file` 时，`revision` 和 `last_changed_rev` 属于该文件。工作台通过 `vcs/statusChanged.fileRevision` 发布当前文件的路径及两个修订号。
 - `host/vcs.log` 的 `active_file` 按文件所在工作副本解析并回传 `working_tree`、`path`。普通 `path` 可限定工程目录。`host/vcs.show` 可返回 `copy_sources`，按仓库路径索引来源路径及修订号。
 - `host/vcs.svnCompare` 可传 `file` 对象直接读取文件的两个端点。数字修订沿本地文件历史读取，`repositoryPath` 和 `copyFrom` 指定工程历史记录中的仓库路径。还可用 `BASE`、`HEAD`、`WORKING`、`EMPTY` 及左侧 `PREVIOUS`。仅工作文件端点可写。
+- 宿主为每条 Git 和 SVN 命令单独创建进程组。读命令限时 60 秒，写命令限时 300 秒，标准输出与错误输出合计上限为 64 MiB。超时、超限或宿主退出时，宿主终止整个进程组。
 - `host/vcs.svnRoots` 有界扫描工作副本。`host/vcs.svnBrowse` 按无凭据 URL 查历史及只读文本。`host/vcs.diff` 的 `paths` 可导出指定文件补丁。宿主使用独立队列处理写操作、历史查询及本地状态读取，响应按 JSON-RPC 请求 ID 匹配。
 
 ### 工作台日志和通知

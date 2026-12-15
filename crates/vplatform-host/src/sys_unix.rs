@@ -3,7 +3,7 @@
 
 use std::fs::{self, File};
 use std::io;
-use std::os::fd::FromRawFd;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -37,6 +37,39 @@ pub fn open_inherited_fd(fd: i32) -> io::Result<File> {
     // SAFETY: Caller explicitly configured `fd` as a dedicated inherited binary pipe FD and
     // `F_GETFD` confirmed it is open. Ownership is transferred once to this `File`.
     Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+pub(crate) fn nonblocking_pipe(pipe: &impl AsRawFd) -> io::Result<()> {
+    let fd = pipe.as_raw_fd();
+    #[allow(unsafe_code)]
+    // SAFETY: The caller owns the open pipe throughout both calls. F_SETFL takes integer flags.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Observe exit without releasing the leader PID until its group has been terminated.
+pub(crate) fn child_exited(pid: u32) -> io::Result<bool> {
+    #[allow(unsafe_code)]
+    // SAFETY: siginfo_t is a C record. Zero initialization makes si_pid zero even
+    // on kernels that leave the record untouched when WNOHANG has no event.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        if libc::waitid(
+            libc::P_PID,
+            pid,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        ) < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(info.si_pid() != 0)
+    }
 }
 
 /// Sends `SIGTERM` to process group `pgid`, waits up to `grace` for all processes in the group

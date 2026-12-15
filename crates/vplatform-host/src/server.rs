@@ -1268,6 +1268,7 @@ impl HostServer {
             let status = vp_vcs::status_with(
                 path.parent().unwrap_or(&path),
                 &HostCleanVcsRunner {
+                    processes: &self.processes,
                     env_snap: &self.env_snap,
                 },
             );
@@ -1521,6 +1522,7 @@ impl HostServer {
             _ => "history",
         };
         let request = VcsRequest {
+            processes: Arc::clone(&self.processes),
             root: self.resolve_root_param(&params),
             env_snap: self.env_snap.clone(),
             id: id.clone(),
@@ -1566,6 +1568,7 @@ impl HostServer {
 }
 
 struct VcsRequest {
+    processes: Arc<ProcessGroups>,
     root: Result<PathBuf, (i32, String)>,
     env_snap: HostEnvSnapshot,
     id: Option<Value>,
@@ -1603,6 +1606,7 @@ impl VcsRequest {
 
     fn vcs_runner(&self) -> HostCleanVcsRunner<'_> {
         HostCleanVcsRunner {
+            processes: &self.processes,
             env_snap: &self.env_snap,
         }
     }
@@ -2325,6 +2329,7 @@ fn parse_u64_flexible(val: Option<&Value>, field: &str) -> Result<u64, (i32, Str
 
 /// Runs VCS commands strictly inside `HostCleanEnv` so host `git`/`svn` never see bundled glibc.
 struct HostCleanVcsRunner<'a> {
+    processes: &'a ProcessGroups,
     env_snap: &'a HostEnvSnapshot,
 }
 
@@ -2352,8 +2357,9 @@ impl CommandRunner for HostCleanVcsRunner<'_> {
             &extra_env,
         );
         cmd.current_dir(working_tree);
-        let out = cmd
-            .output()
+        let out = self
+            .processes
+            .output(&mut cmd, Duration::from_secs(60))
             .map_err(|e| format!("cannot run {program}: {e}"))?;
         Ok(CommandOutput {
             success: out.status.success(),
@@ -2378,8 +2384,9 @@ impl WriteRunner for HostCleanVcsRunner<'_> {
             &extra_env,
         );
         cmd.current_dir(&inv.working_tree);
-        let out = cmd
-            .output()
+        let out = self
+            .processes
+            .output(&mut cmd, Duration::from_secs(300))
             .map_err(|e| format!("cannot run {}: {e}", inv.program))?;
         Ok(CommandOutput {
             success: out.status.success(),

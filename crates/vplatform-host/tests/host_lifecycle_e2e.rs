@@ -47,7 +47,10 @@ struct Host {
 
 impl Host {
     fn new(mux: bool) -> Self {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_vplatform-host"));
+        Self::with_command(mux, Command::new(env!("CARGO_BIN_EXE_vplatform-host")))
+    }
+
+    fn with_command(mux: bool, mut command: Command) -> Self {
         command.arg("serve");
         if mux {
             command.arg("--stdio-mux");
@@ -564,13 +567,6 @@ while True:
     )
     .expect("write stalled wave backend");
 
-    let is_pid_running = |pid: &str| {
-        fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|line| {
-            line.rsplit_once(") ")
-                .is_some_and(|(_, state)| !state.starts_with(['Z', 'X']))
-        })
-    };
-
     for (mode, mux) in [
         ("stall-open", false),
         ("stall-open", true),
@@ -681,5 +677,63 @@ fn long_daemon_wait_does_not_block_ping_or_stop_and_deadlines_are_per_request() 
         host.call("host/daemon.stop", json!({"daemon_id":"test"}));
         assert_eq!(host.until(|v| v["id"] == long)["error"]["code"], -32013);
         host.close_within_second();
+    }
+}
+
+fn is_pid_running(pid: &str) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|line| {
+        line.rsplit_once(") ")
+            .is_some_and(|(_, state)| !state.starts_with(['Z', 'X']))
+    })
+}
+
+#[test]
+fn closing_stdin_terminates_stalled_vcs_reads_writes_and_descendants() {
+    use std::os::unix::fs::PermissionsExt;
+    for (program, method) in [("svn", "host/vcs.status"), ("git", "host/vcs.write")] {
+        let temp = tempdir().expect("working tree");
+        let root = temp.path();
+        fs::create_dir(root.join(format!(".{program}"))).expect("repository marker");
+        fs::write(root.join("rtl.sv"), "module rtl; endmodule").expect("source");
+        let exe = root.join(program);
+        fs::write(
+            &exe,
+            r#"#!/bin/sh
+trap '' TERM
+/bin/sleep 30 &
+echo "$$ $!" > pids
+wait
+"#,
+        )
+        .expect("stalled VCS");
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).expect("executable");
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_vplatform-host"));
+        cmd.env("PATH", root).env("VP_ORIG_PATH", root);
+        let mut host = Host::with_command(false, cmd);
+        host.send(
+            method,
+            json!({"root": root, "op": "git_stage", "paths": ["rtl.sv"]}),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let pids = loop {
+            if let Ok(ids) = fs::read_to_string(root.join("pids"))
+                && ids.split_whitespace().count() == 2
+            {
+                break ids;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{method} never launched {program}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        };
+        host.close_within_second();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        for pid in pids.split_whitespace() {
+            while is_pid_running(pid) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(!is_pid_running(pid), "{method} left process {pid} alive");
+        }
     }
 }

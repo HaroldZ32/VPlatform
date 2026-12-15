@@ -1,9 +1,10 @@
-use crate::sys_unix::terminate_process_groups;
+use crate::sys_unix::{child_exited, nonblocking_pipe, terminate_process_groups};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, ChildStdout, Command};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -47,6 +48,44 @@ impl ProcessGroups {
         });
         state.entries.insert(key, Arc::clone(&group));
         Ok(group)
+    }
+
+    pub(crate) fn output(&self, command: &mut Command, timeout: Duration) -> io::Result<Output> {
+        command
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let group = self.spawn(command, None)?;
+        let result = group.capture(timeout);
+        {
+            // Serialize cleanup with shutdown. Neither path may signal a reaped leader's PGID.
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.entries.remove(&group.key).is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "host is shutting down",
+                ));
+            }
+            group.terminate(if result.is_ok() {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(50)
+            });
+            group.retired.store(true, Ordering::Release);
+        }
+        group.reap_until(Instant::now() + Duration::from_millis(100));
+        let (stdout, stderr) = result?;
+        let status = group
+            .child
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .wait()?;
+        Ok(Output {
+            status,
+            stdout,
+            stderr,
+        })
     }
 
     pub(crate) fn spawn_managed_child(
@@ -98,6 +137,73 @@ pub(crate) struct Group {
 }
 
 impl Group {
+    fn capture(&self, timeout: Duration) -> io::Result<(Vec<u8>, Vec<u8>)> {
+        let deadline = Instant::now() + timeout;
+        let (mut out, mut err) = {
+            let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                child
+                    .stdout
+                    .take()
+                    .ok_or_else(|| io::Error::other("missing stdout"))?,
+                child
+                    .stderr
+                    .take()
+                    .ok_or_else(|| io::Error::other("missing stderr"))?,
+            )
+        };
+        nonblocking_pipe(&out)?;
+        nonblocking_pipe(&err)?;
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let mut buf = [0; 32768];
+        // Alternate pipes and check cancellation even if a hook continuously emits data
+        // or a descendant keeps one of the descriptors open after the leader exits.
+        loop {
+            if self.is_retired() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "host is shutting down",
+                ));
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("command timed out after {timeout:?}"),
+                ));
+            }
+            // Observe exit *before* draining to keep the final writes made just before exit.
+            let exited = child_exited(self.pid)?;
+            let mut progress = false;
+            for (pipe, bytes) in [
+                (&mut out as &mut dyn Read, &mut stdout),
+                (&mut err, &mut stderr),
+            ] {
+                match pipe.read(&mut buf) {
+                    Ok(0) => {}
+                    Ok(n) => {
+                        bytes.extend_from_slice(&buf[..n]);
+                        progress = true;
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                        ) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            if stdout.len() + stderr.len() > vp_protocol::MAX_JSONRPC_FRAME_BYTES {
+                return Err(io::Error::other("command output exceeds RPC frame limit"));
+            }
+            if !progress {
+                if exited {
+                    return Ok((stdout, stderr));
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+
     pub(crate) fn is_retired(&self) -> bool {
         self.retired.load(Ordering::Acquire)
     }
@@ -183,5 +289,39 @@ impl ManagedChild for ManagedWaveChild {
         if let Err(error) = child.wait() {
             eprintln!("could not reap waveform backend process: {error}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_timeout_allows_next_command_and_drains_both_pipes() {
+        let groups = ProcessGroups::default();
+        let start = Instant::now();
+        let error = groups
+            .output(
+                Command::new("sh").args(["-c", "trap '' TERM; sleep 30 & wait"]),
+                Duration::from_millis(100),
+            )
+            .expect_err("stalled command");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        let output = groups
+            .output(
+                Command::new("sh").args([
+                    "-c",
+                    "head -c 131072 /dev/zero >&2; head -c 131072 /dev/zero; printf done; exit 7",
+                ]),
+                Duration::from_secs(5),
+            )
+            .expect("capture large outputs");
+        assert_eq!(output.status.code(), Some(7));
+        assert_eq!(output.stdout.len(), 131076);
+        assert!(output.stdout.ends_with(b"done"));
+        assert_eq!(output.stderr.len(), 131072);
+        assert!(groups.state.lock().expect("registry").entries.is_empty());
     }
 }
