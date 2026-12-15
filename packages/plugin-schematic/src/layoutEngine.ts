@@ -75,6 +75,7 @@ export interface SchematicLayoutOptions {
 }
 
 export interface SchematicLayoutResult {
+  readonly moduleName?: string;
   readonly providerId: string;
   readonly revision: number;
   readonly diagnosticId?: string;
@@ -132,10 +133,11 @@ function estimateNodeSize(
 
   const width = Math.max(
     kindMinWidth[node.kind] ?? 120,
+    node.detail ? Math.min(300, Math.max(node.label.length, node.detail.length) * 8.5 + 20) : 0,
     Math.min(300, Math.max(labelChars * 7.5 + 32, (maxInName + maxOutName) * 6.8 + 44)),
   );
 
-  const baseHeight = node.kind === 'net_tie' || node.kind === 'port_feedthrough' ? 38 : 54;
+  const baseHeight = !node.detail && (node.kind === 'net_tie' || node.kind === 'port_feedthrough') ? 38 : 54;
   const portsHeight = portRows > 0 ? HEADER_HEIGHT + portRows * PORT_ROW_HEIGHT + 10 : baseHeight;
   const height = Math.max(baseHeight, portsHeight) + (hasDomainBadge ? BADGE_FOOTER_HEIGHT : 0);
   return { width: Math.round(width), height: Math.round(height) };
@@ -544,6 +546,7 @@ function resolvePinPoint(
   side: 'left' | 'right',
   fallbackIndex: number,
   fallbackTotal: number,
+  signal?: string,
 ): Point2D {
   if (portId && node.ports.length > 0) {
     const exact = node.ports.find((p) => p.id === portId || p.name === portId);
@@ -559,6 +562,16 @@ function resolvePinPoint(
     }
   }
   const x = side === 'left' ? node.x : node.x + node.width;
+  // The implicit DFF clock connects to the chevron, with data pins above it.
+  if (side === 'left' && node.node.kind === 'seq_flop' && !node.ports.length) {
+    const offset = signal && node.clockDomain === signal
+      ? node.height - 9
+      : Math.round((fallbackIndex + 1) * (node.height - 18) / (fallbackTotal + 1));
+    return { x, y: node.y + offset };
+  }
+  if (node.node.kind === 'port_feedthrough') {
+    return { x, y: Math.round(node.y + node.height / 2) };
+  }
   const top = node.y + HEADER_HEIGHT + 4;
   const bottom = node.y + node.height - 6;
   const span = Math.max(8, bottom - top);
@@ -767,13 +780,8 @@ export function computeSchematicLayout(
       srcIdx,
       outTotals.get(e.fromNodeId) ?? 1,
     );
-    const dstPin = resolvePinPoint(
-      dstNode,
-      e.toPortId,
-      'left',
-      dstIdx,
-      inTotals.get(e.toNodeId) ?? 1,
-    );
+    const dstCount = inTotals.get(e.toNodeId) ?? 1;
+    const dstPin = resolvePinPoint(dstNode, e.toPortId, 'left', dstIdx, dstCount, e.edge.signal);
 
     const isForward = dstPin.x >= srcPin.x + 20 && e.fromNodeId !== e.toNodeId;
     let points: Point2D[];
@@ -807,7 +815,7 @@ export function computeSchematicLayout(
         // Layer-skipping or obstructed forward edge: allocate a dedicated orthogonal bypass lane
         // above or below all intermediate nodes spanning `(srcPin.x, dstPin.x)`.
         const laneIdx = bypassLaneCounter++;
-        const stub = Math.min(20, Math.max(10, Math.round(layerGap * 0.25)));
+        const stub = Math.min(layerGap * 0.45, 8 + (laneIdx % 4) * 4);
         const exitX = Math.round(srcPin.x + stub);
         const entryX = Math.round(dstPin.x - stub);
         const spanningNodes = layoutNodes.filter(
@@ -921,6 +929,7 @@ export function computeSchematicLayout(
 
   return {
     providerId: graph.providerId,
+    moduleName: graph.moduleName,
     revision: graph.revision,
     diagnosticId: graph.diagnostic_id,
     ruleId: graph.rule_id,

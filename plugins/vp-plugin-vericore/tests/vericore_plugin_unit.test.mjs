@@ -1538,3 +1538,242 @@ test('failed startup does not repeat a long build until an explicit retry', asyn
     assert.equal(provider.getProgress(), undefined);
   } finally { await fiber.dispose(); await env.root.fiber.dispose(); }
 });
+
+test('signal navigation follows only verified wires and tree mode preserves hierarchy, logic and feedback', async t => {
+  const file = '/proj/soc/rtl/alu.sv';
+  const lines = ['assign t = x;', 'child u(.a(t), .b(~en), .y(q));', 'assign w = a;', 'assign y = w & b;',
+    'assign z = q;', 'assign p = ~x;', 's <= x;', 'assign j = k;', 'assign k = j;', 'if (enable) c = x;'];
+  const buffers = new Map([[file, lines.join('\n')]]);
+  const edges = [];
+  function connect(src, dst, line, expr, kind = 'CombAssign', label = 'top.assign@1') {
+    const start_col = lines[line - 1].indexOf(expr) + 1;
+    assert.ok(start_col > 0);
+    const span = { file, start_line: line, start_col, end_line: line, end_col: start_col + expr.length };
+    const [from_net, from_hier] = src.split('.').reverse();
+    const [to_net, to_hier] = dst.split('.').reverse();
+    edges.push({
+      from_hier: from_hier ? 'top.' + from_hier : 'top', from_net, from_msb: 0, from_lsb: 0,
+      to_hier: to_hier ? 'top.' + to_hier : 'top', to_net, to_msb: 0, to_lsb: 0,
+      kind, label, span,
+    });
+  }
+  connect('x', 't', 1, 't = x');
+  connect('t', 'u.a', 2, 't', 'PortBindIn');
+  connect('en', 'u.b', 2, '~en', 'PortBindIn');
+  connect('u.y', 'q', 2, 'q', 'PortBindOut');
+  connect('u.a', 'u.w', 3, 'w = a');
+  connect('u.w', 'u.y', 4, 'y = w & b');
+  connect('u.b', 'u.y', 4, 'y = w & b');
+  connect('q', 'z', 5, 'z = q');
+  const visited = [];
+  const env = buildMinimalKernel({
+    editorBuffers: buffers,
+    extraExtensions: ['vericore/hierarchy/resolveSymbol'],
+    hierarchyRequests: {
+      'vericore/hierarchy/resolveSymbol': ({ hier_path }) => {
+        visited.push(hier_path);
+        return {
+          drivers: edges.filter(e => e.to_hier + '.' + e.to_net === hier_path),
+          loads: edges.filter(e => e.from_hier + '.' + e.from_net === hier_path),
+        };
+      },
+    },
+  });
+  t.after(() => env.root.fiber.dispose());
+  await env.init();
+  await env.root.use(VeriCorePlugin);
+  const provider = env.hierProviders.values().next().value;
+  const trace = (signal, direction, mode = 'navigate') =>
+    provider.traceSignal({ moduleName: 'top', instancePath: 'top', signal, direction, mode });
+  const drivers = await trace('z', 'drivers');
+  assert.deepEqual(visited, ['top.z', 'top.q', 'top.u.y']);
+  assert.deepEqual(drivers.edges.map(e => e.span.start_line), [4, 4]);
+  const loads = await trace('x', 'loads');
+  assert.deepEqual(loads.edges.map(e => e.span.start_line), [4]);
+  assert.equal((await trace('en', 'loads')).edges[0].span.start_line, 2, 'inverted input is logic');
+  assert.equal((await trace('t', 'drivers')).edges[0].span.start_line, 1, 'port boundary retains a location');
+  const { graph } = await trace('z', 'drivers', 'tree');
+  assert.equal(graph.nodes.length, 9);
+  assert.equal(graph.edges.length, 8);
+  assert.equal(graph.nodes.find(n => n.id === 'top.z').highlight, 'root_cause');
+  assert.equal(graph.nodes.find(n => n.id === 'top.u.y').detail, 'y = w & b');
+  assert.equal(graph.nodes.find(n => n.id === 'top.u.a').kind, 'port_feedthrough');
+  assert.equal(graph.nodes.find(n => n.id === 'top.u.b').kind, 'comb_op');
+  assert.equal((await trace('x', 'loads', 'tree')).graph.edges.length, 6);
+  connect('x', 'p', 6, 'p = ~x');
+  connect('x', 's', 7, 's <= x', 'SeqAssign');
+  connect('x', 'c', 10, 'c = x', 'CombAssign', 'top.always_comb@1');
+  assert.deepEqual((await trace('x', 'loads')).edges.map(e => e.span.start_line).sort((a, b) => a - b), [4, 6, 7, 10]);
+  connect('j', 'k', 9, 'k = j');
+  connect('k', 'j', 8, 'j = k');
+  visited.length = 0;
+  assert.equal((await trace('j', 'drivers')).truncated, true);
+  assert.deepEqual(visited, ['top.j', 'top.k']);
+  const cycle = await trace('j', 'loads', 'tree');
+  assert.equal(cycle.graph.nodes.length, 2);
+  assert.equal(cycle.graph.edges.length, 2);
+  assert.equal(cycle.truncated, false);
+  lines.push('wire alias = p;', 'assign out = (alias);');
+  buffers.set(file, lines.join('\n'));
+  connect('p', 'alias', 11, 'p');
+  connect('alias', 'out', 12, 'out = (alias)');
+  assert.deepEqual((await trace('out', 'drivers')).edges.map(e => e.span.start_line), [6]);
+  for (let i = 0; i < 160; i++) connect('x', 'sink' + i, 7, 's <= x', 'SeqAssign');
+  const large = await trace('x', 'loads', 'tree');
+  assert.equal(large.truncated, true);
+  assert.match(large.graph.title, /partial/);
+  assert.equal(large.graph.nodes.length, 150);
+  const ids = new Set(large.graph.nodes.map(node => node.id));
+  assert.ok(large.graph.edges.every(edge => ids.has(edge.from) && ids.has(edge.to)));
+});
+
+test('module schematics stop at instance pins and resolve leaf logic in the requested replica', async t => {
+  const file = '/proj/soc/rtl/alu.sv';
+  const text = 'always_ff @(posedge clk) q <= d;';
+  const span = { file, start_line: 1, end_line: 1, start_col: 26, end_col: 32 };
+  const edge = (from_hier, from_net, to_hier, to_net, kind) => ({
+    from_hier, from_net, to_hier, to_net, kind, from_msb: 7, from_lsb: 0, to_msb: 7, to_lsb: 0,
+  });
+  const deps = ['a', 'b'].flatMap(name => {
+    const path = 'soc_top.' + name;
+    return [
+      edge('soc_top', 'x', path, 'd', 'PortBindIn'),
+      edge(path, 'q', 'soc_top', 'out_' + name, 'PortBindOut'),
+      { ...edge(path, 'd', path, 'q', 'SeqAssign'), span },
+    ];
+  });
+  const port = (name, direction, width = 8) => ({ name, direction, width });
+  const env = buildMinimalKernel({
+    editorBuffers: new Map([[file, text]]),
+    extraExtensions: ['vericore/hierarchy/getIlmSummary', 'vericore/hierarchy/resolveSymbol'],
+    hierarchyRequests: {
+      'vericore/hierarchy/getTree': () => ({ modules: [
+        { module: 'soc_top', file, children: ['reg8'] }, { module: 'reg8', file },
+      ] }),
+      'textDocument/documentSymbol': () => [
+        { kind: 2, name: 'soc_top' }, { kind: 19, name: 'a', detail: 'reg8 (0-bit)' },
+        { kind: 19, name: 'b', detail: 'reg8 (0-bit)' }, { kind: 2, name: 'reg8' },
+      ],
+      'vericore/hierarchy/getIlmSummary': ({ module }) => module === 'soc_top'
+        ? { ports: [port('x', 'Input'), port('out_a', 'Output'), port('out_b', 'Output')] }
+        : { ports: [port('clk', 'Input', 1), port('d', 'Input'), port('q', 'Output')],
+            clock_reset_roles: [{ port_name: 'clk', role: 'Clock' }] },
+      'vericore/hierarchy/resolveSymbol': ({ hier_path }) => ({
+        drivers: deps.filter(e => e.to_hier + '.' + e.to_net === hier_path),
+        loads: deps.filter(e => e.from_hier + '.' + e.from_net === hier_path),
+      }),
+    },
+  });
+  t.after(() => env.root.fiber.dispose());
+  await env.init();
+  await env.root.use(VeriCorePlugin);
+  const provider = env.root.schematic.listDataProviders()[0];
+  const top = await provider.getModuleBlockGraph('soc_top');
+  assert.equal(top.nodes.filter(n => n.moduleName === 'reg8').length, 2);
+  assert.equal(top.edges.length, 4);
+  assert.ok(top.edges.some(e => e.from === 'soc_top.x' && e.to === 'soc_top.b:d' && e.width === 8));
+  assert.ok(top.edges.some(e => e.from === 'soc_top.a:q' && e.to === 'soc_top.out_a'));
+  assert.equal((await provider.getModuleBlockGraph('reg8')).instancePath, 'soc_top.a');
+  const leaf = await provider.getModuleBlockGraph('reg8', 'soc_top.b');
+  assert.equal(leaf.nodes.length, 4);
+  assert.ok(leaf.nodes.every(n => n.hier_path.startsWith('soc_top.b.')));
+  const flop = leaf.nodes.find(n => n.kind === 'seq_flop');
+  assert.equal(flop.detail, 'DFF · q <= d');
+  assert.equal(flop.span.file, file);
+  assert.ok(leaf.edges.some(e => e.from === 'soc_top.b.clk' && e.to === flop.id));
+  assert.ok(leaf.edges.some(e => e.from === flop.id && e.to === 'soc_top.b.q'));
+  assert.ok(!env.daemonCalls.some(c => c.method === 'vericore/analysis/getConeOfInfluence'));
+});
+
+test('module interface summaries provide bounded feedthroughs without symbol resolution', async t => {
+  const env = buildMinimalKernel({
+    extraExtensions: ['vericore/hierarchy/getIlmSummary'],
+    hierarchyRequests: {
+      'vericore/hierarchy/getIlmSummary': () => ({
+        ports: Array.from({ length: 160 }, (_, i) => ({
+          name: 'p' + i, direction: i ? 'Output' : 'Input', width: 4,
+        })),
+        feedthroughs: [{ in_port: 'p0', out_port: 'p1', in_msb: 3, in_lsb: 0 }],
+      }),
+    },
+  });
+  t.after(() => env.root.fiber.dispose());
+  await env.init();
+  await env.root.use(VeriCorePlugin);
+  const graph = await env.root.schematic.openModuleBlock('soc_top');
+  // Grouping replaces the previous partial prefix of 150 ports. Account for
+  // all 160 ports inside the same budget and retain the original feedthrough.
+  assert.match(graph.title, /Grouped.*Interface/);
+  assert.ok(graph.nodes.length < 150);
+  assert.equal(graph.nodes.reduce((n, node) => n + (node.groupSize ?? 1), 0), 160);
+  assert.equal(graph.edges.length, 1);
+  assert.equal(graph.edges[0].width, 4);
+  assert.ok(graph.nodes.some(n => n.id === graph.edges[0].to && n.groupSize));
+  const end = await env.root.schematic.listDataProviders()[0].getModuleBlockGraph('soc_top', 'soc_top',
+    { expanded: [], focus: 'p159' });
+  assert.equal(end.moduleView.focus, 'soc_top.p159');
+  assert.ok(end.nodes.some(n => n.id === 'soc_top.p159' && n.detail === 'OUT'));
+});
+
+test('large module views expose late logic and instance pins within a bounded query budget', async t => {
+  const file = '/proj/soc/rtl/alu.sv';
+  const nets = Array.from({ length: 1024 }, (_, i) => 'sum_' + i);
+  const source = ['module soc_top;', ...nets.map(n => 'assign ' + n + ' = x + 1;'), 'endmodule'];
+  const link = (from_net, to_net) => ({
+    from_hier: 'soc_top', from_net, from_msb: 7, from_lsb: 0, to_hier: 'soc_top', to_net,
+    to_msb: 7, to_lsb: 0, kind: 'CombAssign', label: 'soc_top.assign@1',
+  });
+  const requests = [];
+  const env = buildMinimalKernel({
+    editorBuffers: new Map([[file, source.join('\n')]]),
+    extraExtensions: ['vericore/hierarchy/getIlmSummary', 'vericore/hierarchy/resolveSymbol'],
+    hierarchyRequests: {
+      'textDocument/documentSymbol': () => [
+        { kind: 2, name: 'soc_top', selectionRange: { start: { line: 0, character: 7 } } },
+        ...nets.map(name => ({ name, kind: 13, detail: 'wire (8-bit)' })),
+        ...nets.slice(0, 200).map((_, i) => ({ kind: 19, name: 'u' + i, detail: 'alu (0-bit)' })),
+      ],
+      'vericore/hierarchy/getIlmSummary': ({ module }) => ({
+        ports: [{ name: module === 'alu' ? 'a' : 'x', direction: 'Input', width: 8 }],
+      }),
+      'vericore/hierarchy/resolveSymbol': ({ hier_path }) => {
+        requests.push(hier_path);
+        if (hier_path === 'soc_top.x') return { loads: nets.map(n => link('x', n)) };
+        if (hier_path === 'soc_top.u193.a') return {
+          drivers: [{ ...link('sum_37', 'a'), kind: 'PortBindIn', to_hier: 'soc_top.u193' }],
+        };
+        const name = hier_path.split('.')[1];
+        return { drivers: name.startsWith('sum_') ? [link('x', name)] : [] };
+      },
+    },
+  });
+  t.after(() => env.root.fiber.dispose());
+  await env.init();
+  await env.root.use(VeriCorePlugin);
+  const provider = env.root.schematic.listDataProviders()[0];
+  const open = async (expanded, focus) => {
+    requests.length = 0;
+    const graph = await provider.getModuleBlockGraph('soc_top', 'soc_top', { expanded, focus });
+    assert.ok(requests.length <= 150);
+    assert.ok(graph.nodes.length <= 150 && graph.edges.length <= 1000);
+    assert.equal(graph.nodes.reduce((total, n) => total + (n.groupSize ?? 1), 0), 1225);
+    return graph;
+  };
+  const overview = await open([]);
+  const group = overview.nodes.find(n => n.label.includes('Arithmetic'));
+  assert.ok(group.groupSize > 100);
+  assert.ok(overview.edges.some(e => e.from === 'soc_top.x' && e.to === group.id && e.bundleSize === group.groupSize));
+  assert.match(overview.title, /Sampled links/);
+  const expanded = await open([group.id]);
+  assert.ok(expanded.nodes.some(n => n.parentGroup === group.id));
+  assert.ok(!expanded.nodes.some(n => n.id === group.id));
+  const found = await open([group.id], 'sum_1019');
+  assert.ok(requests.includes('soc_top.sum_1019'));
+  assert.equal(found.nodes.find(n => n.id === found.moduleView.focus).kind, 'comb_op');
+  assert.ok(found.edges.some(e => e.from === 'soc_top.x' && e.to === 'soc_top.sum_1019'));
+  const child = await open([], 'soc_top.u193');
+  assert.ok(child.nodes.some(n => n.id === 'soc_top.u193' && n.ports.some(p => p.id === 'a')));
+  assert.ok(child.edges.some(e => e.to === 'soc_top.u193:a' && child.nodes.some(n => n.id === e.from && n.groupSize)));
+  await assert.rejects(open([], 'absent'), /No signal or instance/);
+  assert.deepEqual((await open([])).nodes, overview.nodes);
+});

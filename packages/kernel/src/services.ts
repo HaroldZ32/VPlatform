@@ -34,6 +34,7 @@ import type {
   SchematicDataProvider,
   SchematicEdge,
   SchematicGraphChangeMode,
+  ModuleView,
   SchematicNode,
   SchematicService,
   SettingsPage,
@@ -1094,6 +1095,10 @@ function mergeConeSubgraphSnapshots(
 
   return {
     providerId: incoming.providerId || base.providerId,
+    moduleView: base.moduleView ?? incoming.moduleView,
+    moduleName: base.moduleName ?? incoming.moduleName,
+    instancePath: base.instancePath ?? incoming.instancePath,
+    title: base.title ?? incoming.title,
     revision: Math.max(base.revision, incoming.revision),
     diagnostic_id: base.diagnostic_id ?? incoming.diagnostic_id,
     rule_id: base.rule_id ?? incoming.rule_id,
@@ -1186,21 +1191,23 @@ export class SchematicKernelService extends Service implements SchematicService 
     return this.activeGraph;
   }
 
-  async openModuleBlock(moduleName: string): Promise<ConeSubgraph | undefined> {
+  async openModuleBlock(moduleName: string, instancePath?: string, view?: ModuleView): Promise<ConeSubgraph | undefined> {
     const p = this.resolveProvider(undefined, (prov) => Boolean(prov.getModuleBlockGraph));
     if (!p?.getModuleBlockGraph) return undefined;
     const gen = ++this.loadGen;
-    const graph = await p.getModuleBlockGraph(moduleName);
+    const graph = await p.getModuleBlockGraph(moduleName, instancePath, view);
     if (gen !== this.loadGen) return undefined;
     this.activeGraph = {
       ...graph,
+      moduleName,
+      instancePath: graph.instancePath ?? instancePath,
       nodes: [...graph.nodes],
       edges: [...graph.edges],
     };
     this.ctx[Context.root].emit('schematic/graphChanged', {
       graph: this.activeGraph,
       mode: 'replace',
-      reason: 'module-block',
+      reason: view ? 'module-view' : 'module-block',
     });
     return this.activeGraph;
   }

@@ -54,6 +54,10 @@ export interface SchematicCanvasCallbacks {
   readonly onExpandFanOut?: (node: LayoutNode) => void;
   readonly onToggleClkRstWires?: () => void;
   readonly onClear?: () => void;
+  readonly onExpandGroup?: (node: LayoutNode) => void;
+  readonly onCollapseGroup?: (node?: LayoutNode) => void;
+  readonly onOverview?: () => void;
+  readonly onFind?: (name: string) => void;
   readonly onContextMenu?: (
     pos: { readonly x: number; readonly y: number },
     hit: HitTestResult | undefined,
@@ -126,6 +130,7 @@ export class SchematicCanvasController {
   private readonly nodeIndex = new SpatialIndex2D<LayoutNode>(9);
   private readonly edgeIndex = new SpatialIndex2D<LayoutEdge>(9);
   private viewport: ViewportTransform = { panX: 0, panY: 0, scale: 1 };
+  private fitting = false;
   private width = 800;
   private height = 520;
   private dpr = 1;
@@ -175,6 +180,8 @@ export class SchematicCanvasController {
     if (width !== undefined) this.width = Math.max(100, width);
     if (height !== undefined) this.height = Math.max(80, height);
     if (dpr !== undefined) this.dpr = Math.max(1, dpr);
+    // Dockview can mount the canvas before the panel receives its final size.
+    if (this.fitting) this.fitToView(false);
     this.markDirty();
   }
 
@@ -186,6 +193,7 @@ export class SchematicCanvasController {
     this.width = nextW;
     this.height = nextH;
     this.dpr = nextDpr;
+    if (this.fitting) this.fitToView(false);
     this.markDirty();
   }
 
@@ -295,6 +303,7 @@ export class SchematicCanvasController {
 
   fitToView(triggerRepaint = true): void {
     if (!this.layout) return;
+    this.fitting = true;
     const b = this.layout.bounds;
     const bw = Math.max(1, b.maxX - b.minX);
     const bh = Math.max(1, b.maxY - b.minY);
@@ -313,8 +322,23 @@ export class SchematicCanvasController {
     if (triggerRepaint) this.markDirty();
   }
 
+  revealNode(id: string): void {
+    const node = this.layout?.nodes.find(n => n.id === id);
+    if (!node) return;
+    this.selectNode(id);
+    this.fitting = false;
+    const scale = Math.max(0.85, this.viewport.scale);
+    this.viewport = {
+      scale,
+      panX: Math.round(this.width / 2 - scale * (node.x + node.width / 2)),
+      panY: Math.round(this.height / 2 - scale * (node.y + node.height / 2)),
+    };
+    this.markDirty();
+  }
+
   panBy(dx: number, dy: number): void {
     if (dx === 0 && dy === 0) return;
+    this.fitting = false;
     const panX = this.viewport.panX + dx;
     const panY = this.viewport.panY + dy;
     this.viewport = {
@@ -328,6 +352,7 @@ export class SchematicCanvasController {
   zoomAt(factor: number, screenX = this.width * 0.5, screenY = this.height * 0.5): void {
     const nextScale = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, this.viewport.scale * factor));
     if (nextScale === this.viewport.scale) return;
+    this.fitting = false;
     const worldX = (screenX - this.viewport.panX) / this.viewport.scale;
     const worldY = (screenY - this.viewport.panY) / this.viewport.scale;
     const panX = screenX - worldX * nextScale;
@@ -432,7 +457,9 @@ export class SchematicCanvasController {
       ctx.fillStyle = p.textMuted;
       ctx.font = '13px monospace';
       ctx.fillText(
-        'No schematic cone loaded. Click "Inspect Cone" in ChipInsight or open a module block.',
+        this.layout?.moduleName
+          ? `No indexed ports or instances for ${this.layout.moduleName}.`
+          : 'No schematic cone loaded. Click "Inspect Cone" in ChipInsight or open a module block.',
         24,
         42,
       );
@@ -501,10 +528,14 @@ export class SchematicCanvasController {
       }
 
       // Signal & wide-bus label + live waveform value pill.
-      const sigLabel = isBus ? `${e.edge.signal}[${e.edge.width}]` : e.edge.signal;
+      const sigLabel = e.edge.bundleSize ? '×' + e.edge.bundleSize : isBus ? `${e.edge.signal}[${e.edge.width}]` : e.edge.signal;
       ctx.font = '10px monospace';
       ctx.fillStyle = e.isLoopEdge ? p.edgeLoop : p.textMuted;
-      ctx.fillText(sigLabel, Math.round(e.labelPoint.x), Math.round(e.labelPoint.y));
+      // In module views each net already has a labelled terminal. Repeating
+      // its name on every fan-out obscures adjacent bus connections.
+      if (!this.layout?.moduleName || isSelected || e.edge.bundleSize) {
+        ctx.fillText(sigLabel, Math.round(e.labelPoint.x), Math.round(e.labelPoint.y));
+      }
 
       if (e.liveValue) {
         const badgeText = e.liveValue;
@@ -553,8 +584,25 @@ export class SchematicCanvasController {
 
       const rx = snap(n.x);
       const ry = snap(n.y);
-      ctx.fillRect(rx, ry, n.width, n.height);
-      ctx.strokeRect(rx, ry, n.width, n.height);
+      const terminal = this.layout?.moduleName && n.node.kind === 'port_feedthrough';
+      if (terminal) {
+        const output = n.node.detail === 'OUT';
+        const left = output ? rx + 10 : rx;
+        const right = output ? rx + n.width : rx + n.width - 10;
+        ctx.beginPath();
+        ctx.moveTo(left, ry);
+        ctx.lineTo(right, ry);
+        ctx.lineTo(rx + n.width, ry + n.height / 2);
+        ctx.lineTo(right, ry + n.height);
+        ctx.lineTo(left, ry + n.height);
+        ctx.lineTo(rx, ry + n.height / 2);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+      } else {
+        ctx.fillRect(rx, ry, n.width, n.height);
+        ctx.strokeRect(rx, ry, n.width, n.height);
+      }
 
       // Kind-specific visual cues.
       ctx.setLineDash([]);
@@ -574,8 +622,19 @@ export class SchematicCanvasController {
 
       // Header label.
       ctx.fillStyle = p.text;
-      ctx.font = 'bold 11px monospace';
-      ctx.fillText(n.node.label, Math.round(n.x + 8), Math.round(n.y + 16));
+      if (n.node.detail && !n.ports.length) {
+        const limit = Math.floor((n.width - 16) / 8.5);
+        const label = n.node.label;
+        const detail = n.node.detail;
+        ctx.font = 'bold 14px monospace';
+        ctx.fillText(label.length > limit ? '…' + label.slice(1 - limit) : label, rx + 8, ry + 19);
+        ctx.font = '13px monospace';
+        ctx.fillStyle = p.textMuted;
+        ctx.fillText(detail.length > limit ? detail.slice(0, limit - 1) + '…' : detail, rx + 8, ry + 39);
+      } else {
+        ctx.font = 'bold 11px monospace';
+        ctx.fillText(n.node.label, Math.round(n.x + 8), Math.round(n.y + 16));
+      }
 
       // Fixed-order port pins.
       ctx.font = '10px monospace';
@@ -636,6 +695,7 @@ export class SchematicCanvasController {
 
 export interface MountedSchematicDom {
   readonly updateStatusBar: (text: string) => void;
+  readonly updateGroups: (grouped: boolean, expanded: boolean, selection?: LayoutNode) => void;
   readonly dispose: () => void;
 }
 
@@ -688,6 +748,28 @@ export function mountSchematicDom(
     mkBtn('Clk/Rst', 'Toggle global clock/reset wires', () => callbacks.onToggleClkRstWires?.()),
     mkBtn('Clear', 'Clear schematic canvas', () => callbacks.onClear?.()),
   );
+
+  const groupTools = document.createElement('div');
+  groupTools.className = 'vp-schematic-groups';
+  groupTools.hidden = true;
+  const expand = mkBtn('Expand', 'Expand the selected group (double-click)', () => {
+    const sel = controller.getSelectedNode();
+    if (sel?.node.groupSize) callbacks.onExpandGroup?.(sel);
+  });
+  const fold = mkBtn('Fold', 'Fold the enclosing group or last expanded group', () =>
+    callbacks.onCollapseGroup?.(controller.getSelectedNode()));
+  const overview = mkBtn('Overview', 'Collapse all groups and fit module', () => callbacks.onOverview?.());
+  const find = document.createElement('input');
+  find.className = 'vp-schematic-find';
+  find.placeholder = 'Signal or instance';
+  find.title = 'Reveal by name, including folded groups (Enter)';
+  const submit = () => { if (find.value.trim()) callbacks.onFind?.(find.value.trim()); };
+  find.addEventListener('keydown', ev => {
+    ev.stopPropagation();
+    if (ev.key === 'Enter') submit();
+  });
+  groupTools.append(expand, fold, overview, find, mkBtn('Find', find.title, submit));
+  toolbar.append(groupTools);
 
   const stage = document.createElement('div');
   stage.className = 'vp-schematic-stage';
@@ -785,7 +867,8 @@ export function mountSchematicDom(
     const pos = getLocalCoords(ev);
     const hit = controller.hitTestScreen(pos.x, pos.y);
     if (hit?.kind === 'node' && hit.node) {
-      callbacks.onActivateNode?.(hit.node, true);
+      if (hit.node.node.groupSize) callbacks.onExpandGroup?.(hit.node);
+      else callbacks.onActivateNode?.(hit.node, true);
     }
   };
 
@@ -811,6 +894,12 @@ export function mountSchematicDom(
   }
 
   return {
+    updateGroups: (grouped, expanded, selection) => {
+      groupTools.hidden = !grouped;
+      expand.disabled = !selection?.node.groupSize;
+      fold.disabled = !expanded;
+      overview.disabled = !expanded;
+    },
     updateStatusBar: (text: string) => {
       statusBar.textContent = text;
     },
