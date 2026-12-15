@@ -1182,3 +1182,26 @@ test('jump history follows actual target ranges and failed opens do not consume 
   assert.equal(editor.getDocumentState('/proj/b.sv').activeRange.start.character, 7);
   await env.root.fiber.dispose();
 });
+
+test('split views share dirty documents and publish actual focus changes, including revisited files', async () => {
+  const env = createMockKernelForEditor(new Map([['/a.sv', 'a'], ['/b.sv', 'b']]));
+  await env.init();
+  const { root } = env;
+  await root.use(VEditEditorService, { openPanelOnStart: false });
+  const changes = [];
+  root.on('editor/activeDocumentChanged', doc => changes.push(doc?.path));
+  const editor = root.editor;
+  await editor.openFile('/a.sv');
+  await editor.openFile('/b.sv');
+  await editor.openFile('/a.sv');
+  await root.command.executeCommand('editor.splitRight');
+  editor.updateBuffer('/a.sv', 'dirty');
+  await root.command.executeCommand('editor.close');
+  assert.equal(editor.getOpenDocuments().length, 2);
+  assert.equal(editor.getActiveDocument().isDirty, true);
+  assert.equal(editor.getDocumentText('/a.sv'), 'dirty');
+  editor.closeDocument('/a.sv');
+  editor.closeDocument('/b.sv');
+  assert.deepEqual(changes, ['/a.sv', '/b.sv', '/a.sv', '/b.sv', undefined]);
+  await root.fiber.dispose();
+});

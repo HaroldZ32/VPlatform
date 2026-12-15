@@ -950,7 +950,7 @@ export function renderFilesPanel(
 
   s.model = model;
   const dirName = model.rootDir ? (model.rootDir.split('/').filter(Boolean).pop() ?? model.rootDir) : '';
-  const summary = callbacks.readOnly ? 'loading project…' : `${model.filelistCount} in .f`;
+  const summary = callbacks.readOnly ? 'loading project…' : `${model.filelistCount} in project`;
   s.titleEl.textContent = model.rootDir
     ? `${dirName} (${summary})`
     : 'No workspace open';

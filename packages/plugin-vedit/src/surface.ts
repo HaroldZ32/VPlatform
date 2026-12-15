@@ -10,7 +10,7 @@ const range = (r: LspDiagnosticItem['range']) => new m.Range(
   r.start.line + 1, r.start.character + 1, r.end.line + 1, r.end.character + 1);
 
 export function createSurface(ctx: Context, container: HTMLElement, callbacks: EditorPanelCallbacks,
-  cursorChanged: () => void) {
+  cursorChanged: () => void, models: Map<string, m.editor.ITextModel>) {
   const host = container.querySelector<HTMLElement>('.vp-vedit-body')!;
   host.replaceChildren();
   host.classList.add('vp-monaco');
@@ -24,7 +24,6 @@ export function createSurface(ctx: Context, container: HTMLElement, callbacks: E
     multiCursorModifier: 'alt', renderValidationDecorations: 'on', inlineSuggest: { enabled: true },
   });
   host.append(area, status);
-  const models = new Map<string, m.editor.ITextModel>();
   const views = new Map<string, m.editor.ICodeEditorViewState>();
   let uri = '';
   let applying = false;
@@ -165,7 +164,6 @@ export function createSurface(ctx: Context, container: HTMLElement, callbacks: E
     'f12': () => callbacks.onGotoDefinition?.(position()), 'Shift+f12': () => callbacks.onFindReferences?.(position()),
     'f8': () => callbacks.onNavigateDiagnostic?.(true), 'Shift+f8': () => callbacks.onNavigateDiagnostic?.(false),
     'Alt+arrowleft': () => command('editor.back'), 'Alt+arrowright': () => command('editor.forward'),
-    'Alt+\\': () => { void trigger(); },
     'Alt+Shift+d': () => command('editor.drivers'), 'Alt+Shift+l': () => command('editor.loads'),
   };
   host.addEventListener('keydown', event => {
@@ -182,19 +180,22 @@ export function createSurface(ctx: Context, container: HTMLElement, callbacks: E
       callbacks.onGotoDefinition?.({ line: e.target.position.lineNumber - 1, character: e.target.position.column - 1 });
     }
   });
-  editor.onContextMenu(e => {
-    const pos = e.target.position ?? editor.getPosition();
+  // Capture the native event before Monaco or the shell suppresses the browser menu.
+  const contextMenu = (event: MouseEvent) => {
+    const pos = editor.getTargetAtClientPoint(event.clientX, event.clientY)?.position ?? editor.getPosition();
     const model = editor.getModel();
     if (!pos || !model) return;
-    e.event.preventDefault();
-    e.event.stopPropagation();
+    event.preventDefault();
+    event.stopPropagation();
+    editor.focus();
     if (!editor.getSelection()?.containsPosition(pos)) editor.setPosition(pos);
     const selectedText = model.getValueInRange(editor.getSelection()!);
-    callbacks.onEditorContextMenu?.({ x: e.event.posx, y: e.event.posy }, {
+    callbacks.onEditorContextMenu?.({ x: event.clientX, y: event.clientY }, {
       line: pos.lineNumber - 1, character: pos.column - 1, selectedText,
       wordAtCursor: selectedText || model.getWordAtPosition(pos)?.word || '', hasSelection: !!selectedText,
     });
-  });
+  };
+  area.addEventListener('contextmenu', contextMenu, true);
   let completion: { model: m.editor.ITextModel; pos: m.Position; text: string } | undefined;
   const inline = m.languages.registerInlineCompletionsProvider('*', {
     provideInlineCompletions(model, pos) {
@@ -227,7 +228,7 @@ export function createSurface(ctx: Context, container: HTMLElement, callbacks: E
   const suggestions = m.languages.registerCompletionItemProvider('*', {
     triggerCharacters: ['.', ':'],
     async provideCompletionItems(model, pos, _context, token) {
-      if (model !== editor.getModel() || !ctx.lsp.getActiveServer(model.getLanguageId())) return;
+      if (!active?.focused || model !== editor.getModel() || !ctx.lsp.getActiveServer(model.getLanguageId())) return;
       const response = await ctx.command.executeCommand<Completion[] | { items: Completion[] }>('editor.completion',
         { line: pos.lineNumber - 1, character: pos.column - 1 }).catch(() => undefined);
       const items = Array.isArray(response) ? response : response?.items;
@@ -243,7 +244,7 @@ export function createSurface(ctx: Context, container: HTMLElement, callbacks: E
   });
   const hover = m.languages.registerHoverProvider('*', {
     async provideHover(model, pos, token) {
-      if (model !== editor.getModel() || !ctx.lsp.getActiveServer(model.getLanguageId())) return;
+      if (!active?.focused || model !== editor.getModel() || !ctx.lsp.getActiveServer(model.getLanguageId())) return;
       const response = await ctx.command.executeCommand<{ contents?: unknown }>('editor.hover',
         { line: pos.lineNumber - 1, character: pos.column - 1 }).catch(() => undefined);
       if (token.isCancellationRequested || !response?.contents) return;
@@ -260,7 +261,7 @@ export function createSurface(ctx: Context, container: HTMLElement, callbacks: E
     if (!applying) cursorChanged();
   });
   editor.onDidChangeModelContent(() => {
-    if (applying) return;
+    if (applying || active?.focused === false) return;
     cancel();
     jumps.clear();
     callbacks.onEditDoc(uri, editor.getValue());
@@ -278,10 +279,8 @@ export function createSurface(ctx: Context, container: HTMLElement, callbacks: E
     try {
       uri = doc?.uri ?? '';
       if (!doc) editor.setModel(null);
-      for (const [key, model] of models) {
-        if (!panel.openDocs.some(d => d.uri === key)) {
-          model.dispose(); models.delete(key); views.delete(key);
-        }
+      for (const key of views.keys()) {
+        if (!panel.openDocs.some(d => d.uri === key)) views.delete(key);
       }
       if (!doc) return;
       let model = models.get(uri);
@@ -299,7 +298,7 @@ export function createSurface(ctx: Context, container: HTMLElement, callbacks: E
       if (switched) {
         editor.setModel(model);
         if (views.has(uri)) editor.restoreViewState(views.get(uri)!);
-        editor.focus();
+        if (panel.focused) editor.focus();
       }
       if (model.getValue() !== panel.activeText) {
         model.pushStackElement();
@@ -330,7 +329,7 @@ export function createSurface(ctx: Context, container: HTMLElement, callbacks: E
       extra.set(panel.decorations.map(d => ({ range: range(d.range), options: {
         className: d.className, hoverMessage: d.hoverMessage ? { value: d.hoverMessage } : undefined,
       } })));
-      if (doc.activeRange && doc.activeRange !== lastRange) reveal(doc.activeRange, panel.highlight);
+      if (panel.focused && doc.activeRange && doc.activeRange !== lastRange) reveal(doc.activeRange, panel.highlight);
       encoding.options[0]!.text = (panel.encoding ?? 'utf-8').toUpperCase();
       updateStatus();
     } finally { applying = false; }
@@ -339,7 +338,7 @@ export function createSurface(ctx: Context, container: HTMLElement, callbacks: E
     insert(text: string) { editor.focus(); editor.trigger('vedit', 'type', { text }); },
     dispose() {
       off(); suggestions.dispose(); hover.dispose(); inline.dispose(); editor.dispose();
-      for (const model of models.values()) model.dispose();
+      area.removeEventListener('contextmenu', contextMenu, true);
     },
   };
 }

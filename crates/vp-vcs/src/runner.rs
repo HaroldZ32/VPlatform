@@ -98,12 +98,16 @@ fn read_only_table(program: &str) -> Option<&'static [&'static str]> {
     match program {
         "git" => Some(GIT_READ_ONLY),
         "svn" => Some(SVN_READ_ONLY),
+        "svnversion" => Some(&["."]),
         _ => None,
     }
 }
 
 #[must_use]
 pub fn is_read_allowed(program: &str, args: &[String]) -> bool {
+    if program == "svnversion" {
+        return args == ["-n", "."];
+    }
     let Some(table) = read_only_table(program) else {
         return false;
     };

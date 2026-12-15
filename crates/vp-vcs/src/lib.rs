@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod runner;
+pub mod svn;
 pub mod svn_compare;
 pub mod write;
 
@@ -82,6 +83,8 @@ pub struct Change {
     pub untracked: bool,
     #[serde(default)]
     pub out_of_date: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changelist: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,6 +143,8 @@ pub struct CommitDetailResult {
     pub time: i64,
     pub message: String,
     pub changed_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub copy_sources: std::collections::BTreeMap<String, (String, String)>,
     pub patch: String,
     pub note: Option<String>,
 }
@@ -287,18 +292,55 @@ pub fn status_with_remote<R: CommandRunner>(
             }
         }
         Backend::Svn => {
-            let mut args = vec!["status".to_string(), "--non-interactive".to_string()];
+            let mut args = vec![
+                "status".to_string(),
+                "--non-interactive".to_string(),
+                "--xml".into(),
+                "--ignore-externals".into(),
+            ];
             if check_remote {
                 args.push("-u".to_string());
             }
             match command_runner.run("svn", &working_tree, &args) {
-                Ok(out) if out.success => RepoStatus {
-                    backend,
-                    working_tree: Some(working_tree),
-                    branch: None,
-                    changes: parse_svn_status(&out.stdout),
-                    note: None,
-                },
+                Ok(out) if out.success => {
+                    let mut changes = if out.stdout.trim_start().starts_with('<') {
+                        match svn::status_xml(&out.stdout) {
+                            Ok(changes) => changes,
+                            Err(note) => {
+                                return RepoStatus {
+                                    backend,
+                                    working_tree: Some(working_tree),
+                                    branch: None,
+                                    changes: vec![],
+                                    note: Some(note),
+                                };
+                            }
+                        }
+                    } else {
+                        parse_svn_status(&out.stdout)
+                    };
+                    // SVN reports directory properties and scheduled directories alongside files.
+                    let parents: std::collections::HashSet<_> = changes
+                        .iter()
+                        .flat_map(|c| Path::new(&c.path).ancestors().skip(1).map(Path::to_owned))
+                        .collect();
+                    changes.retain(|c| {
+                        let path = Path::new(&c.path);
+                        path != Path::new(".")
+                            && !parents.contains(path)
+                            && !working_tree
+                                .join(path)
+                                .symlink_metadata()
+                                .is_ok_and(|m| m.is_dir())
+                    });
+                    RepoStatus {
+                        backend,
+                        working_tree: Some(working_tree),
+                        branch: None,
+                        changes,
+                        note: None,
+                    }
+                }
                 Ok(out) => RepoStatus {
                     backend,
                     working_tree: Some(working_tree),
@@ -592,6 +634,67 @@ pub fn info_with<R: CommandRunner>(root: &Path, command_runner: &R) -> RepoInfo 
     }
 }
 
+/// Local metadata only. Run svnversion once per project refresh, never per file.
+pub fn svn_local_info(
+    path: &Path,
+    file: bool,
+    runner: &impl CommandRunner,
+) -> Result<RepoInfo, String> {
+    let cwd = if file {
+        path.parent().ok_or("Missing file parent")?
+    } else {
+        path
+    };
+    let (Backend::Svn, Some(root)) = detect(cwd) else {
+        return Err("Not an SVN working copy".into());
+    };
+    let target = if file {
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or("Invalid file name")?;
+        format!("./{name}@")
+    } else {
+        ".".into()
+    };
+    let out = runner.run(
+        "svn",
+        cwd,
+        &[
+            "info".into(),
+            "--xml".into(),
+            "--non-interactive".into(),
+            "--".into(),
+            target,
+        ],
+    )?;
+    if !out.success {
+        return Err(first_line(&out.stderr, "No local SVN information"));
+    }
+    let mut info = parse_svn_info_xml(&out.stdout)?;
+    info.working_tree = Some(root);
+    Ok(info)
+}
+
+pub fn svn_range(path: &Path, runner: &impl CommandRunner) -> Option<String> {
+    if detect(path).0 != Backend::Svn {
+        return None;
+    }
+    let out = runner
+        .run("svnversion", path, &["-n".into(), ".".into()])
+        .ok()?;
+    if !out.success {
+        return None;
+    }
+    let raw = out.stdout.trim().trim_end_matches(['M', 'S', 'P']);
+    let number = |s: &str| s.parse::<u64>().ok();
+    if let Some((low, high)) = raw.split_once(':') {
+        Some(format!("r{}–r{}", number(low)?, number(high)?))
+    } else {
+        Some(format!("r{}", number(raw)?))
+    }
+}
+
 fn parse_svn_info_xml(xml: &str) -> Result<RepoInfo, String> {
     let doc =
         roxmltree::Document::parse(xml).map_err(|err| format!("invalid svn info XML: {err}"))?;
@@ -599,7 +702,10 @@ fn parse_svn_info_xml(xml: &str) -> Result<RepoInfo, String> {
         .descendants()
         .find(|n| n.has_tag_name("entry"))
         .ok_or_else(|| "invalid svn info XML: missing <entry>".to_string())?;
-    let revision = entry.attribute("revision").map(|r| format!("r{r}"));
+    let revision = entry
+        .attribute("revision")
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|r| format!("r{r}"));
     let url = entry
         .children()
         .find(|n| n.has_tag_name("url"))
@@ -836,10 +942,17 @@ pub fn log_page_with_opts<R: CommandRunner>(
                 "log".to_string(),
                 "--xml".to_string(),
                 "--non-interactive".to_string(),
+                "-r".to_string(),
+                "HEAD:1".to_string(),
                 format!("--limit={fetch_count}"),
             ];
             if let Some(p) = trimmed_path {
-                args.push(p.to_string());
+                args.push("--".into());
+                args.push(if p.contains('@') {
+                    format!("{p}@")
+                } else {
+                    p.to_string()
+                });
             }
             let page = command_runner
                 .run("svn", &working_tree, &args)
@@ -898,6 +1011,16 @@ pub fn commit_detail_with<R: CommandRunner>(
     revision: &str,
     command_runner: &R,
 ) -> CommitDetailResult {
+    commit_detail_options(root, revision, command_runner, true)
+}
+
+#[must_use]
+pub fn commit_detail_options<R: CommandRunner>(
+    root: &Path,
+    revision: &str,
+    command_runner: &R,
+    include_patch: bool,
+) -> CommitDetailResult {
     let (backend, found) = detect(root);
     let Some(working_tree) = found else {
         return CommitDetailResult {
@@ -908,6 +1031,7 @@ pub fn commit_detail_with<R: CommandRunner>(
             time: 0,
             message: String::new(),
             changed_paths: Vec::new(),
+            copy_sources: Default::default(),
             patch: String::new(),
             note: Some("not a Git or Subversion working tree".to_string()),
         };
@@ -923,6 +1047,7 @@ pub fn commit_detail_with<R: CommandRunner>(
                 time: 0,
                 message: String::new(),
                 changed_paths: Vec::new(),
+                copy_sources: Default::default(),
                 patch: String::new(),
                 note: Some(err),
             };
@@ -960,6 +1085,7 @@ pub fn commit_detail_with<R: CommandRunner>(
                         time,
                         message,
                         changed_paths: Vec::new(),
+                        copy_sources: Default::default(),
                         patch: patch_part.trim_start_matches('\n').to_string(),
                         note: None,
                     }
@@ -972,6 +1098,7 @@ pub fn commit_detail_with<R: CommandRunner>(
                     time: 0,
                     message: String::new(),
                     changed_paths: Vec::new(),
+                    copy_sources: Default::default(),
                     patch: String::new(),
                     note: Some(first_line(&out.stderr, "git show failed")),
                 },
@@ -983,6 +1110,7 @@ pub fn commit_detail_with<R: CommandRunner>(
                     time: 0,
                     message: String::new(),
                     changed_paths: Vec::new(),
+                    copy_sources: Default::default(),
                     patch: String::new(),
                     note: Some(err),
                 },
@@ -1001,6 +1129,7 @@ pub fn commit_detail_with<R: CommandRunner>(
             let mut time = 0i64;
             let mut message = String::new();
             let mut changed_paths = Vec::new();
+            let mut copy_sources = std::collections::BTreeMap::new();
             let mut note = None;
 
             match command_runner.run("svn", &working_tree, &log_args) {
@@ -1035,8 +1164,20 @@ pub fn commit_detail_with<R: CommandRunner>(
                         if let Some(paths_node) = entry.children().find(|n| n.has_tag_name("paths"))
                         {
                             for pnode in paths_node.children().filter(|n| n.has_tag_name("path")) {
+                                if pnode.attribute("kind") == Some("dir") {
+                                    continue;
+                                }
                                 let act = pnode.attribute("action").unwrap_or("M");
                                 if let Some(txt) = pnode.text() {
+                                    if let (Some(source), Some(rev)) = (
+                                        pnode.attribute("copyfrom-path"),
+                                        pnode.attribute("copyfrom-rev"),
+                                    ) {
+                                        copy_sources.insert(
+                                            txt.to_string(),
+                                            (source.to_string(), rev.to_string()),
+                                        );
+                                    }
                                     changed_paths.push(format!("{act} {txt}"));
                                 }
                             }
@@ -1054,19 +1195,23 @@ pub fn commit_detail_with<R: CommandRunner>(
                 "--non-interactive".to_string(),
                 "--internal-diff".to_string(),
             ];
-            let patch = match command_runner.run("svn", &working_tree, &diff_args) {
-                Ok(out) if out.success => out.stdout,
-                Ok(out) => {
-                    if note.is_none() {
-                        note = Some(first_line(&out.stderr, "svn diff -c failed"));
+            let patch = if !include_patch {
+                String::new()
+            } else {
+                match command_runner.run("svn", &working_tree, &diff_args) {
+                    Ok(out) if out.success => out.stdout,
+                    Ok(out) => {
+                        if note.is_none() {
+                            note = Some(first_line(&out.stderr, "svn diff -c failed"));
+                        }
+                        String::new()
                     }
-                    String::new()
-                }
-                Err(err) => {
-                    if note.is_none() {
-                        note = Some(err);
+                    Err(err) => {
+                        if note.is_none() {
+                            note = Some(err);
+                        }
+                        String::new()
                     }
-                    String::new()
                 }
             };
 
@@ -1078,6 +1223,7 @@ pub fn commit_detail_with<R: CommandRunner>(
                 time,
                 message,
                 changed_paths,
+                copy_sources,
                 patch,
                 note,
             }
@@ -1362,6 +1508,7 @@ pub fn parse_git_status_z(text: &str) -> (Option<String>, Vec<Change>) {
         let staged = x != ' ' && x != '?';
         let untracked = x == '?' && y == '?';
         changes.push(Change {
+            changelist: None,
             path: path.to_string(),
             kind: ChangeKind::from_git_pair(code),
             staged,
@@ -1397,6 +1544,7 @@ pub fn parse_git_status(text: &str) -> (Option<String>, Vec<Change>) {
         let staged = x != ' ' && x != '?';
         let untracked = x == '?' && y == '?';
         changes.push(Change {
+            changelist: None,
             path: decode_git_quoted_path(path),
             kind: ChangeKind::from_git_pair(code),
             staged,
@@ -1489,6 +1637,7 @@ pub fn parse_svn_status(text: &str) -> Vec<Change> {
             raw.push('*');
         }
         changes.push(Change {
+            changelist: None,
             path: rest.to_string(),
             kind,
             staged: false,
@@ -2079,6 +2228,30 @@ mod tests {
             let st_real = status(&wc);
             assert_eq!(st_real.backend, Backend::Svn);
             assert!(st_real.changes.is_empty());
+
+            std::fs::create_dir(wc.join("untracked-folder")).unwrap();
+            std::fs::write(wc.join("unrelated.sv"), "leave me").unwrap();
+            std::fs::write(wc.join("top.sv"), "module changed; endmodule").unwrap();
+            assert_eq!(status(&wc).changes.len(), 2);
+            add.paths = vec!["unrelated.sv".to_string()];
+            assert!(run_write_with(&add, &SystemWriteRunner).unwrap().success);
+            ci.paths = vec!["top.sv".to_string()];
+            ci.message = Some("single file only".into());
+            assert!(run_write_with(&ci, &SystemWriteRunner).unwrap().success);
+            let remaining = status(&wc).changes;
+            assert_eq!(remaining.len(), 1);
+            assert_eq!(remaining[0].path, "unrelated.sv");
+            let detail = commit_detail_options(&wc, "2", &SystemRunner, false);
+            assert_eq!(detail.changed_paths, ["M /top.sv"]);
+            assert!(detail.patch.is_empty());
+            std::fs::write(wc.join("top.sv"), "revert me").unwrap();
+            rev.paths = vec!["top.sv".into()];
+            rev.root = wc.clone();
+            assert!(run_write_with(&rev, &SystemWriteRunner).unwrap().success);
+            assert_eq!(
+                std::fs::read_to_string(wc.join("top.sv")).unwrap(),
+                "module changed; endmodule"
+            );
         }
     }
 

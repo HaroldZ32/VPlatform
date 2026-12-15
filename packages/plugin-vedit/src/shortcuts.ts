@@ -5,7 +5,7 @@ const labels = new Map([
   ['Alt+Shift+f', 'Format Document'], ['f12', 'Go to Definition'], ['Shift+f12', 'Find References'],
   ['f8', 'Next Problem'], ['Shift+f8', 'Previous Problem'],
   ['Alt+arrowleft', 'Go Back'], ['Alt+arrowright', 'Go Forward'],
-  ['Alt+\\', 'Inline Completion'], ['Alt+Shift+d', 'Trace Drivers'], ['Alt+Shift+l', 'Trace Loads'],
+  ['Alt+Shift+d', 'Trace Drivers'], ['Alt+Shift+l', 'Trace Loads'],
 ]);
 const reserved = new Set(['Ctrl+Shift+f', 'Ctrl+Shift+m', 'Ctrl+Shift+p', 'Ctrl+p', 'Ctrl+o',
   'Ctrl+Shift+o', 'Ctrl+Shift+i', 'Ctrl+Alt+c', 'Ctrl+z', 'Ctrl+y', 'Ctrl+c', 'Ctrl+v', 'Ctrl+x',

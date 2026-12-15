@@ -646,3 +646,40 @@ while True:
         }
     }
 }
+
+#[test]
+fn long_daemon_wait_does_not_block_ping_or_stop_and_deadlines_are_per_request() {
+    let temp = tempdir().unwrap();
+    let script = temp.path().join("slow.py");
+    fs::write(&script, NDJSON_SIDECAR).unwrap();
+    for mux in [false, true] {
+        let mut host = Host::new(mux);
+        host.start_daemon(&script, "test", "never");
+        let long = host.send(
+            "host/daemon.request",
+            json!({
+                "daemon_id":"test","method":"mock/readWorkspace","timeout_ms":0
+            }),
+        );
+        host.until(|v| v["params"]["method"] == "mock/progress");
+        let ping = host.call("host/ping", json!({}));
+        assert!(ping["result"].is_object());
+        let short = host.call(
+            "host/daemon.request",
+            json!({
+                "daemon_id":"test","method":"mock/stat","timeout_ms":30
+            }),
+        );
+        assert_eq!(short["error"]["code"], -32012);
+        let invalid = host.call(
+            "host/daemon.request",
+            json!({
+                "daemon_id":"test","method":"mock/stat","timeout_ms":-1
+            }),
+        );
+        assert_eq!(invalid["error"]["code"], -32602);
+        host.call("host/daemon.stop", json!({"daemon_id":"test"}));
+        assert_eq!(host.until(|v| v["id"] == long)["error"]["code"], -32013);
+        host.close_within_second();
+    }
+}

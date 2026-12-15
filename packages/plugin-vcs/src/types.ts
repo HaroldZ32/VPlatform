@@ -9,6 +9,7 @@ export interface VcsChange {
   readonly raw_status?: string | null;
   readonly untracked?: boolean;
   readonly out_of_date?: boolean;
+  readonly changelist?: string;
 }
 
 export interface VcsStatusResponse {
@@ -43,6 +44,8 @@ export interface VcsInfoResponse {
   readonly branch: string | null;
   readonly upstream: string | null;
   readonly revision: string | null;
+  readonly project_revision?: string | null;
+  readonly revision_range?: string | null;
   readonly url: string | null;
   readonly repo_root: string | null;
   readonly last_author: string | null;
@@ -71,6 +74,8 @@ export interface VcsCommitEntry {
 }
 
 export interface VcsLogResponse {
+  readonly working_tree?: string;
+  readonly path?: string;
   readonly backend: VcsBackend;
   readonly commits: VcsCommitEntry[];
   readonly offset: number;
@@ -86,6 +91,7 @@ export interface VcsCommitDetailResponse {
   readonly time: number;
   readonly message: string;
   readonly changed_paths: string[];
+  readonly copy_sources?: Record<string, readonly [string, string]>;
   readonly patch: string;
   readonly note: string | null;
 }

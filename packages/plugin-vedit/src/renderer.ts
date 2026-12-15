@@ -27,6 +27,7 @@ export interface MonacoRuntimeAdapter {
 }
 
 export interface EditorPanelRenderModel {
+  readonly focused?: boolean;
   readonly encoding?: string;
   readonly highlight?: boolean;
   readonly activeDoc?: EditorDocumentState;
@@ -51,6 +52,8 @@ export interface EditorContextMenuInfo {
 
 export interface EditorPanelCallbacks {
   surface?: ReturnType<typeof import('./surface.js').createSurface>;
+  onDrag?(uri?: string): void;
+  onSplit?(): void;
   onSelectDoc(uri: string): void;
   onEditDoc(uri: string, text: string): void;
   onSaveDoc(uri: string): void;
@@ -500,6 +503,15 @@ function ensureScaffold(
   diagSection.append(diagHeader, diagList);
 
   workspaceArea.append(toolbar, findBar, diffSlot, saveStatus, editorBody, diagSection);
+  if (callbacks.onSplit) {
+    const split = document.createElement('button');
+    split.type = 'button';
+    split.textContent = '◫';
+    split.className = 'vp-btn vp-btn-sm';
+    split.title = 'Split Editor Right';
+    split.addEventListener('click', () => scaffold.callbacks.onSplit?.());
+    metaRight.append(split);
+  }
   root.append(tabs, empty, workspaceArea);
   container.append(root);
 
@@ -660,12 +672,6 @@ function ensureScaffold(
 
   textarea.addEventListener('keydown', (ev) => {
     if (ev.isComposing) return;
-    if (ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey && ev.key === '\\') {
-      ev.preventDefault();
-      void scaffold.inlineCompletion.trigger().catch((error: unknown) =>
-        scaffold.callbacks.onCompletionError?.(error));
-      return;
-    }
     if (ev.key === 'Escape' && scaffold.inlineCompletion.cancel()) {
       ev.preventDefault();
       ev.stopPropagation();
@@ -740,6 +746,16 @@ function syncTabs(s: FallbackDomScaffold, model: EditorPanelRenderModel): void {
     const tab = document.createElement('div');
     tab.className = isActive ? 'vp-vedit-tab vp-vedit-tab-active' : 'vp-vedit-tab';
     tab.title = doc.path;
+    tab.draggable = true;
+    tab.setAttribute?.('data-index', String(idx));
+    tab.addEventListener('dragstart', event => {
+      if (!event.dataTransfer) return;
+      event.stopPropagation();
+      event.dataTransfer.setData('application/x-vedit-tab', doc.uri);
+      event.dataTransfer.effectAllowed = 'move';
+      s.callbacks.onDrag?.(doc.uri);
+    });
+    tab.addEventListener('dragend', () => s.callbacks.onDrag?.());
 
     const label = document.createElement('button');
     label.type = 'button';
@@ -768,6 +784,14 @@ function syncTabs(s: FallbackDomScaffold, model: EditorPanelRenderModel): void {
 
     tab.append(label, closeBtn);
     s.tabs.append(tab);
+  }
+  const selected = s.tabs.querySelector?.<HTMLElement>('.vp-vedit-tab-active');
+  if (selected) {
+    const left = selected.offsetLeft;
+    if (left < s.tabs.scrollLeft) s.tabs.scrollLeft = left;
+    else if (left + selected.offsetWidth > s.tabs.scrollLeft + s.tabs.clientWidth) {
+      s.tabs.scrollLeft = left + selected.offsetWidth - s.tabs.clientWidth;
+    }
   }
 }
 

@@ -37,6 +37,25 @@ pub struct ComparisonResult {
     pub comparison: Option<Comparison>,
 }
 
+/// An explicit file comparison does not require a difference between endpoints.
+/// A project log names repository paths, while file logs follow the local peg.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FileHistory {
+    pub repository_path: Option<String>,
+    pub copy_from: Option<String>,
+}
+
+pub(crate) fn encode_path(url: &mut String, path: &str) {
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {
+            url.push(char::from(byte));
+        } else {
+            url.push_str(&format!("%{byte:02X}"));
+        }
+    }
+}
+
 struct Svn<'a, R> {
     root: &'a Path,
     runner: &'a R,
@@ -191,6 +210,92 @@ impl<R: CommandRunner> Svn<'_, R> {
         })
     }
 
+    fn file_history(
+        &self,
+        name: &str,
+        from: &str,
+        to: &str,
+        file: &FileHistory,
+    ) -> Result<ComparisonResult, String> {
+        let local = self.root.join(name);
+        let target = format!("{name}@");
+        let snapshot = |rev: &str, repo_path: Option<&str>| {
+            if rev == "EMPTY" {
+                return text_snapshot("Not present".into(), String::new());
+            }
+            if rev == "WORKING" {
+                if local
+                    .parent()
+                    .and_then(|p| p.canonicalize().ok())
+                    .as_deref()
+                    != local.parent()
+                {
+                    return Err("Invalid SVN working file directory".into());
+                }
+                return text_snapshot("Working copy".into(), read_local(self.runner, &local)?);
+            }
+            let revision = match rev {
+                "BASE" | "HEAD" => rev.to_owned(),
+                _ => validate_revision_token(rev, Backend::Svn)?,
+            };
+            let (mut url, mut title) = (target.clone(), revision.clone());
+            if revision != "BASE" && revision != "HEAD" {
+                title = format!("r{revision}");
+                if let Some(path) = repo_path {
+                    let rel = path.strip_prefix('/').ok_or("Expected a repository path")?;
+                    validate_file(rel)?;
+                    url = "^/".to_string();
+                    encode_path(&mut url, rel);
+                    url.push_str(&format!("@{revision}"));
+                    title.push_str(&format!(" · {path}"));
+                }
+            }
+            text_snapshot(title, self.run("cat", &["-r", &revision, "--", &url])?)
+        };
+        let left = if from == "PREVIOUS" {
+            let rev = validate_revision_token(to, Backend::Svn)?;
+            let xml = self.run(
+                "log",
+                &[
+                    "--xml",
+                    "--limit=2",
+                    "-r",
+                    &format!("{rev}:1"),
+                    "--",
+                    &target,
+                ],
+            )?;
+            let doc = parse_xml(&xml)?;
+            let mut revisions = doc
+                .descendants()
+                .filter(|n| n.has_tag_name("logentry"))
+                .filter_map(|n| n.attribute("revision"));
+            if revisions.next() != Some(&rev) {
+                return Err("This file did not change at that revision".into());
+            }
+            snapshot(revisions.next().unwrap_or("EMPTY"), None)?
+        } else {
+            snapshot(
+                from,
+                file.copy_from
+                    .as_deref()
+                    .or(file.repository_path.as_deref()),
+            )?
+        };
+        let right = snapshot(to, file.repository_path.as_deref())?;
+        Ok(ComparisonResult {
+            files: vec![name.to_string()],
+            comparison: Some(Comparison {
+                title: format!("Compare · {name}"),
+                left,
+                right,
+                path: (to == "WORKING").then_some(local),
+                base: None,
+                working_text: None,
+            }),
+        })
+    }
+
     fn historical(
         &self,
         from: &str,
@@ -258,13 +363,7 @@ impl<R: CommandRunner> Svn<'_, R> {
             url.push_str(relative.trim_end_matches('/'));
             url.push('/');
         }
-        for byte in path.bytes() {
-            if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {
-                url.push(char::from(byte));
-            } else {
-                url.push_str(&format!("%{byte:02X}"));
-            }
-        }
+        encode_path(&mut url, path);
         let side = |rev: &str, absent: bool| {
             let text = if absent {
                 String::new()
@@ -295,6 +394,17 @@ pub fn compare_with<R: CommandRunner>(
     to: Option<&str>,
     runner: &R,
 ) -> Result<ComparisonResult, String> {
+    compare_options(root, name, from, to, None, runner)
+}
+
+pub fn compare_options<R: CommandRunner>(
+    root: &Path,
+    name: Option<&str>,
+    from: Option<&str>,
+    to: Option<&str>,
+    file: Option<&FileHistory>,
+    runner: &R,
+) -> Result<ComparisonResult, String> {
     let (Backend::Svn, Some(root)) = detect(root) else {
         return Err("Not an SVN working copy".into());
     };
@@ -306,13 +416,20 @@ pub fn compare_with<R: CommandRunner>(
     if let Some(name) = name {
         validate_file(name)?;
     }
-    let result = match (name, from, to) {
-        (_, Some(from), Some(to)) => svn.historical(from, to, name)?,
-        (Some(name), None, None) => ComparisonResult {
-            files: vec![name.to_owned()],
-            comparison: Some(svn.working(name)?),
-        },
-        _ => return Err("Specify a working file or two SVN revisions".into()),
+    let result = if let Some(file) = file {
+        let (Some(name), Some(from), Some(to)) = (name, from, to) else {
+            return Err("Specify a file and two endpoints".into());
+        };
+        svn.file_history(name, from, to, file)?
+    } else {
+        match (name, from, to) {
+            (_, Some(from), Some(to)) => svn.historical(from, to, name)?,
+            (Some(name), None, None) => ComparisonResult {
+                files: vec![name.to_owned()],
+                comparison: Some(svn.working(name)?),
+            },
+            _ => return Err("Specify a working file or two SVN revisions".into()),
+        }
     };
     if let Some(c) = &result.comparison
         && c.left.text.len()

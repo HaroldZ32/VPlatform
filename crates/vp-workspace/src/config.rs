@@ -114,6 +114,8 @@ pub struct TargetConfig {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProjectConfig {
+    pub source_files: Vec<String>,
+    pub excluded_files: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -407,6 +409,19 @@ impl ProjectSettings {
             Ok(())
         })
     }
+}
+
+pub(crate) fn persist_project_sources(
+    root: &Path,
+    sources: &[String],
+    excluded: &[String],
+) -> Result<PathBuf, String> {
+    update_project_file(root, |doc| {
+        let project = section(doc, "project")?;
+        project.insert("source_files".into(), strings(sources));
+        project.insert("excluded_files".into(), strings(excluded));
+        Ok(())
+    })
 }
 
 fn update_project_file(

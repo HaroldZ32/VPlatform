@@ -54,6 +54,19 @@ lib_names = ["stdcells.v", "sram.sv"]
 
 ---
 
+## SVN 提交和历史
+
+按 **Ctrl+Alt+C** 打开 Source Control。点文件旁的 **+** 加入本次提交，点 **−** 取消选择。在顶部输入说明，按 **Ctrl+Enter** 或点 **Commit**。提交只包含选中的磁盘文件，未保存的内容请先保存。选中的未跟踪文件会在提交前执行 `svn add`。提交失败后，已执行的 `svn add` 仍会保留。
+
+- **Project BASE** 显示当前工程目录本地修订号。系统有 `svnversion` 时，混合版本工作副本还会显示 **Mixed** 范围。**Last app update** 记录本应用上次成功执行整体 Update 后的目录版本。外部 SVN 命令和单文件更新只影响实际本地版本，不会改写这条记录。
+- 单击工作树文件可查看本地 **BASE** 和 **Last changed**。如文件在 r97 修改，随后工作副本整体更新到 r120，显示的两个版本分别是 r120 和 r97。底部状态栏跟随 VEdit 当前文件。
+- 双击变更文件可比较工作副本与 BASE。右击 **SVN Revert…**，核对文件名并确认即可还原。编辑器有未保存修改时会阻止还原。
+- **Project files only** 按当前工程快照过滤，隐藏的文件会移出本次提交。Files 中右击文件，选择 **Add to Project** 或 **Remove from Project**。结果写入 `vplatform.toml` 的 `[project].source_files` 和 `excluded_files`，对所有 Target 生效。移除保留磁盘文件和原始 filelist。
+- **File history** 跟随当前编辑窗格。双击修订与文件上一次实际修改比较，勾选两条或填两个修订号可做任意版本比较。右击可与 BASE、HEAD 或当前缓冲区比较，也能打开只读快照。File 菜单也提供当前文件的 SVN 历史和 BASE 比较。
+- **History** 查看工作副本历史。**Project History** 只列出工程目录内的变更，包括未加入 filelist 的文件。双击变更路径比较修改前后内容，复制项会读取来源路径和修订。
+- **···** 提供批量操作、补丁、分支、工作副本和仓库书签。右击文件可以管理 changelist、重命名或忽略。**File → SVN Checkout…** 可检出到空目录。仓库 URL 支持 `file://`、`svn://`、HTTP 和 HTTPS，使用宿主 SVN 的认证配置。分支操作使用 `^/branches/name` 形式的仓库相对路径。
+- 面板空闲时每 30 秒检查本地变化。可在 **···** 开启远端轮询。
+
 ## VEdit 编辑和定位
 
 微端随包提供 Monaco、TextMate 语法和 Oniguruma。打开 Verilog 或 SystemVerilog 文件即可离线高亮。条件编译灰化使用当前工程宏及本文件里的定义，未展开外部头文件。底栏可以切换缩进类型、宽度、编码和换行符。**Reopen as** 用指定编码重读磁盘，要求先保存当前编辑。**Save as** 用指定编码写回当前文件。无法无损转换时会保留原文件并提示错误。格式化请求传递当前缩进设置，实际排版还取决于外部格式化器。
@@ -70,6 +83,11 @@ lib_names = ["stdcells.v", "sram.sv"]
 | 问题分组和筛选 | Ctrl+Shift+M 或单击底栏 Problems |
 | 追踪信号驱动、负载 | Alt+Shift+D、Alt+Shift+L 或在标识符上右击 |
 | 修改 VEdit 常用快捷键 | Edit → VEdit Keyboard Shortcuts… |
+| 调整标签顺序或跨窗格移动 | 将文件标签拖到目标标签之前或之后 |
+| 分屏编辑 | 拖到编辑区边缘，或右击标签选择 Split Right / Split Down。拖动分隔线调整大小 |
+| 向右、向下分屏 | Ctrl+Alt+H、Ctrl+Shift+V |
+| 切换窗格、关闭当前标签、合回单窗格 | F6、Ctrl+W、View → Single Editor Group |
+| 隐藏或恢复左栏、底栏、右栏 | 菜单栏右上角的三个布局按钮 |
 | 比较两个已打开的文件 | 右击文件标签 → Compare With… |
 
 **Problems** 按严重性和规则分组，默认跟随光标所在模块。可以固定范围，或改看文件、工程。没有可识别的模块边界时显示当前文件。点击问题、搜索命中或追踪结果会定位并高亮对应源码。
@@ -85,6 +103,15 @@ lib_names = ["stdcells.v", "sram.sv"]
 3. 在 VEdit 编辑区右击 **Show File Findings in ChipInsight** 可查看当前文件的违例。点击 Findings 工具栏中的文件名可清除文件限制。
 
 要接入内部或闭源工具，请参见[诊断提供方契约](./docs/architecture/01-contracts-and-protocols.md#chipinsight-接入约定)。多个提供方可同时展示结果，存在多个可运行引擎时需选择一个执行。
+
+### CI-VeriCore 分析设置
+
+选择 **CI-VeriCore RTL Lint → Settings…**。规则面板需要支持 [dev 版工作区协议](https://github.com/HaroldZ32/CI-VeriCore/blob/145c15cfd93a6fe5f779257f58efb1c671e60ad7/docs/LSP-AND-RPC-PROTOCOL.md) 的引擎。
+
+- **Rules / Categories** 可按规则编号、类别或标签查找规则，设置开关和严重度。单条规则优先于类别，选择 **Inherit** 可移除对应覆盖。静态分析默认使用 `LINT_RTL_ENHANCED`，可切换为 `LINT_RTL`。选择 `LINT_FUNCTIONAL_RTL` 后，点击 **Run analysis** 对选中实例的模块或工程 Top 执行形式验证。
+- **Checks** 可调整 L1 至 L4、逻辑深度、代码风格和黑盒。**Runtime** 的首次响应等待时间写入工程策略。插件默认立即获取任务号，显示当前阶段和耗时。延长首次等待时间只影响引擎何时返回任务号。建索引、全量 Lint 和策略重载均可超过 30 秒，旧版同步引擎也能等待完成。
+- **Runtime** 的并行数、进度查询间隔、形式验证深度、内存和外部工具时限按工程保存在本机。默认并行数 0 表示自动选择，默认查询间隔 750 毫秒，形式验证工具默认时限 300 秒。
+- **Review & save → Save & apply** 会预览并应用设置。工程策略写入当前目标指定的策略文件，未指定时写入工程根目录的 `.vericore.toml`。如果原先继承父目录策略，这会生成工程自己的配置。修改策略会重新生成 TOML，原有注释和排版会丢失。仅调整本机选项不会改写策略文件。手工编辑文件后可选 **Reload from disk** 重新载入。
 
 ## SVN 文本比较和合并
 

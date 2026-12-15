@@ -5,7 +5,7 @@ import {
   type DockviewApi,
   type IContentRenderer,
 } from 'dockview-core';
-import type { Dispose, LayoutService, PanelSpec } from '@vplatform/contracts';
+import type { Dispose, LayoutService, PanelSpec, SidebarLocation } from '@vplatform/contracts';
 
 type PanelFactory = (container: HTMLElement, params?: Record<string, unknown>) => Dispose | void;
 type DockZone = NonNullable<PanelSpec['location']>;
@@ -77,6 +77,7 @@ export class LayoutKernelService extends Service implements LayoutService {
     });
     this.dockview.onDidRemovePanel((panel) => {
       this.panels.delete(panel.id);
+      this.ctx[Context.root].emit('layout/visibilityChanged');
     });
     if (container.clientWidth > 0 && container.clientHeight > 0) {
       this.dockview.layout(container.clientWidth, container.clientHeight);
@@ -295,7 +296,30 @@ export class LayoutKernelService extends Service implements LayoutService {
     }
   }
 
+  private readonly hidden = new Set<SidebarLocation>();
+
+  isZoneVisible(zone: SidebarLocation): boolean {
+    return !this.hidden.has(zone) && [...this.panels.values()].some(p => p.location === zone);
+  }
+
+  setZoneVisible(zone: SidebarLocation, visible: boolean): void {
+    if (visible === !this.hidden.has(zone)) return;
+    // Hide the live Dockview group so its active tab, editor and terminal survive.
+    for (const group of this.dockview?.groups ?? []) {
+      if (group.api.location.type !== 'grid') continue;
+      const locations = group.panels.map(p => this.panels.get(p.id)?.location ?? 'center');
+      if (locations.includes('center') || locations[0] !== zone) continue;
+      group.api.setVisible(visible);
+    }
+    if (visible) this.hidden.delete(zone);
+    else this.hidden.add(zone);
+    this.ctx[Context.root].emit('layout/visibilityChanged');
+  }
+
   openPanel(spec: PanelSpec): Dispose {
+    if (spec.location && spec.location !== 'center' && spec.params?.inactive !== true) {
+      this.setZoneVisible(spec.location, true);
+    }
     const existingPanel = this.dockview?.getPanel(spec.id);
     if (existingPanel) {
       this.panels.set(spec.id, spec);
@@ -311,6 +335,7 @@ export class LayoutKernelService extends Service implements LayoutService {
       const opts = this.buildDockviewAddOptions(spec);
       this.panels.set(spec.id, spec);
       this.dockview.addPanel(opts);
+      this.ctx[Context.root].emit('layout/visibilityChanged');
       if (isNewZoneGroup) {
         this.applyPendingZoneProportions();
         if (typeof requestAnimationFrame === 'function') {

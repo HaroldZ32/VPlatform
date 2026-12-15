@@ -47,3 +47,13 @@ extensions = [".vhd", ".vhdl"]
 id = "vericore.runFormal"
 title = "Run CI-VeriCore Auto-Formal"
 category = "VeriCore"
+
+[[contributes.commands]]
+id = "vericore.settings"
+title = "CI-VeriCore: Analysis Settings"
+category = "VeriCore"
+
+[[contributes.commands]]
+id = "vericore.reloadPolicy"
+title = "CI-VeriCore: Reload Project Policy"
+category = "VeriCore"

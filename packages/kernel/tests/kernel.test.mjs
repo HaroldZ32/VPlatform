@@ -634,3 +634,25 @@ test('signal trace requests use provider priority and distinguish unsupported fr
   assert.deepEqual(calls, ['unavailable', 'graph']);
   await ctx.fiber.dispose();
 });
+
+test('locale packs fall back by language, support replacements and release translations on disposal', async () => {
+  const ctx = await createWorkbenchKernel({ transport: new InMemoryHostTransport() });
+  const events = [];
+  ctx.on('i18n/changed', locale => events.push(locale));
+  const pack = ctx.use({
+    name: 'language-pack-test', inject: ['i18n'],
+    apply(plugin) { plugin.i18n.registerMessages('zh', { 'test.files': '{count} 个文件' }); },
+  });
+  await pack;
+  ctx.i18n.setLocale('zh-CN');
+  const label = () => ctx.i18n.t('test.files', '{count} files', { count: 2 });
+  assert.equal(label(), '2 个文件');
+  const off = ctx.i18n.registerMessages('zh-CN', { 'test.files': '文件 {count}' });
+  assert.equal(label(), '文件 2');
+  off();
+  assert.equal(label(), '2 个文件');
+  await pack.dispose();
+  assert.equal(label(), '2 files');
+  assert.equal(events.at(-1), 'zh-CN');
+  await ctx.fiber.dispose();
+});

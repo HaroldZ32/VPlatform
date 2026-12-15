@@ -22,6 +22,7 @@ function buildMinimalKernel({
   hierarchyRequests = {},
   onRunFormal = undefined,
   onBuildIndex = undefined,
+  extensionRequests = {},
   socketPath = '/tmp/vplatform-1000/vp-plugin-vericore_daemon-1.sock',
   extraExtensions = [],
   includeCommandAndWaveform = false,
@@ -117,10 +118,11 @@ function buildMinimalKernel({
         generation: instance,
         hostSession: String(session),
         socketPath: instance === 1 ? socketPath : `/tmp/vplatform-1000/host-9000-${instance}.sock`,
-        request: async (method, params) => {
+        request: async (method, params, options) => {
           assert.equal(instance, generation, 'daemon requests use the current generation');
           assert.equal(session, host, 'daemon requests use the current host');
           daemonCalls.push({ op: 'request', method, params, generation: instance, host: session });
+          if (extensionRequests[method]) return extensionRequests[method](params, options);
           if (method === 'initialize') {
             return {
               capabilities: {
@@ -466,6 +468,7 @@ function buildMinimalKernel({
     commands,
     isStopped: () => stopped,
     stops,
+    daemonNotify(method, params) { notifHandlers.get(method)?.(params); },
     disconnectHost() {
       hostEvents.get('host/transport.closed')?.({ reason: 'reconnect' });
       host += 1;
@@ -1361,4 +1364,157 @@ test('runAnalysis rebuilds the current snapshot, rejects stale targets and recov
   assert.equal(revisions[0].providerId, provider.id);
   await fiber.dispose();
   await env.root.fiber.dispose();
+});
+
+const analysisStatus = 'vericore/workspace/analysisStatus';
+const analysisFinished = 'vericore/workspace/analysisFinished';
+const getPolicy = 'vericore/workspace/getPolicy';
+const reloadPolicy = 'vericore/workspace/reloadConstraints';
+const runLint = 'vericore/analysis/runLint';
+const build = 'vericore/workspace/buildIndex';
+
+test('background jobs publish only matching final results and defer diagnostics while indexing', async () => {
+  const indexing = Promise.withResolvers();
+  const accepted = { state: 'running', method: build, phase: 'index', job_id: 42, elapsed_ms: 45000 };
+  const env = buildMinimalKernel({
+    extraExtensions: [analysisStatus, runLint],
+    extensionRequests: {
+      [build](params, options) {
+        assert.deepEqual(params, { wait_ms: 0 });
+        assert.equal(options.timeoutMs, 0);
+        indexing.resolve();
+        return accepted;
+      },
+      [analysisStatus]() { throw new Error('notification should have completed the job'); },
+    },
+  });
+  await env.init();
+  const events = [];
+  env.root.on('analysis/revisionChanged', event => events.push(event));
+  const fiber = env.root.use(VeriCorePlugin);
+  await fiber;
+  try {
+    const [provider] = env.root.diagnostics.listProviders();
+    const pending = provider.getDiagnostics({ offset: 0, limit: 10 });
+    await indexing.promise;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(provider.getProgress().message, /#42.*45 s/);
+    env.daemonNotify(analysisFinished, { ...accepted, job_id: 41, state: 'completed', result: {} });
+    assert.equal(events.length, 0);
+    assert.equal(env.daemonCalls.some(c => c.method?.endsWith('getDiagnostics')), false);
+    env.daemonNotify(analysisFinished, { ...accepted, state: 'completed', result: { active_findings: 7, waived_findings: 2 } });
+    assert.equal((await pending).total, 1);
+    assert.equal(provider.getProgress(), undefined);
+    assert.equal(events.length, 1);
+    assert.equal(events[0].activeFindings, 7);
+    assert.equal(events[0].waivedFindings, 2);
+  } finally { await fiber.dispose(); await env.root.fiber.dispose(); }
+});
+
+test('explicit lint and policy reload use the project wait budget, poll, and recover from failed or replaced jobs', async () => {
+  let status;
+  const env = buildMinimalKernel({
+    extraExtensions: [analysisStatus, runLint, getPolicy, reloadPolicy],
+    includeCommandAndWaveform: true,
+    extensionRequests: {
+      [getPolicy]: () => ({ policy: { profile: 'LINT_RTL', analysis: { rpc_wait_ms: 55 } }, rules: [] }),
+      [runLint](params) {
+        assert.equal(params.wait_ms, 55);
+        return { state: 'running', job_id: 100, method: runLint, phase: 'design' };
+      },
+      [analysisStatus]: () => status,
+      [reloadPolicy](params) {
+        assert.equal(params.policy_path, null);
+        assert.equal(params.wait_ms, 55);
+        return { active_findings: 1, waived_findings: 0 };
+      },
+    },
+  });
+  await env.init();
+  const fiber = env.root.use(VeriCorePlugin, { pollIntervalMs: 10 });
+  await fiber;
+  try {
+    const [provider] = env.root.diagnostics.listProviders();
+    const snapshot = env.root.workspace.getActiveSnapshot();
+    await provider.getDiagnostics({ offset: 0, limit: 1 });
+    const events = [];
+    env.root.on('analysis/revisionChanged', event => events.push(event));
+    status = { state: 'failed', job_id: 100, method: runLint, error: { message: 'policy rejected' } };
+    await assert.rejects(provider.runAnalysis(snapshot), /policy rejected/);
+    status = { state: 'completed', job_id: 101, method: runLint, result: {} };
+    await assert.rejects(provider.runAnalysis(snapshot), /replaced/);
+    assert.equal(events.length, 0);
+    status = { ...status, job_id: 100, result: { active_findings: 9, waived_findings: 4 } };
+    await provider.runAnalysis(snapshot);
+    assert.equal(events[0].activeFindings, 9);
+    await env.root.command.executeCommand('vericore.reloadPolicy');
+    assert.equal(events[1].activeFindings, 1);
+    assert.equal(provider.getProgress(), undefined);
+  } finally { await fiber.dispose(); await env.root.fiber.dispose(); }
+});
+
+test('legacy engines use synchronous results without a fixed request deadline', async () => {
+  const env = buildMinimalKernel({ extensionRequests: {
+    [build](params, options) {
+      assert.deepEqual(params, {});
+      assert.equal(options.timeoutMs, 0);
+      return { active_findings: 1, waived_findings: 0 };
+    },
+  } });
+  await env.init();
+  const fiber = env.root.use(VeriCorePlugin);
+  await fiber;
+  try {
+    const [provider] = env.root.diagnostics.listProviders();
+    await provider.runAnalysis(env.root.workspace.getActiveSnapshot());
+    assert.equal(env.daemonCalls.some(c => c.method === analysisStatus), false);
+  } finally { await fiber.dispose(); await env.root.fiber.dispose(); }
+});
+
+test('functional profile uses the target module and reports solver verdicts separately from job success', async () => {
+  const env = buildMinimalKernel({
+    extraExtensions: [getPolicy, runLint, 'vericore/analysis/runFormal'],
+    includeCommandAndWaveform: true,
+    extensionRequests: {
+      [getPolicy]: () => ({ policy: { profile: 'LINT_FUNCTIONAL_RTL' }, rules: [] }),
+    },
+    onRunFormal(params) {
+      assert.equal(params.module, 'soc_top');
+      assert.equal(params.timeout_sec, 300);
+      assert.equal(params.wait, false);
+      return { job_id: 'formal-1', module_name: params.module, state: 'completed',
+        report: { module_name: params.module, status: 'completed', results: [{ verdict: 'falsified' }] } };
+    },
+  });
+  await env.init();
+  const fiber = env.root.use(VeriCorePlugin);
+  await fiber;
+  try {
+    const [provider] = env.root.diagnostics.listProviders();
+    await provider.runAnalysis(env.root.workspace.getActiveSnapshot());
+    assert.match(provider.getProgress().message, /soc_top.*1 falsified/);
+    assert.equal(provider.getProgress().running, false);
+    assert.equal(env.daemonCalls.some(c => c.method === runLint), false);
+  } finally { await fiber.dispose(); await env.root.fiber.dispose(); }
+});
+
+test('failed startup does not repeat a long build until an explicit retry', async () => {
+  let builds = 0;
+  const env = buildMinimalKernel({
+    onBuildIndex() {
+      if (++builds === 1) throw new Error('invalid project');
+      return { active_findings: 0, waived_findings: 0 };
+    },
+  });
+  await env.init();
+  const fiber = env.root.use(VeriCorePlugin);
+  await fiber;
+  try {
+    const [provider] = env.root.diagnostics.listProviders();
+    await assert.rejects(provider.getDiagnostics({}), /invalid project/);
+    assert.equal(builds, 1);
+    await provider.runAnalysis(env.root.workspace.getActiveSnapshot());
+    assert.equal(builds, 2);
+    assert.equal(provider.getProgress(), undefined);
+  } finally { await fiber.dispose(); await env.root.fiber.dispose(); }
 });

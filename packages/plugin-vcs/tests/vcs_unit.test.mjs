@@ -382,7 +382,7 @@ async function withSvnPanel(request, verify, changes = [{ path: 'rtl/alu.sv', ki
             backend: 'svn',
             working_tree: '/proj/soc',
             branch: 'trunk',
-            revision: 'r10',
+            revision: params.local_file ? 'r9' : 'r10', last_changed_rev: 'r4',
             refs: [],
             remotes: [],
             stashes: [],
@@ -573,4 +573,141 @@ test('SVN conflicts retain manual resolution without advertising an unavailable 
       assert.ok(byText('Open Three-Way Merge…'));
       assert.ok(byText('Open Three-Way Merge'));
     }, changes);
+});
+
+test('SVN quick commit scopes add and commit to the selected paths and never submits an empty selection', async () => {
+  const writes = [];
+  const changes = [
+    { path: 'a.sv', kind: 'modified', staged: false },
+    { path: 'b.sv', kind: 'modified', staged: false },
+    { path: 'new.sv', kind: 'added', untracked: true, staged: false },
+  ];
+  await withSvnPanel((method, params) => {
+    assert.equal(method, 'host/vcs.write');
+    writes.push(params);
+    return { outcome: { success: true, stdout: 'done' } };
+  }, async ({ container, findAll }) => {
+    const first = tag => findAll(container, el => el.tagName === tag)[0];
+    const toggle = async path => {
+      const row = findAll(container, el => el.className.includes('vp-vcs-change-row') && el.title.startsWith(path))[0];
+      await findAll(row, el => el.className === 'vp-vcs-select')[0].dispatchEvent('click');
+    };
+    const msg = first('TEXTAREA');
+    msg.value = 'Selected only';
+    await msg.dispatchEvent('input');
+    await first('FORM').dispatchEvent('submit');
+    assert.deepEqual(writes, []);
+    for (const path of ['a.sv', 'b.sv', 'new.sv', 'b.sv']) await toggle(path);
+    assert.equal(first('TEXTAREA').value, 'Selected only');
+    await first('FORM').dispatchEvent('submit');
+    assert.deepEqual(writes.map(p => [p.op, p.paths]), [
+      ['svn_add', ['new.sv']], ['svn_commit', ['a.sv', 'new.sv']],
+    ]);
+    assert.equal(writes[1].message, 'Selected only');
+    assert.equal(first('TEXTAREA').value, '');
+  }, changes);
+});
+
+test('SVN project filter removes hidden selections and resolves project paths under a nested workspace', async () => {
+  const writes = [];
+  await withSvnPanel((_, params) => {
+    writes.push(params);
+    return { outcome: { success: true, stdout: 'done' } };
+  }, async ({ root, container, findAll }) => {
+    root.emit('workspace/snapshotChanged', {
+      rootDir: '/proj/soc/rtl', sourceFiles: ['/proj/soc/rtl/top.sv'], filelists: [],
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    const buttons = () => findAll(container, el => el.className === 'vp-vcs-select');
+    await buttons()[1].dispatchEvent('click');
+    const check = findAll(container, e => e.type === 'checkbox')[0];
+    check.checked = true;
+    await check.dispatchEvent('change');
+    assert.equal(buttons().length, 1);
+    assert.match(buttons()[0].title, /Include/);
+    const msg = findAll(container, el => el.tagName === 'TEXTAREA')[0];
+    msg.value = 'project';
+    await msg.dispatchEvent('input');
+    await findAll(container, el => el.tagName === 'FORM')[0].dispatchEvent('submit');
+    assert.equal(writes.length, 0);
+  }, ['rtl/top.sv', 'rtl/out.txt'].map(path => ({ path, kind: 'modified', staged: false })));
+});
+
+test('SVN file history follows active editor tabs and ignores a slow prior result', async () => {
+  const delayed = Promise.withResolvers();
+  const paths = [];
+  await withSvnPanel((method, params) => {
+    assert.equal(method, 'host/vcs.log');
+    paths.push(params.path);
+    return params.path === 'slow.sv' ? delayed.promise : { commits: [], offset: 0 };
+  }, async ({ root }) => {
+    await root.command.executeCommand('vcs.fileHistory', 'a.sv');
+    for (const f of ['slow.sv', 'fast.sv']) root.emit('editor/activeDocumentChanged', { path: '/proj/soc/' + f });
+    delayed.resolve({ commits: [], offset: 0 });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(paths, ['a.sv', 'slow.sv', 'fast.sv']);
+    assert.equal((await root.command.executeCommand('vcs.getState')).latestFileLog.path, 'fast.sv');
+    root.emit('editor/activeDocumentChanged', { path: '/proj/soc2/outside.sv' });
+    assert.equal((await root.command.executeCommand('vcs.getState')).latestFileLog, undefined);
+  });
+});
+
+test('Project History scopes loose files, uses copy source and leaves file history independent', async () => {
+  const logs = [], compares = [];
+  const commit = { hash: 'r17', short_hash: 'r17', subject: 'copied', author: 'a', time: 1 };
+  await withSvnPanel((method, params) => {
+    if (method === 'host/vcs.log') {
+      logs.push(params);
+      return { backend: 'svn', commits: [commit], offset: 0 };
+    }
+    if (method === 'host/vcs.show') return {
+      revision: 'r17', changed_paths: ['A /rtl/loose.sv', 'M /rtl2/unrelated.sv'],
+      copy_sources: { '/rtl/loose.sv': ['/outside/original.sv', '8'] },
+    };
+    if (method === 'host/vcs.svnCompare') { compares.push(params); return { comparison: null, files: [] }; }
+    throw new Error(method);
+  }, async ({ root, container, findAll }) => {
+    const settle = () => new Promise(resolve => setImmediate(resolve));
+    root.command.registerCommand({ id: 'editor.compare', handler: () => {} });
+    root.emit('workspace/snapshotChanged', { rootDir: '/proj/soc/rtl', sourceFiles: [], filelists: [] });
+    await settle();
+    const byText = text => findAll(container, e => e.textContent === text)[0];
+    await byText('Project History').dispatchEvent('click');
+    await settle();
+    assert.equal(logs[0].path, 'rtl');
+    await root.command.executeCommand('vcs.show', 'r17');
+    assert.equal(byText('M /rtl2/unrelated.sv'), undefined);
+    await byText('A /rtl/loose.sv ← /outside/original.sv @ r8').dispatchEvent('dblclick');
+    assert.equal(compares[0].from, '8');
+    assert.equal(compares[0].file.copyFrom, '/outside/original.sv');
+    assert.equal(compares[0].path, 'rtl/loose.sv');
+    await root.command.executeCommand('vcs.fileHistory', 'rtl/loose.sv');
+    const revision = findAll(container, e => e.className === 'vp-vcs-history-file')[0];
+    await revision.dispatchEvent('dblclick');
+    assert.equal(compares[1].from, 'PREVIOUS');
+    await byText('History').dispatchEvent('click');
+    await settle();
+    assert.equal(logs.at(-1).path, undefined);
+  });
+});
+
+test('SVN metadata for a selected file is separate from the project and a single click does not open a compare', async () => {
+  let compares = 0;
+  await withSvnPanel(method => {
+    assert.equal(method, 'host/vcs.svnCompare');
+    compares++;
+    return { comparison: null, files: [] };
+  }, async ({ root, container, findAll }) => {
+    root.command.registerCommand({ id: 'editor.compare', handler: () => {} });
+    await root.command.executeCommand('vcs.info');
+    const row = findAll(container, e => e.className.includes('vp-vcs-change-row'))[0];
+    await row.dispatchEvent('click');
+    await new Promise(resolve => setImmediate(resolve));
+    const labels = findAll(container, e => e.className === 'vp-vcs-state-header').map(e => e.textContent);
+    assert.match(labels[0], /Project BASE r10/);
+    assert.match(labels[1], /alu.sv · BASE r9 · Last changed r4/);
+    assert.equal(compares, 0);
+    await row.dispatchEvent('dblclick');
+    assert.equal(compares, 1);
+  });
 });
