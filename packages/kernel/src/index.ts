@@ -18,6 +18,7 @@ import {
   LspRouterKernelService,
   LocalizationKernelService,
   SchematicKernelService,
+  SettingsKernelService,
   SourceMapKernelService,
   TaskClientService,
   TransportService,
@@ -66,6 +67,7 @@ export async function createWorkbenchKernel(options: WorkbenchKernelOptions): Pr
   await root.use(TaskClientService);
   await root.use(AiHarnessKernelService);
   await root.use(CommandKernelService);
+  await root.use(SettingsKernelService);
   await root.use(ContextMenuKernelService);
   await root.use(LayoutKernelService, {
     container: options.container,

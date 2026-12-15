@@ -1,6 +1,7 @@
 import type { Context } from 'cordis';
 import type { LspRange0Based, LspDiagnosticItem } from '@vplatform/contracts';
-import { monaco as m, options, grammarReady, setWorkspaceDefines } from './languages.js';
+import { monaco as m, options, fontSize, grammarReady, setWorkspaceDefines } from './languages.js';
+import { applyIndentation, editorOptions, preferences, savePreferences } from './preferences.js';
 import { boundKey } from './shortcuts.js';
 import { createSearch } from './find.js';
 import type { EditorPanelCallbacks, EditorPanelRenderModel } from './renderer.js';
@@ -20,7 +21,7 @@ export function createSurface(ctx: Context, container: HTMLElement, callbacks: E
   status.className = 'vp-editor-status';
   const location = document.createElement('span');
   const editor = m.editor.create(area, {
-    ...options(), contextmenu: false, model: null, glyphMargin: true,
+    ...options(), ...editorOptions(fontSize()), contextmenu: false, model: null, glyphMargin: true,
     multiCursorModifier: 'alt', renderValidationDecorations: 'on', inlineSuggest: { enabled: true },
   });
   host.append(area, status);
@@ -71,7 +72,7 @@ export function createSurface(ctx: Context, container: HTMLElement, callbacks: E
     'Convert to spaces', 'Convert to tabs',
   ], value => {
     const model = editor.getModel()!;
-    if (value === 'Detect') model.detectIndentation(true, 4);
+    if (value === 'Detect') model.detectIndentation(preferences.insertSpaces, preferences.tabSize);
     else if (value.startsWith('Width')) {
       // detectIndentation stores a numeric indentSize, independent of tabSize.
       // Change both so Tab, Enter and LSP formatting use the same width.
@@ -85,8 +86,8 @@ export function createSurface(ctx: Context, container: HTMLElement, callbacks: E
       }
       model.updateOptions({ insertSpaces });
     }
-    try { localStorage.setItem('vplatform.editor.indent', JSON.stringify(value === 'Detect' ? null : indentOptions())); }
-    catch { /* In-memory settings still work. */ }
+    savePreferences(value === 'Detect' ? { detectIndentation: true } :
+      { detectIndentation: false, ...indentOptions() });
     updateStatus();
   });
   const eol = makeSelect('Line endings', ['LF', 'CRLF'], value => {
@@ -158,6 +159,7 @@ export function createSurface(ctx: Context, container: HTMLElement, callbacks: E
     editor.trigger('vedit', alias[id] ?? id, null);
   }
   const bindings: Record<string, () => void> = {
+    'Alt+\\': () => { void trigger().catch(report); },
     'Ctrl+f': () => action('find'), 'Ctrl+h': () => action('replace'),
     'Ctrl+s': () => callbacks.onSaveDoc(uri), 'Alt+Shift+i': () => action('lineEnds'),
     'Alt+Shift+end': () => action('lastColumn'), 'Alt+Shift+f': () => callbacks.onFormatDoc?.(),
@@ -287,13 +289,7 @@ export function createSurface(ctx: Context, container: HTMLElement, callbacks: E
       if (!model) {
         model = m.editor.createModel(panel.activeText, doc.languageId, m.Uri.file(doc.path));
         models.set(uri, model);
-        let pref;
-        try { pref = JSON.parse(localStorage.getItem('vplatform.editor.indent') ?? 'null'); } catch { /* optional */ }
-        if (pref && Number.isInteger(pref.tabSize) && pref.tabSize >= 1 && pref.tabSize <= 16 &&
-            typeof pref.insertSpaces === 'boolean') {
-          model.updateOptions({ tabSize: pref.tabSize, indentSize: pref.tabSize, insertSpaces: pref.insertSpaces });
-        }
-        else model.detectIndentation(true, 4);
+        applyIndentation(model);
       }
       if (switched) {
         editor.setModel(model);
@@ -335,6 +331,7 @@ export function createSurface(ctx: Context, container: HTMLElement, callbacks: E
     } finally { applying = false; }
   }
   return { render, reveal, action, position, indentOptions, trigger, cancel,
+    applyPreferences() { editor.updateOptions(editorOptions(fontSize())); },
     insert(text: string) { editor.focus(); editor.trigger('vedit', 'type', { text }); },
     dispose() {
       off(); suggestions.dispose(); hover.dispose(); inline.dispose(); editor.dispose();

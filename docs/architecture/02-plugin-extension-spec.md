@@ -134,6 +134,42 @@ sequenceDiagram
 * **单插件崩溃绝不拖垮工作台**：前端 `ctx.plugin()` 捕获插件初始化异常；后端 `DaemonSupervisor` 捕获子进程 `EPIPE`、非零退出或 OOM，仅将该插件状态置为 `degraded` 并在状态栏显示一行可点击排障原因，其余插件（编辑器、文件树、终端、VCS）丝毫不受影响。
 * **完整逆序卸载**：用户禁用或热卸载某插件时，`fiber.dispose()` 按 LIFO 逆序自动移除它注册的所有 `LspServerRegistration`、`DiagnosticProvider`、`WaiverProvider`、`SourceMapProvider`、Dockview 面板、菜单命令，并通知 `vplatform-host` 优雅停止其关联的 `[[daemons]]` 与活跃任务树。
 
+<a id="plugin-settings"></a>
+
+### 3.4 插件设置页
+
+插件在 `plugin.toml` 的 `[services].consume` 和组件的 `inject` 中声明 `settings`。在激活时注册页面，用带插件前缀的唯一 ID 区分同一插件的多个页面。工作台负责窗口和导航，插件负责在给定容器内绘制表单、校验和保存。
+
+```ts
+import type { Context } from 'cordis';
+
+export default {
+  name: 'vp-ext-demo',
+  inject: ['settings'],
+  apply(ctx: Context) {
+    ctx.settings.registerPage({
+      id: 'vp-ext-demo.display',
+      title: 'Demo · Display',
+      mount(host, page) {
+        const input = document.createElement('input');
+        input.type = 'checkbox';
+        input.checked = localStorage.getItem('demo.compact') === 'true';
+        input.onchange = () => localStorage.setItem('demo.compact', String(input.checked));
+        const label = document.createElement('label');
+        label.append(input, ' Compact view');
+        host.append(label);
+        if (page.focus === 'compact') input.focus();
+      },
+    });
+  },
+};
+```
+
+- 调用 `ctx.settings.open('vp-ext-demo.display', 'compact')` 可从命令或工具栏直接定位页面和字段。省略参数会打开上次选择的页面。命令 `workbench.pluginSettings` 也接受页面 ID。
+- `ctx.settings.listPages()` 列出当前已注册页面。重复 ID 会报错。插件卸载时 Cordis 自动撤销注册，也可调用 `registerPage` 返回的函数提前撤销。
+- 工作台只挂载当前页。`mount` 支持异步加载，可返回释放资源的函数。切页、关闭和卸载都会触发 `page.signal` 中止，异步加载后应检查 `page.signal.aborted`。加载异常在当前页提示，可重试。
+- 表单可设置 `page.canLeave = () => !dirty || window.confirm('Discard edits?')` 处理切页和关闭，保存成功后用 `page.close()` 直接关闭。已失效的页面无法关闭新页面。
+
 ---
 
 ## 4. 三大标杆插件接入样板（Reference Integration Blueprints）

@@ -36,6 +36,8 @@ import type {
   SchematicGraphChangeMode,
   SchematicNode,
   SchematicService,
+  SettingsPage,
+  SettingsService,
   SignalTrace,
   SignalTraceQuery,
   SourceMapProvider,
@@ -1587,6 +1589,33 @@ export class AiHarnessKernelService extends Service implements AiHarnessService 
       }
     }
     return undefined;
+  }
+}
+
+export class SettingsKernelService extends Service implements SettingsService {
+  private readonly pages = new Map<string, SettingsPage>();
+
+  constructor(ctx: Context) { super(ctx, 'settings'); }
+
+  registerPage(page: SettingsPage): Dispose {
+    const { id } = page;
+    if (!id.trim() || !page.title.trim()) throw new Error('Settings pages require an ID and title');
+    if (this.pages.has(id)) throw new Error(`Settings page already registered: ${id}`);
+    this.pages.set(id, page);
+    this.ctx[Context.root].emit('settings/pagesChanged');
+    return trackEffect(this.ctx, () => {
+      this.pages.delete(id);
+      this.ctx[Context.root].emit('settings/pagesChanged');
+    });
+  }
+
+  listPages(): readonly SettingsPage[] {
+    return Array.from(this.pages.values());
+  }
+
+  open(id?: string, focus?: string): void {
+    if (id !== undefined && !this.pages.has(id)) throw new Error(`Unknown settings page: ${id}`);
+    this.ctx[Context.root].emit('settings/open', id, focus);
   }
 }
 

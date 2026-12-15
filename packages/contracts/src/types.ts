@@ -838,6 +838,28 @@ export interface AiHarnessService {
   ): Promise<PatchVerificationBadge | undefined>;
 }
 
+export interface SettingsPageContext {
+  /** Aborted when this page is replaced, closed or unregistered. */
+  readonly signal: AbortSignal;
+  readonly focus?: string;
+  /** Close after saving. Calls from obsolete pages are ignored. */
+  close(): void;
+  /** Optional guard for user navigation and dismissal. */
+  canLeave?: () => boolean;
+}
+
+export interface SettingsPage {
+  readonly id: string;
+  readonly title: string;
+  mount(container: HTMLElement, page: SettingsPageContext): void | Dispose | Promise<void | Dispose>;
+}
+
+export interface SettingsService {
+  registerPage(page: SettingsPage): Dispose;
+  listPages(): readonly SettingsPage[];
+  open(id?: string, focus?: string): void;
+}
+
 export interface CommandRegistration {
   readonly id: string;
   readonly title: string;

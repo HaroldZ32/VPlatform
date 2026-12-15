@@ -438,7 +438,7 @@ export interface WaiverProvider {
 
 - 分页按稳定顺序返回过滤后的 `total`、`revision` 和 `items`。先应用 `include_waived`、`rule_id`、`hier_prefix` 等过滤条件，再按 `offset` 和 `limit` 切片。即使 `limit` 为零也应返回总数。一次分析的各页使用相同版本。
 - 每条结果的 `providerId` 等于注册 ID，`id` 在同一版本和提供方内唯一。使用绝对文件路径和 `createSourceSpan1Based`，行号及 UTF-8 字节列号均从 1 开始。支持豁免、根因簇或逻辑锥时，相应服务使用同一提供方 ID。
-- 可选的 `openSettings()` 由插件自行展示设置。提供方可实现 `getProgress()` 返回当前进度，并在变化时触发 `analysis/progressChanged`，参数为提供方 ID。ChipInsight 仅显示与当前目标对应的进度。
+- 可选的 `openSettings()` 可调用 `ctx.settings.open(pageId)`，直接选中插件注册的[设置页](./02-plugin-extension-spec.md#plugin-settings)。提供方可实现 `getProgress()` 返回当前进度，并在变化时触发 `analysis/progressChanged`，参数为提供方 ID。ChipInsight 仅显示与当前目标对应的进度。
 - 支持执行的插件实现 `runAnalysis(snapshot)`。完成后先校验当前 `snapshotId`，再替换可查询的报告，并发布 `analysis/revisionChanged`，携带 `providerId`、`revision`、`snapshotId`、`activeFindings`、`waivedFindings` 和 `affectedUris`。执行失败或目标已切换时拒绝 Promise，避免发布过期报告。
 - 其他工具可调用 `chipinsight.open`、`chipinsight.showFile(path)`、`chipinsight.runAnalysis(providerId)`、`chipinsight.refresh` 和 `chipinsight.jumpToFinding(item)`。例如 `await ctx.command.executeCommand('chipinsight.showFile', path)`。可选联动应先通过 `ctx.command.listCommands()` 检查命令是否可用。
 
@@ -640,6 +640,7 @@ declare module 'cordis' {
     transport: HostTransport;            // Contract 0: 双通道零端口物理传输
     daemon: DaemonSupervisorService;     // Contract 0: 通用受管侧车监管器
     layout: LayoutService;               // Dockview 停靠/弹窗布局服务
+    settings: SettingsService;           // 插件设置页注册与导航
     command: CommandService;             // 全局命令、快捷键与命令面板 (Ctrl+P)
     workspace: WorkspaceService;         // Contract 1: 工程、Filelist 与多 Target 快照
     lsp: LspRouterService;               // Contract 2: 多语言 LSP 路由器
@@ -656,6 +657,8 @@ declare module 'cordis' {
 
   interface Events {
     'activity/changed'(): void;
+    'settings/pagesChanged'(): void;
+    'settings/open'(id?: string, focus?: string): void;
     'workspace/snapshotChanged'(snapshot: TargetSnapshot): void;
     'analysis/revisionChanged'(ev: {
       providerId: string;

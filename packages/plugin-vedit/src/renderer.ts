@@ -4,6 +4,7 @@ import type {
   LspDiagnosticItem,
   PatchPreviewRequest,
 } from '@vplatform/contracts';
+import { preferences } from './preferences.js';
 import { createHighlightOverlay } from './highlightOverlay.js';
 import { createInlineCompletion } from './inlineCompletion.js';
 
@@ -718,8 +719,9 @@ function ensureScaffold(
       const end = textarea.selectionEnd ?? start;
       const before = textarea.value.slice(0, start);
       const after = textarea.value.slice(end);
-      textarea.value = `${before}  ${after}`;
-      textarea.setSelectionRange?.(start + 2, start + 2);
+      const indent = preferences.insertSpaces ? ' '.repeat(preferences.tabSize) : '\t';
+      textarea.value = before + indent + after;
+      textarea.setSelectionRange?.(start + indent.length, start + indent.length);
       textarea.dispatchEvent(new Event('input', { bubbles: true }));
     }
   });
@@ -802,6 +804,9 @@ export function renderFallbackEditorPanel(
   callbacks: EditorPanelCallbacks,
 ): void {
   const s = ensureScaffold(container, callbacks);
+  if (!callbacks.surface) {
+    s.textarea.style.tabSize = s.highlightPre.style.tabSize = String(preferences.tabSize);
+  }
 
   if (s.activeDoc?.documentId !== model.activeDoc?.documentId ||
       s.activeDoc?.version !== model.activeDoc?.version || s.activeDoc?.uri !== model.activeDoc?.uri) {

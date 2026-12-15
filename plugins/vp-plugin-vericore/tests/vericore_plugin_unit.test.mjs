@@ -506,6 +506,26 @@ function buildMinimalKernel({
   };
 }
 
+test('analysis settings command and provider navigate to the same registered page without launching a daemon', async t => {
+  const env = buildMinimalKernel({ toolAvailable: false, includeCommandAndWaveform: true });
+  t.after(() => env.root.fiber.dispose());
+  await env.init();
+  const opened = [];
+  let registered;
+  class Settings extends Service {
+    constructor(ctx) { super(ctx, 'settings'); }
+    registerPage(page) { registered = page; }
+    open(id) { opened.push(id); }
+  }
+  await env.root.use(Settings);
+  await env.root.use(VeriCorePlugin);
+  assert.equal(registered.id, 'vp-plugin-vericore');
+  await env.root.command.executeCommand('vericore.settings');
+  await env.diagProviders.get(registered.id).openSettings();
+  assert.deepEqual(opened, [registered.id, registered.id]);
+  assert.equal(env.daemonCalls.length, 0);
+});
+
 test('vp-plugin-vericore degrades cleanly with 0 errors when vericore-cli binary is absent', async () => {
   const env = buildMinimalKernel({ toolAvailable: false });
   await env.init();
