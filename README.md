@@ -8,10 +8,10 @@
 
 ## 快速启动（Linux x86_64）
 
-从同一个 Release 下载 `vplatform-<版本>-linux-x86_64.tar.zst` 和 `SHA256SUMS`，在有 X11 或 VNC 会话的机器上运行以下命令。将 `0.1.0` 改为下载的版本号。
+从同一个 Release 下载 `vplatform-<版本>-linux-x86_64.tar.zst` 和 `SHA256SUMS`，在有 X11 或 VNC 会话的机器上运行以下命令。将 `0.1.1` 改为下载的版本号。
 
 ```bash
-version=0.1.0
+version=0.1.1
 sha256sum --check --ignore-missing SHA256SUMS
 zstd -dc "vplatform-${version}-linux-x86_64.tar.zst" | tar -xf -
 cd "vplatform-${version}-linux-x86_64"
