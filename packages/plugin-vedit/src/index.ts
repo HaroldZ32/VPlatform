@@ -48,9 +48,18 @@ export { detectLanguageId, fileUriToPath, normalizeUri, pathToFileUri } from './
 export { highlightSourceToHtml } from './syntaxHighlight.js';
 export { renderFallbackEditorPanel, type MonacoRuntimeAdapter } from './renderer.js';
 
+interface FileSnapshot {
+  path: string;
+  uri: string;
+  text: string;
+  encoding?: string;
+  bom?: boolean;
+  revision?: string;
+}
+
 export interface FileBufferIO {
-  readText(pathOrUri: string, independent?: boolean, encoding?: string): Promise<{ path: string; uri: string; text: string; encoding?: string; bom?: boolean }>;
-  writeText(pathOrUri: string, text: string, encoding?: string, bom?: boolean): Promise<{ path: string; uri: string }>;
+  readText(pathOrUri: string, independent?: boolean, encoding?: string): Promise<FileSnapshot>;
+  writeText(pathOrUri: string, text: string, encoding?: string, bom?: boolean, expected?: FileSnapshot): Promise<{ path: string; uri: string }>;
 }
 
 export interface VEditPluginConfig {
@@ -289,14 +298,17 @@ export class VEditEditorService extends Service implements EditorService {
     }
     return {
       readText: async (pathOrUri, independent = false, encoding) =>
-        transport.request<{ path: string; independent: boolean; encoding?: string }, { path: string; uri: string; text: string; encoding?: string; bom?: boolean }>(
+        transport.request<{ path: string; independent: boolean; encoding?: string }, FileSnapshot>(
           'host/fs.readText',
           { path: pathOrUri, independent, ...(encoding && { encoding }) },
         ),
-      writeText: async (pathOrUri, text, encoding, bom) =>
-        transport.request<{ path: string; text: string; encoding?: string; bom?: boolean }, { path: string; uri: string }>(
+      writeText: async (pathOrUri, text, encoding, bom, expected) =>
+        transport.request<Record<string, unknown>, { path: string; uri: string }>(
           'host/fs.writeText',
-          { path: pathOrUri, text, ...(encoding && { encoding, bom }) },
+          {
+            path: pathOrUri, text, ...(encoding && { encoding, bom }),
+            ...(expected?.revision ? { expected_revision: expected.revision } : { expected_text: expected?.text }),
+          },
         ),
     };
   }
@@ -499,7 +511,7 @@ export class VEditEditorService extends Service implements EditorService {
         normalizeUri(current.uri || current.path) !== uri) {
       throw new Error(`'${doc.path}' changed on disk. Keep your edits and reopen the file to reconcile them before saving.`);
     }
-    await io.writeText(doc.path, textWritten, newEncoding ?? doc.encoding, newEncoding ? undefined : doc.bom);
+    await io.writeText(doc.path, textWritten, newEncoding ?? doc.encoding, newEncoding ? undefined : doc.bom, current);
     if (newEncoding) {
       doc.encoding = newEncoding;
       doc.bom = newEncoding === 'utf-8-bom' || newEncoding.startsWith('utf-16');

@@ -1028,6 +1028,32 @@ test('oversized RTL tokenizes visible blocks as the editor scrolls', async () =>
   }
 });
 
+test('save passes the preflight byte revision and keeps edits dirty if disk advances before write', async t => {
+  const path = '/proj/race.sv';
+  const env = createMockKernelForEditor(new Map());
+  await env.init();
+  t.after(() => env.root.fiber.dispose());
+  let reads = 0;
+  let write;
+  env.root.transport.request = async (method, params) => {
+    if (method === 'host/fs.readText') {
+      return { path, uri: 'file://' + path, text: 'original', encoding: 'gbk', bom: false, revision: String(++reads) };
+    }
+    write = params;
+    throw new Error('File changed on disk.');
+  };
+  await env.root.use(VEditEditorService, { openPanelOnStart: false });
+  const editor = env.root.editor;
+  const { uri } = await editor.openFile(path);
+  editor.updateBuffer(uri, 'edited');
+  await assert.rejects(editor.saveDocument(uri), /changed on disk/);
+  assert.equal(write.expected_revision, '2');
+  assert.equal(write.expected_text, undefined);
+  assert.equal(editor.getDocumentText(uri), 'edited');
+  assert.equal(editor.getDocumentState(uri).isDirty, true);
+  assert.ok(!env.lspNotified.some(e => e.method === 'textDocument/didSave'));
+});
+
 test('encoding changes protect dirty buffers and preserve the selected encoding on subsequent saves', async () => {
   const path = '/proj/local.sv';
   const uri = 'file://' + path;

@@ -144,7 +144,8 @@ fn host_fs_atomic_roundtrip_and_tool_resolve_precedence() {
         &mut reader,
         23,
         "host/fs.writeText",
-        json!({"path":legacy,"encoding":"utf-16le","text":opened["result"]["text"]}),
+        json!({"path":legacy,"encoding":"utf-16le","text":opened["result"]["text"],
+               "expected_revision":opened["result"]["revision"]}),
     );
     assert_eq!(utf16["result"]["encoding"], "utf-16le");
     assert_eq!(utf16["result"]["bytes"], 16);
@@ -159,6 +160,36 @@ fn host_fs_atomic_roundtrip_and_tool_resolve_precedence() {
     assert_eq!(reopened["result"]["text"], "// 中文\r\n");
     assert_eq!(reopened["result"]["bom"], true);
     assert_eq!(reopened["result"]["encoding"], "utf-16le");
+
+    // Equal decoded text with a different on-disk encoding must invalidate a save.
+    let old_bytes = fs::read(&legacy).unwrap();
+    for guard in [
+        json!({"expected_revision":opened["result"]["revision"]}),
+        json!({"expected_text":"stale text"}),
+    ] {
+        let mut request = guard;
+        request["path"] = json!(legacy);
+        request["text"] = json!("overwrite");
+        let stale = send_req(&mut writer, &mut reader, 25, "host/fs.writeText", request);
+        assert_eq!(stale["error"]["code"], -32047);
+        assert_eq!(fs::read(&legacy).unwrap(), old_bytes);
+    }
+    assert!(
+        !fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains("vplatform-tmp"))
+    );
+    let save = send_req(
+        &mut writer,
+        &mut reader,
+        26,
+        "host/fs.writeText",
+        json!({"path":legacy,"encoding":"utf-8-bom","text":"// 新内容",
+               "expected_revision":reopened["result"]["revision"]}),
+    );
+    assert_eq!(save["result"]["ok"], true);
+    assert_eq!(fs::read_to_string(&legacy).unwrap(), "\u{feff}// 新内容");
 
     // 3. Tool resolve: explicit wins over env; env works when explicit absent; missing degrades cleanly.
     let res_explicit = send_req(

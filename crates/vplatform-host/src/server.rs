@@ -42,6 +42,13 @@ use vp_workspace::{Env as WorkspaceEnv, FilelistScope, ResolutionStage, Workspac
 
 const MAX_FIM_IN_FLIGHT: usize = 4;
 
+// Fingerprint the original bytes, including any BOM. Keep the token local to this
+// host session and avoid sending two copies of a large buffer in the save frame.
+fn file_revision(bytes: &[u8]) -> String {
+    static HASH: std::sync::LazyLock<RandomState> = std::sync::LazyLock::new(RandomState::new);
+    format!("{:016x}", HASH.hash_one(bytes))
+}
+
 struct PublishedTree {
     snapshot_id: String,
     tree: Arc<WorkspaceTree>,
@@ -1004,6 +1011,7 @@ impl HostServer {
             "encoding": encoding,
             "bom": bom,
             "bytes": content.len(),
+            "revision": file_revision(&content),
             "lineCount": line_count,
         }))
     }
@@ -1032,16 +1040,17 @@ impl HostServer {
                 format!("parent directory does not exist: '{}'", parent.display()),
             ));
         }
-        if let Some(expected) = params.get("expected_text") {
-            let original = expected
-                .as_str()
-                .ok_or_else(|| (-32602, "expected_text must be a string".to_string()))?;
-            if path.is_symlink()
-                || std::fs::read(&path).as_deref().ok() != Some(original.as_bytes())
-            {
-                return Err((-32047, "File changed on disk. Reload before saving.".into()));
-            }
-        }
+        let expected = |key: &str| {
+            params
+                .get(key)
+                .map(|v| {
+                    v.as_str()
+                        .ok_or_else(|| (-32602, format!("{key} must be a string")))
+                })
+                .transpose()
+        };
+        let expected_revision = expected("expected_revision")?;
+        let expected_text = expected("expected_text")?;
         let existing_perms = std::fs::metadata(&path).ok().map(|m| m.permissions());
         // Atomic write via sibling temp file + rename so crashes never truncate source files.
         let file_name = path
@@ -1066,6 +1075,18 @@ impl HostServer {
                     tmp_path.display()
                 ),
             ));
+        }
+        // Recheck after staging the write, immediately before replacing the target.
+        if expected_revision.is_some() || expected_text.is_some() {
+            let unchanged = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+                && std::fs::read(&path).is_ok_and(|current| {
+                    expected_revision.is_none_or(|rev| file_revision(&current) == rev)
+                        && expected_text.is_none_or(|old| current == old.as_bytes())
+                });
+            if !unchanged {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err((-32047, "File changed on disk. Reload before saving.".into()));
+            }
         }
         if let Err(err) = std::fs::rename(&tmp_path, &path) {
             let _ = std::fs::remove_file(&tmp_path);
