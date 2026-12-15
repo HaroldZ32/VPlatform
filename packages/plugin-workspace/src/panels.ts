@@ -222,10 +222,24 @@ export function collapseAllFilesInContainer(container: HTMLElement | undefined):
   rebuildAndPaintVisible(s);
 }
 
-export function getExpandedDirsInContainer(container: HTMLElement | undefined): string[] {
+function resetFilesFilter(s: FilesPanelScaffold): void {
+  if (s.filterTimer) clearTimeout(s.filterTimer);
+  s.filterInput.value = '';
+  s.filterClearBtn.hidden = true;
+  s.uiState.filterText = '';
+}
+
+export function clearFilesFilterInContainer(container: HTMLElement | undefined): void {
+  const s = container && filesScaffolds.get(container);
+  if (!s || (!s.filterInput.value && !s.uiState.filterText)) return;
+  resetFilesFilter(s);
+  rebuildAndPaintVisible(s);
+}
+
+export function getExpandedDirsInContainer(container: HTMLElement | undefined, rootDir: string): string[] {
   if (!container) return [];
   const s = filesScaffolds.get(container);
-  if (!s) return [];
+  if (!s || s.uiState.rootDir !== rootDir) return [];
   return Array.from(s.uiState.expandedDirs).sort((a, b) => a.length - b.length);
 }
 
@@ -890,10 +904,7 @@ function ensureFilesScaffold(
   });
 
   filterClearBtn.addEventListener('click', () => {
-    filterInput.value = '';
-    scaffold.filterClearBtn.hidden = true;
-    scaffold.uiState.filterText = '';
-    rebuildAndPaintVisible(scaffold);
+    clearFilesFilterInContainer(container);
     filterInput.focus?.();
   });
 
@@ -940,6 +951,8 @@ export function renderFilesPanel(
   // Reset expansion state cleanly when switching to a different workspace root.
   if (s.uiState.rootDir !== model.rootDir) {
     s.uiState.rootDir = model.rootDir;
+    resetFilesFilter(s);
+    s.uiState.statusMessage = undefined;
     s.uiState.expandedDirs.clear();
     s.uiState.loadingDirs.clear();
     s.uiState.selectedPath = undefined;

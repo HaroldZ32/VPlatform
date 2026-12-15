@@ -797,7 +797,7 @@ test('scoped filelist rows reorder only within their owning scope without leakin
   });
 });
 
-test('WorkspacePlugin workspace.reload refreshes currently expanded directories after clearing lazy cache', async () => {
+test('WorkspacePlugin refreshes expanded directories and reveals the chosen folder despite late previews', async () => {
   class MiniEl {
     constructor(tag) {
       this.tagName = tag.toUpperCase();
@@ -857,6 +857,8 @@ test('WorkspacePlugin workspace.reload refreshes currently expanded directories 
     const panelFactories = new Map();
     let dirVersion = 1;
     let listDirCalls = 0;
+    let rootReads = 0;
+    let previewReads = 0;
     const notifications = new Map();
     class PreviewTransport extends Service {
       constructor(ctx) {
@@ -867,6 +869,7 @@ test('WorkspacePlugin workspace.reload refreshes currently expanded directories 
         return () => notifications.delete(method);
       }
       async request(method, params) {
+        previewReads++;
         assert.equal(params.snapshot_id, 'opening:/proj/next');
         if (method === 'host/workspace.listFiles') {
           assert.equal(params.max_depth, 0);
@@ -965,11 +968,15 @@ test('WorkspacePlugin workspace.reload refreshes currently expanded directories 
       getActiveSnapshot() {
         return snap;
       }
+      async openWorkspace() {
+        return { snapshot: snap };
+      }
       async reload() {
         dirVersion += 1;
         return snap;
       }
       async listFiles() {
+        rootReads++;
         return {
           rootDir: '/proj/lazy',
           filelistCount: 0,
@@ -1031,10 +1038,28 @@ test('WorkspacePlugin workspace.reload refreshes currently expanded directories 
       'expanded directory must show refreshed children instead of appearing empty',
     );
 
+    // IPC can deliver the open response before the preview notification.
+    notifications.get('workspace/opening')({ rootDir: snap.rootDir, snapshotId: 'opening:' + snap.rootDir });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(previewReads, 0, 'a late preview cannot replace the committed file tree');
+    const readsBeforeOpen = rootReads;
+    dirVersion++;
+    await root.command.executeCommand('workspace.open', '/proj/lazy/rtl');
+    assert.ok(rootReads > readsBeforeOpen, 'reopening refreshes Files even when the project snapshot is unchanged');
+    const findRow = (el, path) => el.title === path ? el : el.children.map(c => findRow(c, path)).find(Boolean);
+    assert.ok(findRow(container, '/proj/lazy/rtl/alu_v3.sv'));
+    assert.match(findRow(container, '/proj/lazy/rtl').className, /vp-tree-selected/);
+    await root.command.executeCommand('workspace.collapseAll');
+    const filter = container.children[0].children.find(el => el.className === 'vp-files-filter-bar').children[0];
+    filter.value = 'no-match';
+    filter.dispatchEvent('input');
+    await root.command.executeCommand('workspace.open', '/proj/lazy/rtl');
+    assert.equal(filter.value, '', 'a previous filter cannot hide the selected folder');
+    assert.equal(findRow(container, '/proj/lazy/rtl/alu_v3.sv')?.style.display, '');
+
     // Browse a different folder before its snapshot arrives, without changing the active target.
     notifications.get('workspace/opening')({ rootDir: '/proj/next', snapshotId: 'opening:/proj/next' });
     await new Promise((r) => setImmediate(r));
-    const findRow = (el, path) => el.title === path ? el : el.children.map(c => findRow(c, path)).find(Boolean);
     findRow(container, '/proj/next/src').dispatchEvent('click');
     await new Promise((r) => setImmediate(r));
     assert.ok(findRow(container, '/proj/next/src/next.sv'));

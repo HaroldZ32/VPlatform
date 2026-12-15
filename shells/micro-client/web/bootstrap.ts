@@ -6,6 +6,7 @@ import type {
   TargetSnapshot,
   ToolchainStatusItem,
   WorkspaceFilelistScope,
+  WorkspaceOpenResult,
 } from '@vplatform/contracts';
 import { InMemoryHostTransport, createWorkbenchKernel } from '@vplatform/kernel';
 import AiFixerPlugin from '@vplatform/plugin-ai-fixer';
@@ -412,7 +413,7 @@ async function main(): Promise<void> {
       workspaceStatusText = `Opening ${trimmed}...`;
       renderWelcomeState?.();
       focusOrOpenPanel('vp-workspace-files');
-      const opened = await ctx.workspace.openWorkspace(trimmed);
+      const opened = await ctx.command.executeCommand<WorkspaceOpenResult>('workspace.open', trimmed);
       const snap = opened.snapshot;
       workspaceStatusText = `Workspace ready: ${snap.rootDir} | target=${snap.targetName} | files=${snap.sourceFiles.length} | top=${snap.topModule ?? '(auto)'}`;
       if (opened.configWarnings.length) {
