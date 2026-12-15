@@ -22,7 +22,7 @@ events = [
 
 [services]
 provide = []
-consume = ["transport", "daemon", "workspace", "lsp", "hierarchy", "diagnostics", "waiver", "schematic", "ai", "command", "waveform"]
+consume = ["settings", "transport", "daemon", "workspace", "lsp", "hierarchy", "diagnostics", "waiver", "schematic", "ai", "command", "waveform"]
 
 [web]
 entry = "web/index.mjs"

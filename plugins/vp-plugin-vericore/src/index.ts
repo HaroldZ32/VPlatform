@@ -1,6 +1,6 @@
 import { BUILD, LINT, POLICY, RELOAD, STATUS, runJob, type FindingCounts } from './analysis.js';
 import { runtime, type PolicyResponse, type Runtime } from './policy.js';
-import { openPolicyDialog } from './settings.js';
+import { mountPolicySettings } from './settings.js';
 import { Context } from 'cordis';
 import { readModuleTree, traceDependencies } from './hierarchy.js';
 import type {
@@ -9,6 +9,7 @@ import type {
   Dispose,
   EvaluatedDiagnostic,
   ObjectAnchor,
+  SettingsPageContext,
   TargetSnapshot,
   ToolchainStatusItem,
   WaiverEntry,
@@ -132,7 +133,7 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
   let policy: PolicyResponse | undefined;
   let configureError: string | undefined;
   let failedSnapshotId: string | undefined;
-  let dialog: HTMLDialogElement | undefined;
+  let policyPage: SettingsPageContext | undefined;
   const setProgress = (snapshot: TargetSnapshot, message = '', running = false) => {
     if (disposed || snapshot.snapshotId !== ctx.workspace.getActiveSnapshot()?.snapshotId) return;
     progress = message ? { snapshotId: snapshot.snapshotId, running, message } : undefined;
@@ -186,7 +187,7 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
     configuredSnapshotId = failedSnapshotId = undefined;
     extensions.clear();
     policy = progress = undefined;
-    dialog?.close();
+    policyPage?.close();
     if (!disposed) ctx[Context.root].emit('analysis/progressChanged', PROVIDER_ID);
     clearAnalysisCaches();
   };
@@ -483,7 +484,7 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
   const syncWorkspaceSnapshot = (snapshot: TargetSnapshot): Promise<void> => {
     lastSnapshotId = snapshot.snapshotId;
     if (progress?.snapshotId !== lastSnapshotId) progress = undefined;
-    dialog?.close();
+    policyPage?.close();
     clearAnalysisCaches();
     const revision = transportRevision;
     snapshotSync = snapshotSync.then(async () => {
@@ -727,8 +728,7 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
     return run;
   };
 
-  const openSettings = async () => {
-    if (dialog?.open) { dialog.focus(); return; }
+  const mountSettings = async (host: HTMLElement, page: SettingsPageContext) => {
     const session = await activePolicy();
     const { snapshot, d, check } = session;
     const path = policyPath(snapshot);
@@ -737,7 +737,7 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
     const model = await readPolicy(d);
     check();
     if (!model?.policy || !Array.isArray(model.rules)) throw new Error('Missing engine rule catalog');
-    if (dialog?.open) { dialog.focus(); return; }
+    if (page.signal.aborted) return;
     const options = {
       path, model, original: original?.text, runtime: runtime(snapshot.rootDir),
       reload: () => applySettings(session),
@@ -745,15 +745,25 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
         text, original: options.original, prefs, onWritten: value => { options.original = value; },
       }),
     };
-    dialog = openPolicyDialog(options);
+    mountPolicySettings(host, page, options);
+    policyPage = page;
+    return () => { if (policyPage === page) policyPage = undefined; };
   };
+
+  const settings = ctx.get('settings');
+  settings?.registerPage({
+    id: PROVIDER_ID,
+    title: 'CI-VeriCore · Analysis',
+    mount: mountSettings,
+  });
+  const openSettings = async () => settings?.open(PROVIDER_ID);
 
   // 4. DiagnosticProvider.
   ctx.diagnostics.registerProvider({
     id: PROVIDER_ID,
     displayName: 'CI-VeriCore RTL Lint',
     getProgress: () => progress,
-    openSettings: () => openSettings(),
+    openSettings: settings ? openSettings : undefined,
     runAnalysis(snapshot) {
       const session = transportRevision;
       const checkTarget = () => {

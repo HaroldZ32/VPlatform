@@ -16,7 +16,7 @@ events = ["*"]
 
 [services]
 provide = []
-consume = ["transport", "command"]
+consume = ["settings", "transport", "command"]
 
 [web]
 entry = "dist/index.js"

@@ -16,7 +16,7 @@ events = ["*"]
 
 [services]
 provide = ["editor"]
-consume = ["transport", "lsp", "layout", "command", "diagnostics", "sourcemap", "hierarchy"]
+consume = ["settings", "transport", "lsp", "layout", "command", "diagnostics", "sourcemap", "hierarchy"]
 
 [web]
 entry = "dist/index.js"

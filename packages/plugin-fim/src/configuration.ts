@@ -1,12 +1,22 @@
+import type { SettingsPageContext } from '@vplatform/contracts';
 import type { FimConfigureParams, FimStatusResponse } from './index.js';
 
-export function mountFimConfiguration(
+export async function mountFimConfiguration(
   container: HTMLElement,
   readStatus: () => Promise<FimStatusResponse>,
   configure: (params: FimConfigureParams) => Promise<FimStatusResponse>,
-): () => void {
+  page: SettingsPageContext,
+): Promise<void | (() => void)> {
+  const initial = await readStatus();
+  if (page.signal.aborted) return;
   const form = document.createElement('form');
   form.className = 'vp-fim-settings';
+  const title = document.createElement('strong');
+  title.textContent = 'Inline Completion';
+  form.append(title);
+  let edited = false;
+  form.oninput = () => { edited = true; };
+  page.canLeave = () => !form.inert && (!edited || window.confirm('Discard unsaved completion settings?'));
   const label = (text: string, control: HTMLElement, flag = false) => {
     const element = document.createElement('label');
     element.className = flag ? 'vp-fim-flag' : 'vp-fim-field';
@@ -45,9 +55,8 @@ export function mountFimConfiguration(
   form.append(save, status, shortcut);
   container.append(form);
 
-  let mounted = true;
   const update = (value: FimStatusResponse) => {
-    if (!mounted) return;
+    if (page.signal.aborted) return;
     enabled.checked = value.enabled;
     protocol.value = value.protocol;
     endpoint.value = value.endpoint;
@@ -56,14 +65,14 @@ export function mountFimConfiguration(
     status.textContent = value.available ? 'Inline completion is ready.' : value.reason ?? 'Inline completion is unavailable.';
   };
   const showError = (error: unknown) => {
-    if (mounted) status.textContent = error instanceof Error ? error.message : String(error);
+    if (!page.signal.aborted) status.textContent = error instanceof Error ? error.message : String(error);
   };
-  save.disabled = true;
-  void readStatus().then(update, showError).finally(() => { save.disabled = false; });
+  update(initial);
   form.addEventListener('submit', (event) => {
     event.preventDefault();
     if (save.disabled) return;
     save.disabled = true;
+    form.inert = true;
     const apiKey = clearKey.checked ? null : key.value || undefined;
     key.value = '';
     clearKey.checked = false;
@@ -73,10 +82,12 @@ export function mountFimConfiguration(
       endpoint: endpoint.value,
       model: model.value,
       api_key: apiKey,
-    }).then(update, showError).finally(() => { save.disabled = false; });
+    }).then(value => {
+      edited = false;
+      update(value);
+    }, showError).finally(() => { save.disabled = form.inert = false; });
   });
   return () => {
-    mounted = false;
     key.value = '';
     form.remove();
   };

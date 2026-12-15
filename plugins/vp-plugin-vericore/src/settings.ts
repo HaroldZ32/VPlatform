@@ -1,3 +1,4 @@
+import type { SettingsPageContext } from '@vplatform/contracts';
 import { effective, limits, policyText, profiles, severities, type Override, type PolicyResponse, type Runtime } from './policy.js';
 
 interface Options {
@@ -30,29 +31,25 @@ function select(label: string, values: readonly string[], initial: string, chang
   return input;
 }
 
-export function openPolicyDialog(options: Options) {
+export function mountPolicySettings(host: HTMLElement, page: SettingsPageContext, options: Options) {
   const { policy, rules } = structuredClone(options.model);
   const prefs = { ...options.runtime };
   const initial = policyText(policy);
   const original = options.original;
   const dirty = () => policyText(policy) !== initial || options.original !== original;
-  const dialog = node('dialog');
-  dialog.className = 'vp-engine-policy';
-  dialog.ariaLabel = 'CI-VeriCore settings';
+  const panel = node('div');
+  panel.className = 'vp-engine-policy';
   const css = node('style', `
-    .vp-engine-policy { color:var(--vp-text); background:var(--vp-bg); border:1px solid var(--vp-border);
-      border-radius:8px; width:min(860px,94vw); padding:16px; font:inherit; }
-    .vp-engine-policy::backdrop { background:#0007; }
     .vp-engine-policy :is(header,nav,footer,section,label) { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
     .vp-engine-policy :is(header,footer) { justify-content:space-between; }
     .vp-engine-policy :is(nav,section) { margin:10px 0; }
     .vp-engine-policy nav button[aria-pressed=true] { color:var(--vp-accent); border-color:currentColor; }
     .vp-engine-policy :is(select,input,textarea) { font:inherit; padding:5px; color:inherit; background:var(--vp-surface);
       border:1px solid var(--vp-border); border-radius:4px; min-width:0; }
-    .vp-engine-policy main { height:min(51vh,520px); overflow:auto; border-block:1px solid var(--vp-border); }
+    .vp-engine-policy main { height:min(45vh,440px); overflow:auto; border-block:1px solid var(--vp-border); }
     .vp-engine-policy article { display:grid; grid-template-columns:minmax(145px,1fr) 85px 96px 96px; gap:6px;
       align-items:center; border-bottom:1px solid var(--vp-border); padding:7px 0; }
-    @media (max-width: 540px) { .vp-engine-policy article { grid-template-columns:1fr 1fr; } }
+    @media (max-width: 590px) { .vp-engine-policy article { grid-template-columns:1fr 1fr; } }
     .vp-engine-policy small { display:block; color:var(--vp-text-muted); line-height:1.5; overflow-wrap:anywhere; }
     .vp-engine-policy label { padding:6px 0; }
     .vp-engine-policy input[type=number] { margin-left:auto; width:130px; }
@@ -69,13 +66,13 @@ export function openPolicyDialog(options: Options) {
   const footer = node('footer');
   const message = node('output');
   const save = button('Review & save', () => show('Preview'));
-  const close = button('Close', () => dialog.close());
+  const unsaved = () => dirty() || JSON.stringify(prefs) !== JSON.stringify(options.runtime);
   const reload = button('Reload from disk', () => {
-    if ((dirty() || JSON.stringify(prefs) !== JSON.stringify(options.runtime)) && !window.confirm('Discard unsaved policy edits and reload?')) return;
+    if (unsaved() && !window.confirm('Discard unsaved policy edits and reload?')) return;
     void execute(options.reload);
   });
-  footer.append(message, reload, close, save);
-  dialog.append(css, header, node('small', options.path), tabs, tools, body, footer);
+  footer.append(message, reload, save);
+  panel.append(css, header, node('small', options.path), tabs, tools, body, footer);
   let pending = false;
   async function execute(work: () => Promise<void>) {
     if (pending) return;
@@ -84,7 +81,7 @@ export function openPolicyDialog(options: Options) {
     for (const el of [header, tabs, body, tools, footer]) el.inert = true;
     try {
       await work();
-      dialog.close();
+      page.close();
     } catch (error) {
       message.textContent = error instanceof Error ? error.message : String(error);
     } finally {
@@ -92,8 +89,7 @@ export function openPolicyDialog(options: Options) {
       for (const el of [header, tabs, body, tools, footer]) el.inert = false;
     }
   }
-  dialog.oncancel = e => { if (pending) e.preventDefault(); };
-  dialog.onclose = () => dialog.remove();
+  page.canLeave = () => !pending && (!unsaved() || window.confirm('Discard unsaved policy edits?'));
 
   let tab = 'Rules';
   let query = '';
@@ -244,8 +240,6 @@ export function openPolicyDialog(options: Options) {
       body.append(node('strong', 'Local preferences'), node('pre', JSON.stringify(prefs, null, 2)));
     }
   }
-  document.body.append(dialog);
+  host.append(panel);
   show(tab);
-  dialog.showModal();
-  return dialog;
 }

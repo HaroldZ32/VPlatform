@@ -7,7 +7,7 @@ const labels = new Map([
   ['Alt+arrowleft', 'Go Back'], ['Alt+arrowright', 'Go Forward'],
   ['Alt+Shift+d', 'Trace Drivers'], ['Alt+Shift+l', 'Trace Loads'],
 ]);
-const reserved = new Set(['Ctrl+Shift+f', 'Ctrl+Shift+m', 'Ctrl+Shift+p', 'Ctrl+p', 'Ctrl+o',
+const reserved = new Set(['Ctrl+,', 'Alt+\\', 'Ctrl+Shift+f', 'Ctrl+Shift+m', 'Ctrl+Shift+p', 'Ctrl+p', 'Ctrl+o',
   'Ctrl+Shift+o', 'Ctrl+Shift+i', 'Ctrl+Alt+c', 'Ctrl+z', 'Ctrl+y', 'Ctrl+c', 'Ctrl+v', 'Ctrl+x',
   'Ctrl+a', 'f1', 'f3', 'Shift+f3']);
 let overrides: Record<string, string> = {};

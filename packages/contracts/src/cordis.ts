@@ -19,6 +19,7 @@ import type {
   SchematicChangeReason,
   SchematicGraphChangeMode,
   SchematicService,
+  SettingsService,
   SourceMapService,
   TargetSnapshot,
   TaskService,
@@ -37,6 +38,7 @@ declare module 'cordis' {
     layout: LayoutService;
     i18n: LocalizationService;
     command: CommandService;
+    settings: SettingsService;
     contextMenu: ContextMenuService;
     workspace: WorkspaceService;
     lsp: LspRouterService;
@@ -54,6 +56,8 @@ declare module 'cordis' {
 
   interface Events {
     'activity/changed'(): void;
+    'settings/pagesChanged'(): void;
+    'settings/open'(id?: string, focus?: string): void;
     'workspace/snapshotChanged'(snapshot: TargetSnapshot): void;
     'workspace/assetsReloaded'(ev: {
       snapshotId: string;

@@ -180,14 +180,23 @@ export function apply(ctx: Context): void {
     activeGhost = undefined;
   });
 
-  ctx.get('layout')?.registerPanelComponent('fim-settings', (container) =>
-    mountFimConfiguration(container, getStatus, configure));
+  ctx.get('editor')?.registerInlineCompletionProvider?.(async ({ prefix, suffix }) => {
+    const result = await complete(prefix, suffix);
+    return result.ok ? result.completion : undefined;
+  });
+  const settings = ctx.get('settings');
+  settings?.registerPage({
+    id: name,
+    title: 'FIM · Inline Completion',
+    mount: (host, page) => mountFimConfiguration(host, getStatus, configure, page),
+  });
 
   ctx.command.registerCommand({
     id: 'fim.configure',
     title: 'FIM: Configure Endpoint & Protocol',
     category: 'FIM',
     handler: async (params: unknown) => {
+      if (params === undefined && settings) return settings.open(name);
       if (!params || typeof params !== 'object') {
         throw new Error('fim.configure requires a FimConfigureParams object');
       }
@@ -199,12 +208,7 @@ export function apply(ctx: Context): void {
     id: 'fim.openConfiguration',
     title: 'FIM: Open Inline Completion Settings',
     category: 'FIM',
-    handler: () => ctx.get('layout')?.openPanel({
-      id: 'vp-fim-settings',
-      title: 'Inline Completion',
-      component: 'fim-settings',
-      location: 'right',
-    }),
+    handler: () => settings?.open(name),
   });
 
   ctx.command.registerCommand({

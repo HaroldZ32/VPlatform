@@ -20,6 +20,16 @@ cd "vplatform-${version}-linux-x86_64"
 
 便携包附带 Electron、Rust 宿主和外部引擎适配层。项目所需的计算引擎和商业 EDA 工具可按需单独配置。无图形会话时可用 `./vplatform serve --stdio-mux` 连接远程客户端。用独立插件 SDK 开发扩展时，解压 `vplatform-sdk-<版本>.tar.gz`，按包内 `README-SDK.md` 使用 Node.js 22.13.0 或更新版本离线构建。
 
+## 插件设置
+
+用 **Edit → Plugin Settings…** 或 **Ctrl+,** 打开统一设置窗口。命令面板也可搜索 `Plugin Settings`。左侧列出已激活插件的设置页，工程和分析工具原有的设置入口会直接选中对应页面。
+
+- **VEdit · Editor** 可筛选显示、换行、缩进、光标和补全选项。修改立即应用到打开的代码编辑器，偏好保存在当前用户的本地存储中。字号设为 0 时跟随工作台。启用缩进检测时，文件内容优先，设置的制表宽度和空格选项作为后备值。修改缩进偏好不会重写源文件。
+- **VEdit · Keyboard Shortcuts** 可重新绑定快捷键。恢复编辑器默认设置会保留快捷键。
+- **FIM · Inline Completion** 默认关闭。在标准编辑器中用 `Alt+\` 请求补全。分析规则页在相应插件激活后出现，需打开工程并连接支持规则配置的引擎。
+
+对比视图保持逐行对齐。基础文本编辑器仅使用手动缩进设置。添加插件页面请参考[插件设置页接口](./docs/architecture/02-plugin-extension-spec.md#plugin-settings)。
+
 ## 工程导入与多 Target 设置
 
 用 **Open Folder** 选择工程根目录，再用 **Import .f** 选择共享 filelist。未指定 filelist 时会预览根目录的 `*.f` 和 `*.F`，第一次手动导入只保存选中的文件。已配置的工程可以用 **File → Open Project File…** 或 `./vplatform --workspace /path/to/vplatform.toml` 打开。**Ctrl+O** 单独编辑文件，无需加载工程，也不会自动导入 filelist。

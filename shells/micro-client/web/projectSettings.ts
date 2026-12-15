@@ -6,6 +6,7 @@ interface DialogOptions {
   pickDirectory?: () => Promise<string | null>;
   save: (settings: ProjectSettings) => Promise<void>;
   cancel: () => void;
+  onEdit: () => void;
   onError: (error: unknown) => void;
 }
 
@@ -25,6 +26,7 @@ export function renderProjectSettings(dialog: HTMLElement, options: DialogOption
   path.className = 'vp-project-config-path';
   const form = document.createElement('form');
   form.className = 'vp-modal-form vp-project-settings';
+  form.oninput = options.onEdit;
   const grid = document.createElement('div');
   grid.className = 'vp-project-settings-grid';
   const error = document.createElement('div');
@@ -81,6 +83,7 @@ export function renderProjectSettings(dialog: HTMLElement, options: DialogOption
       const browse = button('Add…', async () => {
         try {
           const paths = await pick();
+          if (paths.length) options.onEdit();
           area.value = entries([area.value, ...paths.map(relative)].join('\n')).join('\n');
         } catch (err) { fail(err); }
       });
@@ -111,6 +114,7 @@ export function renderProjectSettings(dialog: HTMLElement, options: DialogOption
   const actions = document.createElement('div');
   actions.className = 'vp-modal-actions';
   const fresh = button('New Target', () => {
+    options.onEdit();
     target.value = '';
     target.placeholder = 'e.g. sim';
     kind.value = snap.kind === 'lint' ? 'sim' : 'lint';

@@ -37,6 +37,7 @@ import {
 } from './renderer.js';
 
 import { modules, problemsView, problemPanel, mergeDiagnostics, type Jump, type Problem } from './problems.js';
+import { applyIndentation, mountPreferences, preferences } from './preferences.js';
 import { shortcut, shortcutPanel } from './shortcuts.js';
 export { shortcut } from './shortcuts.js';
 import { EditorGroup, EditorGroups, type Edge } from './groups.js';
@@ -264,6 +265,18 @@ export class VEditEditorService extends Service implements EditorService {
     ctx.on('editor/inlineCompletionCancelled', () => {
       this.cancelCompletions();
     });
+    const settings = ctx.get('settings');
+    settings?.registerPage({
+      id: 'vedit.editor', title: 'VEdit · Editor',
+      mount: host => mountPreferences(host, indentation => {
+        if (indentation) for (const model of this.models.values()) applyIndentation(model);
+        for (const group of this.groups.all) {
+          if (group.surface) group.surface.applyPreferences();
+          else if (group.element) this.renderGroup(group);
+        }
+      }, !this.cfg.useMonaco),
+    });
+    settings?.registerPage({ id: 'vedit.shortcuts', title: 'VEdit · Keyboard Shortcuts', mount: shortcutPanel });
     this.registerCommands(ctx);
     this.registerPanels(ctx);
   }
@@ -1790,7 +1803,7 @@ export class VEditEditorService extends Service implements EditorService {
         this.flushPendingDidChange(doc);
         const targetUri = doc.uri;
         const expectedVersion = doc.version;
-        const options = this.surface?.indentOptions() ?? { tabSize: 4, insertSpaces: true };
+        const options = this.surface?.indentOptions() ?? { tabSize: preferences.tabSize, insertSpaces: preferences.insertSpaces };
         const edits =
           (await ctx.get('lsp')?.request<
             unknown,
@@ -1872,7 +1885,6 @@ export class VEditEditorService extends Service implements EditorService {
     const layout = ctx.get('layout');
     if (!layout) return;
 
-    layout.registerPanelComponent('vedit-shortcuts', shortcutPanel);
     layout.registerPanelComponent('vedit-problems', el => {
       this.lastProblemsKey = undefined;
       this.problems = problemsView(el, span => void this.openSpan(span));

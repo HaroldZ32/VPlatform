@@ -8,13 +8,14 @@ import 'monaco-editor/esm/vs/basic-languages/yaml/yaml.contribution.js';
 import 'monaco-editor/esm/vs/basic-languages/shell/shell.contribution.js';
 import * as tm from 'vscode-textmate';
 import * as onig from 'vscode-oniguruma';
+import { preferences } from './preferences.js';
 import { hdlTokens } from './hdlTokens.js';
 import { SV_KEYWORDS, SV_TYPES, VHDL_KEYWORDS, VHDL_TYPES } from './syntaxHighlight.js';
 
 export { monaco };
 const { languages, editor } = monaco;
 const root = document.documentElement;
-export const fontSize = () => parseInt(getComputedStyle(root).getPropertyValue('--vp-code-font-size'), 10) || 13;
+export const fontSize = () => preferences.fontSize || parseInt(getComputedStyle(root).getPropertyValue('--vp-code-font-size'), 10) || 13;
 export const options = (): monaco.editor.IStandaloneEditorConstructionOptions => ({
   automaticLayout: true, minimap: { enabled: false }, scrollBeyondLastLine: false,
   fontSize: fontSize(), fontFamily: getComputedStyle(root).getPropertyValue('--vp-font-mono').trim(),

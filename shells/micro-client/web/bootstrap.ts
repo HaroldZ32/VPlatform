@@ -10,6 +10,7 @@ import type {
 import { InMemoryHostTransport, createWorkbenchKernel } from '@vplatform/kernel';
 import AiFixerPlugin from '@vplatform/plugin-ai-fixer';
 import ChipInsightPlugin from '@vplatform/plugin-chipinsight';
+import FimPlugin from '@vplatform/plugin-fim';
 import SchematicPlugin from '@vplatform/plugin-schematic';
 import SearchPlugin from '@vplatform/plugin-search';
 import TerminalPlugin from '@vplatform/plugin-terminal';
@@ -20,6 +21,7 @@ import WaveformPlugin from '@vplatform/plugin-waveform';
 import WorkspacePlugin from '@vplatform/plugin-workspace';
 import { installActivity, LOG_PANEL } from './activity.js';
 import { ICONS } from './icons.js';
+import { installPluginSettings } from './pluginSettings.js';
 import { renderProjectSettings } from './projectSettings.js';
 import {
   PRODUCT_THEMES,
@@ -114,6 +116,7 @@ async function main(): Promise<void> {
 
   ctx.on('i18n/changed', locale => { document.documentElement.lang = locale; });
   installActivity(ctx);
+  installPluginSettings(ctx);
   window.addEventListener('error', ev => {
     ctx.activity.failure('Renderer', 'Unhandled error', ev.error ?? ev.message);
   });
@@ -128,6 +131,7 @@ async function main(): Promise<void> {
   };
   // Mount in spatial order so VEdit establishes the center stage, then left/bottom dock cleanly around it.
   await mount('VEditEditorService', () => ctx.use(VEditEditorService, { useMonaco: true }));
+  await mount('FimPlugin', () => ctx.use(FimPlugin));
   await mount('WorkspacePlugin', () => ctx.use(WorkspacePlugin));
   await mount('ChipInsightPlugin', () => ctx.use(ChipInsightPlugin));
   await mount('SearchPlugin', () => ctx.use(SearchPlugin, { openPanelOnStart: true }));
@@ -359,32 +363,45 @@ async function main(): Promise<void> {
   }
 
   function projectSettings(focus?: unknown): void {
-    const snapshot = ctx.workspace.getActiveSnapshot();
-    if (!snapshot) {
-      showToast('Open a workspace folder before saving a project.');
-      return;
-    }
-    if (!overlayDialog || !overlayBackdrop) return;
-    overlayBackdrop.hidden = false;
-    renderProjectSettings(overlayDialog, {
-      snapshot,
-      pickFilelists: window.vplatformBridge?.openFilelistsDialog,
-      pickDirectory: window.vplatformBridge?.openFolderDialog,
-      cancel: closeOverlay,
-      onError: error => ctx.activity.failure('Project Settings', 'Could not update project', error),
-      save: async (settings) => {
-        if (!ctx.workspace.saveProject) throw new Error('Project settings require a newer workspace service.');
-        const result = await ctx.workspace.saveProject(settings);
-        closeOverlay();
-        updateStatusBar();
-        focusOrOpenPanel(focus === 'topModule' ? 'vp-chipinsight-hierarchy' : 'vp-workspace-project');
-        const warnings = result.snapshot.diagnostics.length;
-        showToast(`Saved vplatform.toml · ${result.snapshot.targetName}` +
-          (warnings ? ` · ${warnings} issue(s) in Project` : ''), 5000, warnings ? 'error' : 'info');
-      },
-    });
-    if (focus === 'topModule') overlayDialog.querySelector<HTMLInputElement>('[name=topModule]')?.select();
+    ctx.settings.open('workspace.project', focus === 'topModule' ? focus : undefined);
   }
+
+  ctx.settings.registerPage({
+    id: 'workspace.project',
+    title: 'Project & Libraries',
+    mount(host, page) {
+      const snapshot = ctx.workspace.getActiveSnapshot();
+      if (!snapshot) throw new Error('Open a workspace folder before saving a project.');
+      let edited = false;
+      page.canLeave = () => !host.inert && (!edited || window.confirm('Discard unsaved project settings?'));
+      renderProjectSettings(host, {
+        onEdit: () => { edited = true; },
+        snapshot,
+        pickFilelists: window.vplatformBridge?.openFilelistsDialog,
+        pickDirectory: window.vplatformBridge?.openFolderDialog,
+        cancel: page.close,
+        onError: error => ctx.activity.failure('Project Settings', 'Could not update project', error),
+        save: async (settings) => {
+          if (!ctx.workspace.saveProject) throw new Error('Project settings require a newer workspace service.');
+          host.inert = true;
+          const result = await ctx.workspace.saveProject(settings).finally(() => { host.inert = false; });
+          page.close();
+          updateStatusBar();
+          focusOrOpenPanel(page.focus === 'topModule' ? 'vp-chipinsight-hierarchy' : 'vp-workspace-project');
+          const warnings = result.snapshot.diagnostics.length;
+          showToast(`Saved vplatform.toml · ${result.snapshot.targetName}` +
+            (warnings ? ` · ${warnings} issue(s) in Project` : ''), 5000, warnings ? 'error' : 'info');
+        },
+      });
+      if (page.focus === 'topModule') host.querySelector<HTMLInputElement>('[name=topModule]')?.select();
+      host.onkeydown = event => {
+        if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+          event.preventDefault();
+          host.querySelector('form')?.requestSubmit();
+        }
+      };
+    },
+  });
 
   let openingPath: string | undefined;
   async function openWorkspacePath(targetPath: string): Promise<void> {
@@ -989,9 +1006,8 @@ async function main(): Promise<void> {
         },
       });
       return [
-        { label: 'VEdit Keyboard Shortcuts…', action: () => {
-          ctx.layout.openPanel({ id: 'vp-vedit-keys', title: 'VEdit Shortcuts', component: 'vedit-shortcuts', location: 'center' });
-        } },
+        { label: 'Plugin Settings…', shortcut: 'Ctrl+,', action: () => ctx.settings.open() },
+        { separator: true },
         edit('Undo', 'Ctrl+Z', 'undo'), edit('Redo', 'Ctrl+Y', 'redo'),
         edit('Cut', 'Ctrl+X', 'cut'), edit('Copy', 'Ctrl+C', 'copy'), edit('Paste', 'Ctrl+V', 'paste'),
         edit('Select All', 'Ctrl+A', 'selectAll'),
@@ -1100,6 +1116,7 @@ async function main(): Promise<void> {
             !c.id.startsWith('terminal.') &&
             !c.id.startsWith('schematic.') &&
             !c.id.startsWith('waveform.') &&
+            !c.id.startsWith('fim.') &&
             !c.id.startsWith('ai.'),
         );
       return [
@@ -1572,11 +1589,11 @@ async function main(): Promise<void> {
       closeOverlay();
       return;
     }
-    if (overlayDialog?.querySelector('.vp-project-settings')) {
-      if (mod && ev.key.toLowerCase() === 's') {
-        ev.preventDefault();
-        overlayDialog.querySelector('form')?.requestSubmit();
-      }
+    if (mod && !ev.altKey && ev.key === ',') {
+      ev.preventDefault();
+      closeMenus();
+      closeOverlay();
+      ctx.settings.open();
       return;
     }
     if ((ev.target instanceof Element && ev.target.closest('.vp-editor-group')) || ev.key === 'F6') {
