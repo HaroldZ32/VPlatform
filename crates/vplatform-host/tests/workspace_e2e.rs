@@ -424,6 +424,11 @@ fn host_workspace_lazy_dir_multi_filelist_and_fs_crud_e2e() {
 fn project_file_round_trip_keeps_sim_and_lint_libraries_separate() {
     let dir = TempDir::new().unwrap();
     let root = dir.path();
+    let user_dir = root.join(".config/vplatform");
+    fs::create_dir_all(&user_dir).unwrap();
+    let user_config = user_dir.join("vplatform.toml");
+    let personal = "[ui]\ntheme = \"bohe\"\nfont_size = 16\nvnc_crisp = false\n";
+    fs::write(&user_config, personal).unwrap();
     for (name, text) in [
         ("rtl.f", "top.sv\n"),
         ("sim.f", "tb.sv\n"),
@@ -441,6 +446,7 @@ fn project_file_round_trip_keeps_sim_and_lint_libraries_separate() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_vplatform-host"))
         .arg("serve")
         .env("HOME", root)
+        .env("XDG_CONFIG_HOME", root.join(".config"))
         .env("PDK_TEST", "first")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -478,8 +484,7 @@ fn project_file_round_trip_keeps_sim_and_lint_libraries_separate() {
         "snapshotId": imported["result"]["snapshot"]["snapshotId"],
         "targetName":"lint", "kind":"lint", "makeDefault":true, "topModule":"top",
         "projectFilelists":["rtl.f"], "targetFilelists":[],
-        "libSearchPaths":["$PDK_TEST", "second"], "libNames":["cells","cells.lib"],
-        "theme":"bohe", "fontSize":16, "vncCrisp":false
+        "libSearchPaths":["$PDK_TEST", "second"], "libNames":["cells","cells.lib"]
     });
     let saved = call("host/workspace.saveProject", edit.clone());
     let lint = &saved["result"]["snapshot"];
@@ -523,6 +528,8 @@ fn project_file_round_trip_keeps_sim_and_lint_libraries_separate() {
         snap["projectUi"],
         json!({"theme":"bohe","fontSize":16,"vncCrisp":false})
     );
+    assert!(!fs::read_to_string(&config).unwrap().contains("[ui]"));
+    assert_eq!(fs::read_to_string(&user_config).unwrap(), personal);
     assert_eq!(snap["libSearchPaths"], json!(["$PDK_TEST", "second"]));
     assert_eq!(snap["libdbPaths"], lint["libdbPaths"]);
     assert_eq!(snap["filelists"], lint["filelists"]);

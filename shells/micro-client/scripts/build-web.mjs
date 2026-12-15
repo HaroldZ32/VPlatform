@@ -52,8 +52,24 @@ await esbuild.build({
   platform: 'browser',
   target: 'es2022',
   external: ['cordis', '@vplatform/contracts'],
+  loader: { '.ttf': 'file' },
   outfile: path.join(OUT_WEB, 'bootstrap.mjs'),
 });
+
+// VEdit assets are local to the workbench, including the editor worker and regex engine.
+const vedit = path.resolve(SHELL_ROOT, '../../packages/plugin-vedit');
+const modules = path.join(vedit, 'node_modules');
+await esbuild.build({
+  entryPoints: [path.join(modules, 'monaco-editor/esm/vs/editor/editor.worker.js')],
+  bundle: true, format: 'iife', platform: 'browser', target: 'es2022',
+  outfile: path.join(OUT_WEB, 'editor.worker.js'),
+});
+fs.cpSync(path.join(vedit, 'syntaxes'), path.join(OUT_WEB, 'syntaxes'), { recursive: true });
+fs.copyFileSync(path.join(modules, 'vscode-oniguruma/release/onig.wasm'), path.join(OUT_WEB, 'onig.wasm'));
+const notices = ['monaco-editor/LICENSE', 'monaco-editor/ThirdPartyNotices.txt',
+  'vscode-textmate/LICENSE.md', 'vscode-oniguruma/LICENSE.txt', 'vscode-oniguruma/NOTICES.txt', 'diff/LICENSE'];
+fs.writeFileSync(path.join(OUT_WEB, 'editor-notices.txt'), notices.map(file =>
+  file + '\n' + fs.readFileSync(path.join(modules, file), 'utf8')).join('\n\n'));
 
 // 3. Emit static HTML (with exact CSP SHA-256 hash for inline importmap), styles, and dockview CSS.
 const rawHtml = fs.readFileSync(path.join(SHELL_ROOT, 'web', 'index.html'), 'utf8');
@@ -67,7 +83,8 @@ fs.writeFileSync(
   rawHtml.replace('__IMPORTMAP_SHA256__', importmapHash),
   'utf8',
 );
-fs.copyFileSync(path.join(SHELL_ROOT, 'web', 'styles.css'), path.join(OUT_WEB, 'styles.css'));
+fs.writeFileSync(path.join(OUT_WEB, 'styles.css'), ['styles.css', 'compareTwo.css', 'vedit.css']
+  .map(file => fs.readFileSync(path.join(SHELL_ROOT, 'web', file), 'utf8')).join('\n'));
 
 const dockviewCssCandidates = [
   path.resolve(SHELL_ROOT, 'node_modules/dockview-core/dist/styles/dockview.css'),

@@ -97,6 +97,12 @@ pub struct Provenance {
 }
 
 impl Provenance {
+    pub(crate) fn is_from_user(&self, key: &str) -> bool {
+        self.entries
+            .get(key)
+            .is_some_and(|entry| entry.source == ConfigSource::User)
+    }
+
     pub fn record_layer(&mut self, source: ConfigSource, layer: &Value) {
         let mut leaves = Vec::new();
         flatten_json("", layer, &mut leaves);

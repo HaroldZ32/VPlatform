@@ -8,6 +8,7 @@ import {
   type EditorDecorationSpec,
   type EditorDocumentState,
   type EditorService,
+  type EvaluatedDiagnostic,
   type InlayHintItem,
   type LspDiagnosticItem,
   type LspPublishDiagnosticsParams,
@@ -30,19 +31,27 @@ import {
   scrollFallbackEditorToPosition,
   triggerFallbackInlineCompletion,
   type EditorContextMenuInfo,
+  type EditorPanelCallbacks,
   type MonacoRuntimeAdapter,
 } from './renderer.js';
+
+import { modules, problemsView, problemPanel, mergeDiagnostics, type Jump, type Problem } from './problems.js';
+import { shortcut, shortcutPanel } from './shortcuts.js';
+export { shortcut } from './shortcuts.js';
+import { traceSignal } from './trace.js';
+import type { Comparison } from './compare.js';
 
 export { detectLanguageId, fileUriToPath, normalizeUri, pathToFileUri } from './languageDetect.js';
 export { highlightSourceToHtml } from './syntaxHighlight.js';
 export { renderFallbackEditorPanel, type MonacoRuntimeAdapter } from './renderer.js';
 
 export interface FileBufferIO {
-  readText(pathOrUri: string, independent?: boolean): Promise<{ path: string; uri: string; text: string }>;
-  writeText(pathOrUri: string, text: string): Promise<{ path: string; uri: string }>;
+  readText(pathOrUri: string, independent?: boolean, encoding?: string): Promise<{ path: string; uri: string; text: string; encoding?: string; bom?: boolean }>;
+  writeText(pathOrUri: string, text: string, encoding?: string, bom?: boolean): Promise<{ path: string; uri: string }>;
 }
 
 export interface VEditPluginConfig {
+  readonly useMonaco?: boolean;
   /** Line threshold above which `didChange` notifications are debounced (default: 2000). */
   readonly largeFileLineThreshold?: number;
   /** Byte threshold above which `didChange` notifications are debounced (default: 131072 = 128 KiB). */
@@ -66,6 +75,9 @@ interface InternalDoc {
   languageId: string;
   text: string;
   savedText: string;
+  encoding?: string;
+  bom?: boolean;
+  highlight?: boolean;
   lines: string[];
   version: number;
   activeRange?: LspRange0Based;
@@ -127,6 +139,19 @@ export class VEditEditorService extends Service implements EditorService {
   }>();
   private nextDocumentId = 0;
   private saveError: string | undefined;
+  private surface?: ReturnType<typeof import('./surface.js').createSurface>;
+  private callbacks?: EditorPanelCallbacks;
+  private providerProblems: Problem[] = [];
+  private readonly lspItems = new Map<string, Map<string, LspDiagnosticItem[]>>();
+  private readonly providerItems = new Map<string, LspDiagnosticItem[]>();
+  private readonly back: LspRange0Based[] = [];
+  private readonly forward: LspRange0Based[] = [];
+  private problems?: ReturnType<typeof problemsView>;
+  private diagnosticGeneration = 0;
+  private traceGeneration = 0;
+  private resultsHost?: HTMLElement;
+  private results?: Awaited<ReturnType<typeof traceSignal>>;
+  private moduleCache?: { uri: string; text: string; ranges: ReturnType<typeof modules> };
   private readonly diagnosticsByUri = new Map<string, LspDiagnosticItem[]>();
   private readonly decorationLayers = new Map<string, EditorDecorationSpec[]>();
   private readonly inlayProviders = new Map<
@@ -165,6 +190,8 @@ export class VEditEditorService extends Service implements EditorService {
         this.pendingDiff.resolve('rejected');
         this.pendingDiff = undefined;
       }
+      this.surface?.dispose();
+      this.surface = undefined;
       this.cfg.monacoAdapter?.dispose();
       if (this.container) cancelFallbackInlineCompletion(this.container);
       this.container = undefined;
@@ -176,10 +203,12 @@ export class VEditEditorService extends Service implements EditorService {
       lsp.onNotification<LspPublishDiagnosticsParams>('textDocument/publishDiagnostics', (ev) => {
         if (this.disposed) return;
         const uri = normalizeUri(ev.params.uri);
-        this.diagnosticsByUri.set(uri, ev.params.diagnostics ?? []);
-        if (this.cfg.monacoAdapter) {
-          this.cfg.monacoAdapter.setDiagnostics(uri, ev.params.diagnostics ?? []);
-        }
+        const doc = this.docs.get(uri);
+        if (doc && ev.params.version != null && ev.params.version < doc.version) return;
+        const servers = this.lspItems.get(uri) ?? new Map<string, LspDiagnosticItem[]>();
+        servers.set(ev.serverId, ev.params.diagnostics ?? []);
+        this.lspItems.set(uri, servers);
+        this.mergeItems(uri);
         this.rerender();
       });
     }
@@ -207,7 +236,21 @@ export class VEditEditorService extends Service implements EditorService {
       }
     });
 
+    ctx.on('workspace/snapshotChanged', () => {
+      this.diagnosticGeneration++;
+      this.lastProblemsKey = undefined;
+      this.providerProblems = [];
+      this.providerItems.clear();
+      this.lspItems.clear();
+      this.diagnosticsByUri.clear();
+      this.traceGeneration++;
+      this.results = undefined;
+      this.renderResults();
+      this.rerender();
+      void this.refreshActiveDocumentDiagnosticsFromProviders();
+    });
     ctx.on('editor/inlineCompletionCancelled', () => {
+      this.surface?.cancel();
       if (this.container) cancelFallbackInlineCompletion(this.container);
     });
     this.registerCommands(ctx);
@@ -221,15 +264,15 @@ export class VEditEditorService extends Service implements EditorService {
       throw new Error('HostTransport unavailable for file I/O');
     }
     return {
-      readText: async (pathOrUri, independent = false) =>
-        transport.request<{ path: string; independent: boolean }, { path: string; uri: string; text: string }>(
+      readText: async (pathOrUri, independent = false, encoding) =>
+        transport.request<{ path: string; independent: boolean; encoding?: string }, { path: string; uri: string; text: string; encoding?: string; bom?: boolean }>(
           'host/fs.readText',
-          { path: pathOrUri, independent },
+          { path: pathOrUri, independent, ...(encoding && { encoding }) },
         ),
-      writeText: async (pathOrUri, text) =>
-        transport.request<{ path: string; text: string }, { path: string; uri: string }>(
+      writeText: async (pathOrUri, text, encoding, bom) =>
+        transport.request<{ path: string; text: string; encoding?: string; bom?: boolean }, { path: string; uri: string }>(
           'host/fs.writeText',
-          { path: pathOrUri, text },
+          { path: pathOrUri, text, ...(encoding && { encoding, bom }) },
         ),
     };
   }
@@ -295,6 +338,7 @@ export class VEditEditorService extends Service implements EditorService {
       languageId,
       text: loaded.text,
       savedText: loaded.text,
+      encoding: loaded.encoding, bom: loaded.bom,
       lines: splitLines(loaded.text),
       version: 1,
       pendingLspSync: false,
@@ -326,6 +370,7 @@ export class VEditEditorService extends Service implements EditorService {
     span: SourceSpan1Based | LspRange0Based,
     opts?: { focus?: boolean; highlight?: boolean },
   ): Promise<void> {
+    const previous = (opts?.focus ?? true) ? this.cursorRange() : undefined;
     const targetPath = isOneBasedSpan(span) ? span.file : fileUriToPath(span.uri);
     const state = await this.openFile(targetPath, { focus: opts?.focus ?? true });
     const doc = this.docs.get(state.uri);
@@ -335,12 +380,18 @@ export class VEditEditorService extends Service implements EditorService {
       ? toLspRange(span, doc.uri, (line1) => doc.lines[line1 - 1])
       : span;
 
-    doc.activeRange = lspRange;
+    if (previous) {
+      this.back.push(previous);
+      if (this.back.length > 200) this.back.shift();
+      this.forward.length = 0;
+    }
+    doc.activeRange = { ...lspRange };
+    doc.highlight = opts?.highlight ?? true;
     if (opts?.focus ?? true) {
       this.activeUri = doc.uri;
     }
     this.rerender();
-    if (opts?.focus ?? true) {
+    if (!this.surface && (opts?.focus ?? true)) {
       scrollFallbackEditorToPosition(this.container, lspRange.start.line, lspRange.start.character);
     }
   }
@@ -351,6 +402,7 @@ export class VEditEditorService extends Service implements EditorService {
     if (!doc) {
       throw new Error(`Document not open in VEdit: '${uri}'`);
     }
+    doc.activeRange = undefined;
     doc.text = text;
     doc.lines = splitLines(text);
     doc.version += 1;
@@ -412,16 +464,21 @@ export class VEditEditorService extends Service implements EditorService {
     return result;
   }
 
-  private async writeSnapshot(doc: InternalDoc, textWritten: string): Promise<EditorDocumentState> {
+  private async writeSnapshot(doc: InternalDoc, textWritten: string, newEncoding?: string): Promise<EditorDocumentState> {
     const uri = doc.uri;
     if (this.disposed || this.docs.get(uri) !== doc) return this.toState(doc);
     const io = this.getFsIo();
-    const current = await io.readText(doc.path);
+    const current = await io.readText(doc.path, false, doc.encoding);
     if (this.disposed || this.docs.get(uri) !== doc) return this.toState(doc);
-    if (current.text !== doc.savedText || normalizeUri(current.uri || current.path) !== uri) {
+    if (current.text !== doc.savedText || (doc.bom !== undefined && current.bom !== undefined && current.bom !== doc.bom) ||
+        normalizeUri(current.uri || current.path) !== uri) {
       throw new Error(`'${doc.path}' changed on disk. Keep your edits and reopen the file to reconcile them before saving.`);
     }
-    await io.writeText(doc.path, textWritten);
+    await io.writeText(doc.path, textWritten, newEncoding ?? doc.encoding, newEncoding ? undefined : doc.bom);
+    if (newEncoding) {
+      doc.encoding = newEncoding;
+      doc.bom = newEncoding === 'utf-8-bom' || newEncoding.startsWith('utf-16');
+    }
     doc.savedText = textWritten;
     if (this.disposed || this.docs.get(uri) !== doc) return this.toState(doc);
 
@@ -455,7 +512,10 @@ export class VEditEditorService extends Service implements EditorService {
       this.pendingDiff.resolve('rejected');
     }
     this.ctx[Context.root].emit('editor/documentClosed', this.toState(doc));
+    this.lastProblemsKey = undefined;
     this.diagnosticsByUri.delete(uri);
+    this.lspItems.delete(uri);
+    this.providerItems.delete(uri);
     const lsp = this.ctx.get('lsp');
     lsp?.notify(doc.languageId, 'textDocument/didClose', {
       textDocument: { uri: doc.uri },
@@ -517,6 +577,8 @@ export class VEditEditorService extends Service implements EditorService {
         const loaded = await this.getFsIo().readText(path);
         if (this.disposed || this.docs.get(uri) !== doc || doc.version !== version) return;
         doc.savedText = loaded.text;
+        doc.encoding = loaded.encoding;
+        doc.bom = loaded.bom;
         this.updateBuffer(uri, loaded.text);
       }));
       for (const refresh of refreshes) {
@@ -604,15 +666,34 @@ export class VEditEditorService extends Service implements EditorService {
 
   private async refreshActiveDocumentDiagnosticsFromProviders(): Promise<void> {
     const diagnosticsSvc = this.ctx.get('diagnostics');
-    if (!diagnosticsSvc || this.docs.size === 0 || this.disposed) return;
+    if (!diagnosticsSvc || this.disposed) return;
+    const generation = ++this.diagnosticGeneration;
     try {
-      const page = await diagnosticsSvc.queryDiagnostics({ limit: 5000, offset: 0 });
-      if (this.disposed) return;
+      const items: EvaluatedDiagnostic[] = [];
+      do {
+        const page = await diagnosticsSvc.queryDiagnostics({ limit: 1000, offset: items.length });
+        if (this.disposed || generation !== this.diagnosticGeneration) return;
+        items.push(...page.items);
+        if (!page.items.length || items.length >= page.total) break;
+      } while (true);
+      this.lastProblemsKey = undefined;
+      const openByUri = new Map<string, typeof items>();
+      for (const item of items) {
+        if (item.waived_by) continue;
+        const uri = normalizeUri(item.span.file);
+        if (!this.docs.has(uri)) continue;
+        const list = openByUri.get(uri) ?? [];
+        list.push(item);
+        openByUri.set(uri, list);
+      }
+      this.providerProblems = items.filter(item => !item.waived_by).map(item => ({
+        uri: normalizeUri(item.span.file), span: item.span, source: item.providerId,
+        rule: item.rule_name || item.rule_id, message: item.message,
+        severity: item.severity === 'Error' ? 1 : item.severity === 'Warning' ? 2 : 3,
+      }));
       for (const doc of this.docs.values()) {
         const mapped: LspDiagnosticItem[] = [];
-        for (const item of page.items) {
-          if (item.waived_by) continue;
-          if (normalizeUri(item.span.file) !== doc.uri) continue;
+        for (const item of openByUri.get(doc.uri) ?? []) {
           const lspRange = toLspRange(item.span, doc.uri, (line1) => doc.lines[line1 - 1]);
           mapped.push({
             range: { start: lspRange.start, end: lspRange.end },
@@ -625,11 +706,13 @@ export class VEditEditorService extends Service implements EditorService {
                     ? 3
                     : 4,
             code: item.rule_id,
+            data: { rule: item.rule_name },
             source: item.providerId,
             message: item.message,
           });
         }
-        this.diagnosticsByUri.set(doc.uri, mapped);
+        this.providerItems.set(doc.uri, mapped);
+        this.mergeItems(doc.uri);
       }
       this.rerender();
     } catch {
@@ -643,6 +726,7 @@ export class VEditEditorService extends Service implements EditorService {
   }
 
   async triggerInlineCompletion(): Promise<boolean> {
+    if (this.surface) return this.surface.trigger();
     return this.container ? triggerFallbackInlineCompletion(this.container) : false;
   }
 
@@ -671,19 +755,22 @@ export class VEditEditorService extends Service implements EditorService {
       return;
     }
 
-    if (!this.container) return;
+    if (!this.container) return this.refreshProblems();
     renderFallbackEditorPanel(
       this.container,
       {
         activeDoc: activeDoc ? this.toState(activeDoc) : undefined,
         activeText: activeDoc?.text ?? '',
+        encoding: activeDoc?.encoding,
+        highlight: activeDoc?.highlight,
         openDocs: this.getOpenDocuments(),
         diagnostics: activeDoc ? this.getDiagnosticsForUri(activeDoc.uri) : [],
         decorations: activeDoc ? this.getDecorations(activeDoc.uri) : [],
         pendingDiff: this.pendingDiff,
         saveError: this.saveError,
       },
-      {
+      this.callbacks = {
+        surface: this.surface,
         onSelectDoc: (uri) => {
           this.activeUri = uri;
           this.rerender();
@@ -733,6 +820,7 @@ export class VEditEditorService extends Service implements EditorService {
         },
       },
     );
+    this.refreshProblems();
   }
 
   private copyToClipboard(text: string): void {
@@ -757,7 +845,7 @@ export class VEditEditorService extends Service implements EditorService {
         : a.range.start.character - b.range.start.character,
     );
     if (diags.length === 0) return false;
-    const cursor = getFallbackEditorCursor(this.container) ??
+    const cursor = this.surface?.position() ?? getFallbackEditorCursor(this.container) ??
       doc.activeRange?.start ?? { line: 0, character: 0 };
     let target = diags[0]!;
     if (forward) {
@@ -776,13 +864,19 @@ export class VEditEditorService extends Service implements EditorService {
             (d.range.start.line === cursor.line && d.range.start.character < cursor.character),
         ) ?? diags[diags.length - 1]!;
     }
+    if (this.surface) {
+      const origin = this.cursorRange();
+      if (origin) this.back.push(origin);
+      this.forward.length = 0;
+    }
+    doc.highlight = true;
     doc.activeRange = {
       __coordBrand: 'lsp-0based-utf16',
       uri: doc.uri,
       start: target.range.start,
       end: target.range.end,
     };
-    scrollFallbackEditorToPosition(this.container, target.range.start.line, target.range.start.character);
+    if (!this.surface) scrollFallbackEditorToPosition(this.container, target.range.start.line, target.range.start.character);
     this.rerender();
     return true;
   }
@@ -843,28 +937,33 @@ export class VEditEditorService extends Service implements EditorService {
       },
       {
         label: 'Find in File…',
-        shortcut: 'Ctrl+F',
+        shortcut: shortcut('Ctrl+f'),
         action: () => performFallbackEditorEditAction(this.container, 'find'),
       },
       { separator: true },
+      { label: 'Replace…', shortcut: shortcut('Ctrl+h'), action: () => this.surface?.action('replace') },
+      { label: 'Cursors at Line Ends', shortcut: shortcut('Alt+Shift+i'), action: () => this.surface?.action('lineEnds') },
+      { label: 'Select Last Character of Each Line', shortcut: shortcut('Alt+Shift+end'), action: () => this.surface?.action('lastColumn') },
       { sectionHeader: 'Language Server' },
+      { label: 'Trace Drivers', shortcut: shortcut('Alt+Shift+d'), action: () => void this.trace('drivers', cursorPos) },
+      { label: 'Trace Loads', shortcut: shortcut('Alt+Shift+l'), action: () => void this.trace('loads', cursorPos) },
       {
         label: 'Go to Definition',
-        shortcut: 'F12',
+        shortcut: shortcut('f12'),
         disabled: !hasLsp,
         tooltip: lspDisabledTip,
         action: () => void this.ctx.get('command')?.executeCommand('editor.gotoDefinition', cursorPos),
       },
       {
         label: 'Find References',
-        shortcut: 'Shift+F12',
+        shortcut: shortcut('Shift+f12'),
         disabled: !hasLsp,
         tooltip: lspDisabledTip,
         action: () => void this.ctx.get('command')?.executeCommand('editor.findReferences', cursorPos),
       },
       {
         label: 'Format Document',
-        shortcut: 'Shift+Alt+F',
+        shortcut: shortcut('Alt+Shift+f'),
         disabled: !hasLsp,
         tooltip: lspDisabledTip,
         action: () => void this.ctx.get('command')?.executeCommand('editor.format'),
@@ -921,14 +1020,14 @@ export class VEditEditorService extends Service implements EditorService {
       { sectionHeader: 'Diagnostics' },
       {
         label: 'Next Diagnostic',
-        shortcut: 'F8',
+        shortcut: shortcut('f8'),
         disabled: !hasDiags,
         tooltip: hasDiags ? undefined : 'No diagnostics in this file',
         action: () => void this.navigateDiagnostic(true),
       },
       {
         label: 'Previous Diagnostic',
-        shortcut: 'Shift+F8',
+        shortcut: shortcut('Shift+f8'),
         disabled: !hasDiags,
         tooltip: hasDiags ? undefined : 'No diagnostics in this file',
         action: () => void this.navigateDiagnostic(false),
@@ -979,6 +1078,9 @@ export class VEditEditorService extends Service implements EditorService {
     const openUris = Array.from(this.docs.keys());
 
     menu.show(pos, [
+      { label: 'Compare With…', disabled: openUris.length < 2,
+        submenu: openUris.filter(u => u !== doc.uri).map(u => ({ label: this.relativeToWorkspace(fileUriToPath(u)),
+          action: () => void this.ctx.command.executeCommand('editor.compareFiles', u, doc.uri) })) },
       {
         label: 'Close',
         action: () => this.closeDocument(doc.uri),
@@ -1054,9 +1156,222 @@ export class VEditEditorService extends Service implements EditorService {
     });
   }
 
+  private cursorRange(): LspRange0Based | undefined {
+    if (!this.activeUri) return;
+    const pos = this.surface?.position() ?? getFallbackEditorCursor(this.container);
+    if (!pos) return this.docs.get(this.activeUri)?.activeRange;
+    return { __coordBrand: 'lsp-0based-utf16', uri: this.activeUri, start: pos, end: pos };
+  }
+
+  private async navigateHistory(from: LspRange0Based[], to: LspRange0Based[]) {
+    const target = from.at(-1);
+    if (!target) return;
+    const current = this.cursorRange();
+    await this.openFile(target.uri);
+    from.pop();
+    if (current) to.push(current);
+    const doc = this.docs.get(target.uri);
+    if (!doc) return;
+    doc.activeRange = { ...target };
+    doc.highlight = true;
+    this.rerender();
+  }
+
+  private mergeItems(uri: string) {
+    this.diagnosticsByUri.set(uri, mergeDiagnostics(...(this.lspItems.get(uri)?.values() ?? []), this.providerItems.get(uri) ?? []));
+    this.lastProblemsKey = undefined;
+  }
+
+  private moduleAt(doc: InternalDoc, line: number) {
+    if (this.moduleCache?.uri !== doc.uri || this.moduleCache.text !== doc.text) {
+      this.moduleCache = { uri: doc.uri, text: doc.text, ranges: modules(doc.text) };
+    }
+    return this.moduleCache.ranges.find(r => line >= r.first && line <= r.last);
+  }
+
+  private lastProblemsKey?: string;
+  private refreshProblems() {
+    if (!this.problems) return;
+    const doc = this.activeUri ? this.docs.get(this.activeUri) : undefined;
+    const line = this.cursorRange()?.start.line ?? 0;
+    const mod = doc && this.moduleAt(doc, line);
+    const key = JSON.stringify([doc?.uri, mod]);
+    if (key === this.lastProblemsKey) return;
+    this.lastProblemsKey = key;
+    const all = this.providerProblems.filter(p => !this.docs.has(p.uri));
+    for (const [uri, list] of this.diagnosticsByUri) {
+      for (const item of list) {
+        all.push({
+          uri, rule: String(item.data?.rule || item.code || item.message.split('\n')[0]),
+          severity: item.severity ?? 3, source: item.source, message: item.message,
+          span: { __coordBrand: 'lsp-0based-utf16', uri, ...item.range },
+        });
+      }
+    }
+    this.problems({ uri: doc?.uri, mod }, all);
+  }
+
+  private renderResults() {
+    const el = this.resultsHost;
+    if (!el) return;
+    el.replaceChildren();
+    if (!this.results) return;
+    const title = document.createElement('strong');
+    title.textContent = this.results.label;
+    el.append(title);
+    for (const { label, span } of this.results.results) {
+      const button = document.createElement('button');
+      const location = span && ('start' in span ? span.uri + ':' + (span.start.line + 1) : span.file + ':' + span.start_line);
+      button.textContent = label + (location ? '    ' + this.relativeToWorkspace(fileUriToPath(location)) : '');
+      button.disabled = !span;
+      if (span) button.onclick = () => void this.openSpan(span).catch(error => this.ctx.get('activity')?.failure('VEdit', 'Jump failed', error));
+      el.append(button);
+    }
+  }
+
+  private showResults(result: Awaited<ReturnType<typeof traceSignal>>) {
+    this.results = result;
+    this.ctx.layout.openPanel({ id: 'vp-vedit-results', component: 'vedit-results', title: 'Signal & References', location: 'bottom' });
+    this.renderResults();
+  }
+
+  private async trace(direction: 'drivers' | 'loads', pos?: {line: number; character: number}) {
+    const doc = this.activeUri ? this.docs.get(this.activeUri) : undefined;
+    const target = pos ?? this.cursorRange()?.start;
+    if (!doc || !target) return;
+    const generation = ++this.traceGeneration;
+    const version = doc.version;
+    this.flushPendingDidChange(doc);
+    this.showResults({ label: 'Tracing ' + direction + '…', results: [] });
+    try {
+      const result = await traceSignal(this.ctx, doc, target, direction, this.moduleAt(doc, target.line)?.name);
+      if (generation !== this.traceGeneration) return;
+      if (version !== doc.version || this.docs.get(doc.uri) !== doc) {
+        this.showResults({ label: 'Source changed. Trace again.', results: [] });
+        return;
+      }
+      this.showResults(result);
+      return result;
+    } catch (err) {
+      if (generation === this.traceGeneration) this.showResults({ label: String(err), results: [] });
+    }
+  }
+
+  private async changeEncoding(mode: unknown, encoding: unknown, uri: unknown) {
+    if (typeof uri !== 'string' || typeof encoding !== 'string') return;
+    const doc = this.docs.get(uri);
+    if (!doc) return;
+    if (this.saving.has(uri) || this.externalWrites.has(uri)) throw new Error('Wait for the current save to finish.');
+    this.saveError = undefined;
+    if (mode === 'Reopen') {
+      if (doc.savedText !== doc.text) throw new Error('Save your changes before reopening with another encoding.');
+      const version = doc.version;
+      const loaded = await this.getFsIo().readText(doc.path, false, encoding);
+      if (this.disposed || this.docs.get(uri) !== doc || doc.version !== version ||
+          this.saving.has(uri) || this.externalWrites.has(uri) || normalizeUri(loaded.uri || loaded.path) !== uri) {
+        throw new Error('Document changed while reopening.');
+      }
+      doc.savedText = loaded.text;
+      doc.encoding = loaded.encoding ?? encoding;
+      doc.bom = loaded.bom;
+      this.updateBuffer(uri, loaded.text);
+    } else if (mode === 'Save') {
+      this.flushPendingDidChange(doc);
+      const result = this.writeSnapshot(doc, doc.text, encoding).finally(() => {
+        if (this.saving.get(uri)?.result === result) this.saving.delete(uri);
+      });
+      this.saving.set(uri, { doc, version: doc.version, result });
+      await result;
+    }
+  }
+
+  private comparisonId = 0;
+  private async openComparison(request: Comparison) {
+    if (!request?.left || !request.right) return;
+    const side = async (path?: string) => {
+      if (!path) return;
+      const state = await this.openFile(path, { focus: false });
+      const doc = this.docs.get(state.uri)!;
+      let expected = doc.version;
+      const change = (text: string) => {
+        if (this.docs.get(doc.uri) !== doc || doc.version !== expected || this.externalWrites.has(doc.uri)) {
+          throw new Error('VEdit buffer changed. Reopen comparison before applying changes.');
+        }
+        if (text !== doc.text) expected = this.updateBuffer(doc.uri, text).version;
+      };
+      const ensureSaved = (text: string) => {
+        if (this.docs.get(doc.uri) !== doc || doc.version !== expected || doc.text !== text ||
+            doc.savedText !== text || this.externalWrites.has(doc.uri) || this.saving.has(doc.uri)) {
+          throw new Error('Working buffer has changed. Review the current file before marking it resolved.');
+        }
+      };
+      return { doc, change, ensureSaved, save: async (text: string) => {
+        change(text);
+        const result = await this.saveDocument(doc.uri);
+        if (result.isDirty || result.version !== expected || this.docs.get(doc.uri) !== doc) throw new Error('Buffer changed while saving.');
+      } };
+    };
+    const left = await side(request.leftPath);
+    const right = await side(request.path);
+    if (request.base && (!right || right.doc.savedText !== right.doc.text ||
+        (request.workingText !== undefined && right.doc.text !== request.workingText))) {
+      throw new Error('The working copy has changed. Save or reconcile your edits before merging.');
+    }
+    const { mountComparison } = await import('./compare.js');
+    const id = 'vedit-compare-' + (++this.comparisonId);
+    const unregister = this.ctx.layout.registerPanelComponent(id, host => {
+      const dispose = mountComparison(host, {
+        ...request,
+        left: left ? { ...request.left, text: left.doc.text } : request.left,
+        right: !request.base && right ? { ...request.right, text: right.doc.text } : request.right,
+        onResolved: request.onResolved && right ? async text => {
+          right.ensureSaved(text);
+          await request.onResolved!(text);
+        } : undefined,
+        onChange: (key, text) => (key === 'left' ? left : right)?.change(text),
+      }, async (key, text) => {
+        const target = key === 'left' ? left : right;
+        if (!target) throw new Error('Read-only version');
+        await target.save(text);
+      });
+      return () => { dispose(); unregister(); };
+    });
+    this.ctx.layout.openPanel({ id, component: id, title: request.title, location: 'center' });
+  }
+
   private registerCommands(ctx: Context): void {
     const command = ctx.get('command');
     if (!command) return;
+
+    const add = (name: string, title: string, handler: (...args: unknown[]) => unknown, keybinding?: string) =>
+      command.registerCommand({ id: 'editor.' + name, title, category: 'Editor', handler, keybinding });
+    add('drivers', 'Trace Drivers', () => this.trace('drivers'), 'Alt+Shift+D');
+    add('loads', 'Trace Loads', () => this.trace('loads'), 'Alt+Shift+L');
+    add('problems', 'Show Problems', () => ctx.layout.openPanel(problemPanel), 'Ctrl+Shift+M');
+    add('back', 'Go Back', () => this.navigateHistory(this.back, this.forward), 'Alt+Left');
+    add('forward', 'Go Forward', () => this.navigateHistory(this.forward, this.back), 'Alt+Right');
+    add('encoding', 'Change Encoding', (mode, encoding, uri) =>
+      this.changeEncoding(mode, encoding, uri).catch(error => this.showSaveError(error)));
+    add('compare', 'Compare Versions', request => this.openComparison(request as Comparison));
+    add('compareFiles', 'Compare Two Open Files', (first, second) => {
+      const open = [...this.docs.values()];
+      const a = typeof first === 'string' ? this.docs.get(normalizeUri(first)) : open.find(d => d.uri !== this.activeUri);
+      const b = this.docs.get(typeof second === 'string' ? normalizeUri(second) : this.activeUri ?? '');
+      if (!a || !b || a === b) throw new Error('Open two different files to compare.');
+      return this.openComparison({ title: 'Compare files', leftPath: a.path, path: b.path,
+        left: { title: a.path, text: a.text }, right: { title: b.path, text: b.text } });
+    });
+    add('completion', 'Language Server Completions', (pos: unknown) => {
+      const doc = this.activeUri ? this.docs.get(this.activeUri) : undefined;
+      if (!doc || !pos) return;
+      this.flushPendingDidChange(doc);
+      return ctx.get('lsp')?.request(doc.languageId, 'textDocument/completion', {
+        textDocument: { uri: doc.uri }, position: pos,
+      });
+    });
+    add('edit', 'Edit', id => {
+      if (typeof id === 'string') this.surface?.action(id);
+    });
 
     command.registerCommand({
       id: 'editor.openFile',
@@ -1150,13 +1465,19 @@ export class VEditEditorService extends Service implements EditorService {
         this.flushPendingDidChange(doc);
         const position =
           (pos as { line: number; character: number } | undefined) ??
-          getFallbackEditorCursor(this.container) ??
+          this.surface?.position() ?? getFallbackEditorCursor(this.container) ??
           doc.activeRange?.start ?? { line: 0, character: 0 };
         const result = await ctx.get('lsp')?.request(doc.languageId, 'textDocument/references', {
           textDocument: { uri: doc.uri },
           position,
           context: { includeDeclaration: true },
         });
+        if (Array.isArray(result) && result.length !== 1) {
+          this.traceGeneration++;
+          this.showResults({ label: 'References (' + result.length + ')', results: result.flatMap(loc =>
+            loc?.uri && loc.range?.start ? [{ label: 'Column ' + (loc.range.start.character + 1),
+              span: { __coordBrand: 'lsp-0based-utf16' as const, uri: loc.uri, ...loc.range } }] : []) });
+        }
         if (Array.isArray(result) && result.length === 1) {
           const loc = result[0] as {
             uri?: string;
@@ -1208,7 +1529,7 @@ export class VEditEditorService extends Service implements EditorService {
         this.flushPendingDidChange(doc);
         const position =
           (pos as { line: number; character: number } | undefined) ??
-          doc.activeRange?.start ?? { line: 0, character: 0 };
+          this.surface?.position() ?? doc.activeRange?.start ?? { line: 0, character: 0 };
         const result = await ctx.get('lsp')?.request(doc.languageId, 'textDocument/definition', {
           textDocument: { uri: doc.uri },
           position,
@@ -1251,7 +1572,7 @@ export class VEditEditorService extends Service implements EditorService {
         this.flushPendingDidChange(doc);
         const position =
           (pos as { line: number; character: number } | undefined) ??
-          doc.activeRange?.start ?? { line: 0, character: 0 };
+          this.surface?.position() ?? doc.activeRange?.start ?? { line: 0, character: 0 };
         return ctx.get('lsp')?.request(doc.languageId, 'textDocument/hover', {
           textDocument: { uri: doc.uri },
           position,
@@ -1263,59 +1584,59 @@ export class VEditEditorService extends Service implements EditorService {
       id: 'editor.format',
       title: 'Editor: Format Document',
       category: 'Editor',
-      keybinding: 'Ctrl+Shift+F',
+      keybinding: 'Shift+Alt+F',
       handler: async () => {
         const doc = this.activeUri ? this.docs.get(this.activeUri) : undefined;
         if (!doc) return [];
         this.flushPendingDidChange(doc);
         const targetUri = doc.uri;
         const expectedVersion = doc.version;
+        const options = this.surface?.indentOptions() ?? { tabSize: 4, insertSpaces: true };
         const edits =
           (await ctx.get('lsp')?.request<
             unknown,
-            Array<{
-              range: {
-                start: { line: number; character: number };
-                end: { line: number; character: number };
-              };
-              newText: string;
-            }>
+            Array<{ range: LspDiagnosticItem['range']; newText: string }>
           >(doc.languageId, 'textDocument/formatting', {
             textDocument: { uri: targetUri },
-            options: { tabSize: 4, insertSpaces: true },
+            options,
           })) ?? [];
         const latestDoc = this.docs.get(targetUri);
-        if (this.disposed || !latestDoc || latestDoc.version !== expectedVersion) {
+        if (this.disposed || latestDoc !== doc || doc.version !== expectedVersion || !Array.isArray(edits)) {
           return [];
         }
-        if (Array.isArray(edits) && edits.length > 0) {
-          let nextText = latestDoc.text;
-          const sorted = [...edits].sort((a, b) => {
-            if (b.range.start.line !== a.range.start.line) {
-              return b.range.start.line - a.range.start.line;
-            }
-            return b.range.start.character - a.range.start.character;
-          });
-          const lineStarts = (txt: string): number[] => {
-            const starts = [0];
-            for (let i = 0; i < txt.length; i += 1) {
-              if (txt.charCodeAt(i) === 10) starts.push(i + 1);
-            }
-            return starts;
-          };
-          const toOff = (starts: number[], txtLen: number, line: number, ch: number): number => {
-            const base = starts[Math.max(0, Math.min(line, starts.length - 1))] ?? txtLen;
-            return Math.min(base + Math.max(0, ch), txtLen);
-          };
-          for (const edit of sorted) {
-            const starts = lineStarts(nextText);
-            const sOff = toOff(starts, nextText.length, edit.range.start.line, edit.range.start.character);
-            const eOff = toOff(starts, nextText.length, edit.range.end.line, edit.range.end.character);
-            nextText = `${nextText.slice(0, sOff)}${edit.newText}${nextText.slice(eOff)}`;
+        if (edits.length) {
+          // LSP ranges are UTF-16 positions in the *original* model. Compute
+          // offsets once, retaining the file's EOL even for a Unix formatter.
+          const original = doc.text;
+          const eol = original.match(/\r?\n/)?.[0] ?? '\n';
+          const starts = [0];
+          for (let i = 0; i < original.length; i++) {
+            if (original.charCodeAt(i) === 10) starts.push(i + 1);
           }
-          if (nextText !== latestDoc.text) {
-            this.updateBuffer(latestDoc.uri, nextText);
+          const offset = ({ line, character }: { line: number; character: number }) => {
+            const start = starts[line];
+            if (start === undefined) return original.length;
+            return start + Math.max(0, Math.min(doc.lines[line]!.length, character));
+          };
+          const replacements = edits.map(edit => ({
+            start: offset(edit.range.start),
+            end: offset(edit.range.end),
+            text: edit.newText.replace(/\r?\n/g, eol),
+          })).sort((a, b) => a.start - b.start || a.end - b.end);
+          const chunks: string[] = [];
+          let cursor = 0;
+          for (const { start, end, text } of replacements) {
+            if (start < cursor || end < start) throw new Error('The formatter returned overlapping or invalid edits.');
+            chunks.push(original.slice(cursor, start), text);
+            cursor = end;
+            // Some full-file formatters stop their range at the last nonempty
+            // line but include its terminator in the replacement.
+            if (replacements.length === 1 && start === 0 && text.endsWith(eol) &&
+                original.slice(end) === eol) cursor = original.length;
           }
+          chunks.push(original.slice(cursor));
+          const nextText = chunks.join('');
+          if (nextText !== original) this.updateBuffer(targetUri, nextText);
         }
         return edits;
       },
@@ -1329,8 +1650,9 @@ export class VEditEditorService extends Service implements EditorService {
         const doc = this.activeUri ? this.docs.get(this.activeUri) : undefined;
         const sourcemap = ctx.get('sourcemap');
         if (!doc || !sourcemap) return undefined;
-        const span1: SourceSpan1Based = doc.activeRange
-          ? toOneBasedSpan(doc.activeRange, doc.path, (line0) => doc.lines[line0])
+        const target = this.cursorRange() ?? doc.activeRange;
+        const span1: SourceSpan1Based = target
+          ? toOneBasedSpan(target, doc.path, (line0) => doc.lines[line0])
           : createSourceSpan1Based({
               file: doc.path,
               start_line: 1,
@@ -1351,6 +1673,20 @@ export class VEditEditorService extends Service implements EditorService {
     const layout = ctx.get('layout');
     if (!layout) return;
 
+    layout.registerPanelComponent('vedit-shortcuts', shortcutPanel);
+    layout.registerPanelComponent('vedit-problems', el => {
+      this.lastProblemsKey = undefined;
+      this.problems = problemsView(el, span => void this.openSpan(span));
+      this.refreshProblems();
+      void this.refreshActiveDocumentDiagnosticsFromProviders();
+      return () => { this.problems = undefined; };
+    });
+    layout.registerPanelComponent('vedit-results', el => {
+      el.classList.add('vp-trace-results');
+      this.resultsHost = el;
+      this.renderResults();
+      return () => { this.resultsHost = undefined; };
+    });
     layout.registerPanelComponent('vedit-editor', (el) => {
       this.container = el;
       if (this.cfg.monacoAdapter) {
@@ -1367,7 +1703,16 @@ export class VEditEditorService extends Service implements EditorService {
         };
       }
       this.rerender();
+      if (this.cfg.useMonaco) {
+        void import('./surface.js').then(({ createSurface }) => {
+          if (this.disposed || this.container !== el || !this.callbacks) return;
+          this.surface = createSurface(ctx, el, this.callbacks, () => this.refreshProblems());
+          this.rerender();
+        }).catch(error => this.ctx.get('activity')?.failure('VEdit', 'Cannot start editor', error));
+      }
       return () => {
+        this.surface?.dispose();
+        this.surface = undefined;
         cancelFallbackInlineCompletion(el);
         if (this.container === el) this.container = undefined;
       };

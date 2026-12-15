@@ -27,6 +27,8 @@ export interface MonacoRuntimeAdapter {
 }
 
 export interface EditorPanelRenderModel {
+  readonly encoding?: string;
+  readonly highlight?: boolean;
   readonly activeDoc?: EditorDocumentState;
   readonly activeText: string;
   readonly saveError?: string;
@@ -48,6 +50,7 @@ export interface EditorContextMenuInfo {
 }
 
 export interface EditorPanelCallbacks {
+  surface?: ReturnType<typeof import('./surface.js').createSurface>;
   onSelectDoc(uri: string): void;
   onEditDoc(uri: string, text: string): void;
   onSaveDoc(uri: string): void;
@@ -128,6 +131,7 @@ export function performFallbackEditorEditAction(
   if (!container) return;
   const s = scaffoldByContainer.get(container);
   if (!s) return;
+  if (s.callbacks.surface) return s.callbacks.surface.action(action);
   if (action === 'find') {
     s.findOpen = true;
     s.findBar.style.display = 'flex';
@@ -192,6 +196,7 @@ export function insertSnippetInFallbackEditor(
   if (!container) return;
   const s = scaffoldByContainer.get(container);
   if (!s || !s.activeUri) return;
+  if (s.callbacks.surface) return s.callbacks.surface.insert(snippet);
   const start = s.textarea.selectionStart ?? s.textarea.value.length;
   const end = s.textarea.selectionEnd ?? start;
   const before = s.textarea.value.slice(0, start);
@@ -531,6 +536,7 @@ function ensureScaffold(
   };
 
   const openFindBar = () => {
+    if (scaffold.callbacks.surface) return scaffold.callbacks.surface.action('find');
     scaffold.findOpen = true;
     findBar.style.display = 'flex';
     findInput.focus?.();
@@ -556,6 +562,7 @@ function ensureScaffold(
   findBtn.addEventListener('click', openFindBar);
   formatBtn.addEventListener('click', () => scaffold.callbacks.onFormatDoc?.());
   defBtn.addEventListener('click', () => {
+    if (scaffold.callbacks.surface) return scaffold.callbacks.onGotoDefinition?.(scaffold.callbacks.surface.position());
     const pos = computeCursorLineCol(textarea.value, textarea.selectionStart ?? 0);
     scaffold.callbacks.onGotoDefinition?.({ line: pos.line - 1, character: pos.col - 1 });
   });
@@ -781,6 +788,13 @@ export function renderFallbackEditorPanel(
   s.saveStatus.hidden = !model.saveError;
   syncTabs(s, model);
 
+  if (callbacks.surface) {
+    s.diagSection.style.display = 'none';
+    s.posInfo.style.display = 'none';
+    s.langBadge.style.display = 'none';
+    s.findBar.style.display = 'none';
+    callbacks.surface.render(model);
+  }
   if (!model.activeDoc) {
     s.activeUri = undefined;
     s.activeLang = 'plaintext';
@@ -847,6 +861,7 @@ export function renderFallbackEditorPanel(
     s.diffSlot.append(diffBox);
   }
 
+  if (callbacks.surface) return;
   // Only mutate textarea.value when external text diverges (switching tabs, patch apply, reload)
   // so keystroke-driven rerenders never reset cursor selection or interrupt IME composition.
   if (s.textarea.value !== model.activeText) {

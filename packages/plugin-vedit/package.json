@@ -18,6 +18,10 @@
   },
   "dependencies": {
     "@vplatform/contracts": "workspace:*",
-    "cordis": "^4.0.0-rc.15"
+    "cordis": "^4.0.0-rc.15",
+    "diff": "8.0.3",
+    "monaco-editor": "0.52.2",
+    "vscode-oniguruma": "2.0.1",
+    "vscode-textmate": "9.2.0"
   }
 }

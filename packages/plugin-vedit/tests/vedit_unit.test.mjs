@@ -1027,3 +1027,158 @@ test('oversized RTL tokenizes visible blocks as the editor scrolls', async () =>
     globalThis.IntersectionObserver = previousObserver;
   }
 });
+
+test('encoding changes protect dirty buffers and preserve the selected encoding on subsequent saves', async () => {
+  const path = '/proj/local.sv';
+  const uri = 'file://' + path;
+  let disk = { path, uri, text: '// 中文\r\n', encoding: 'gbk', bom: false };
+  const env = createMockKernelForEditor(new Map());
+  await env.init();
+  const writes = [];
+  const reads = [];
+  await env.root.use(VEditEditorService, {
+    openPanelOnStart: false,
+    fsIo: {
+      async readText(file, independent, encoding) {
+        reads.push(encoding);
+        return encoding === 'utf-16le' ? { ...disk, encoding, text: '// reinterpret\n' } : disk;
+      },
+      async writeText(file, text, encoding, bom) {
+        writes.push({ text, encoding, bom });
+        if (encoding === 'gbk' && text.includes('🧪')) throw new Error('Character not supported');
+        disk = { path, uri, text, encoding, bom: encoding === 'utf-8-bom' };
+        return { path, uri };
+      },
+    },
+  });
+  const editor = env.root.editor;
+  await editor.openFile(path);
+  editor.updateBuffer(uri, '// 中文🧪\r\n');
+  const change = (mode, encoding) => env.root.command.executeCommand('editor.encoding', mode, encoding, uri);
+  await change('Reopen', 'utf-16le');
+  assert.deepEqual(reads, [undefined], 'dirty buffers must block a re-decode before reading');
+  assert.equal(editor.getDocumentText(uri), '// 中文🧪\r\n');
+  await assert.rejects(editor.saveDocument(uri), /not supported/);
+  assert.equal(editor.getDocumentState(uri).isDirty, true);
+  assert.equal(disk.text, '// 中文\r\n');
+  await change('Save', 'utf-8-bom');
+  assert.deepEqual(reads, [undefined, 'gbk', 'gbk']);
+  assert.equal(disk.text, '// 中文🧪\r\n');
+  assert.equal(editor.getDocumentState(uri).isDirty, false);
+  editor.updateBuffer(uri, '// changed\r\n');
+  await editor.saveDocument(uri);
+  assert.equal(reads.at(-1), 'utf-8-bom');
+  assert.deepEqual(writes.at(-1), { text: '// changed\r\n', encoding: 'utf-8-bom', bom: true });
+  disk = { ...disk, bom: false };
+  await assert.rejects(editor.saveDocument(uri), /changed on disk/);
+  await change('Reopen', 'utf-16le');
+  assert.equal(editor.getDocumentText(uri), '// reinterpret\n');
+  assert.equal(editor.getDocumentState(uri).isDirty, false);
+  await env.root.fiber.dispose();
+});
+
+test('format uses active indentation options, preserves CRLF and does not duplicate final newline', async () => {
+  const path = '/proj/layout.sv';
+  const env = createMockKernelForEditor(new Map([[path, 'module m;\r\nwire x;\r\nendmodule\r\n']]));
+  await env.init();
+  const options = { tabSize: 8, insertSpaces: false };
+  const requests = [];
+  env.root.lsp.registerLanguageServer({
+    id: 'mock-layout', languageIds: ['systemverilog'], notify() {},
+    async request(method, params) {
+      if (method !== 'textDocument/formatting') return;
+      requests.push(params.options);
+      return [{
+        range: { start: { line: 0, character: 0 }, end: { line: 2, character: 9 } },
+        newText: 'module m;\n\twire x;  // alignment\nendmodule\n',
+      }];
+    },
+  });
+  await env.root.use(VEditEditorService, { openPanelOnStart: false });
+  await env.root.editor.openFile(path);
+  env.root.editor.surface = { indentOptions: () => options, dispose() {} };
+  await env.root.command.executeCommand('editor.format');
+  assert.deepEqual(requests, [options]);
+  assert.equal(env.root.editor.getDocumentText(path), 'module m;\r\n\twire x;  // alignment\r\nendmodule\r\n');
+  await env.root.fiber.dispose();
+});
+
+test('format rejects delayed edits for a closed and reopened document even when versions match', async () => {
+  const path = '/proj/reopened.sv';
+  const files = new Map([[path, 'module m; endmodule']]);
+  const env = createMockKernelForEditor(files);
+  await env.init();
+  const pending = Promise.withResolvers();
+  env.root.lsp.registerLanguageServer({
+    id: 'mock-format', languageIds: ['systemverilog'], notify() {},
+    request: () => pending.promise,
+  });
+  await env.root.use(VEditEditorService, { openPanelOnStart: false });
+  await env.root.editor.openFile(path);
+  const action = env.root.command.executeCommand('editor.format');
+  env.root.editor.closeDocument(path);
+  files.set(path, 'module newer; endmodule');
+  await env.root.editor.openFile(path);
+  pending.resolve([{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 7 } }, newText: 'stale' }]);
+  assert.deepEqual(await action, []);
+  assert.equal(env.root.editor.getDocumentText(path), files.get(path));
+  await env.root.fiber.dispose();
+});
+
+test('provider refresh preserves each language server, ignores stale revisions and removes waived diagnostics', async () => {
+  const path = '/proj/两层.sv';
+  const env = createMockKernelForEditor(new Map([[path, 'module top; endmodule']]));
+  await env.init();
+  await env.root.use(VEditEditorService);
+  const editor = env.root.editor;
+  const { uri } = await editor.openFile(path);
+  const span = createSourceSpan1Based({ file: path, start_line: 1, start_col: 8, end_line: 1, end_col: 11 });
+  const item = { providerId: 'rules', span, severity: 'Error', message: 'bad module', rule_id: 'M1' };
+  const range = { start: { line: 0, character: 7 }, end: { line: 0, character: 10 } };
+  env.root.diagnostics.queryDiagnostics = async ({ offset }) =>
+    ({ total: 2, items: offset ? [item] : [{ ...item, message: 'ignored', waived_by: 'W1' }] });
+  const push = (id, diagnostics, version = 1) => env.root.lsp.pushNotification(
+    id, ['systemverilog'], 'textDocument/publishDiagnostics', { uri, diagnostics, version });
+  push('lint', [{ range, message: 'lint warning', severity: 2 }]);
+  push('types', [{ range, message: 'type info', severity: 3 }]);
+  env.root.emit('analysis/revisionChanged', { providerId: 'rules', revision: 2 });
+  await new Promise(resolve => setImmediate(resolve));
+  const messages = () => editor.getDiagnosticsForUri(uri).map(d => d.message).sort();
+  assert.deepEqual(messages(), ['bad module', 'lint warning', 'type info']);
+  push('lint', []);
+  editor.updateBuffer(uri, 'module top; endmodule\n');
+  push('types', [], 1);
+  assert.deepEqual(messages(), ['bad module', 'type info']);
+  push('types', [], 2);
+  assert.deepEqual(messages(), ['bad module']);
+  await env.root.fiber.dispose();
+});
+
+test('module boundaries ignore fake declarations and multiline comments', async () => {
+  const { modules } = await import('../dist/problems.js');
+  const code = [
+    '// module wrong;', 'module automatic top;', '  string name = "endmodule";', 'endmodule',
+    '/* module ignore;', 'endmodule */', 'module leaf;', 'endmodule',
+  ].join('\n');
+  assert.deepEqual(modules(code), [{ name: 'top', first: 1, last: 3 }, { name: 'leaf', first: 6, last: 7 }]);
+});
+
+test('jump history follows actual target ranges and failed opens do not consume forward entries', async () => {
+  const files = new Map([['/proj/a.sv', 'module a; endmodule'], ['/proj/b.sv', 'module b; endmodule']]);
+  const env = createMockKernelForEditor(files);
+  await env.init();
+  await env.root.use(VEditEditorService);
+  const editor = env.root.editor;
+  const jump = file => editor.openSpan(createSourceSpan1Based({
+    file, start_line: 1, start_col: 8, end_line: 1, end_col: 9,
+  }));
+  await jump('/proj/a.sv');
+  await jump('/proj/b.sv');
+  await env.root.command.executeCommand('editor.back');
+  assert.equal(editor.activeUri, 'file:///proj/a.sv');
+  await assert.rejects(jump('/proj/missing.sv'));
+  await env.root.command.executeCommand('editor.forward');
+  assert.equal(editor.activeUri, 'file:///proj/b.sv');
+  assert.equal(editor.getDocumentState('/proj/b.sv').activeRange.start.character, 7);
+  await env.root.fiber.dispose();
+});

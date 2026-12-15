@@ -1,0 +1,69 @@
+.vp-monaco { flex-direction: column; min-width: 0; }
+.vp-code { flex: 1; width: 100%; min-height: 0; overflow: hidden; }
+.vp-vedit-toolbar { overflow-x: auto; }
+.vp-editor-status, .vp-problem-tools {
+  display: flex; align-items: center; flex: none; gap: 6px; padding: 3px 8px;
+  border-top: 1px solid var(--vp-border); background: var(--vp-surface);
+  font-size: 12px; white-space: nowrap; overflow-x: auto;
+}
+.vp-editor-status span:first-of-type { margin-left: auto; font-variant-numeric: tabular-nums; }
+.vp-editor-status :is(select, button), .vp-problem-tools :is(select, input) {
+  background: var(--vp-surface); color: var(--vp-text); border: 1px solid transparent;
+  border-radius: 4px; padding: 3px; cursor: pointer; font: inherit;
+}
+.vp-editor-status select { field-sizing: content; max-width: 128px; }
+.vp-editor-status :is(select, button):hover, .vp-problem-tools :is(select, input) {
+  border-color: var(--vp-border-strong); background: var(--vp-surface-alt);
+}
+.vp-inline-search {
+  position: absolute; z-index: 15; top: 0; right: 16px; max-width: calc(100% - 18px);
+  min-width: min(445px, calc(100% - 18px)); padding: 6px; background: var(--vp-surface);
+  box-shadow: 0 5px 16px #0003; border: 1px solid var(--vp-border-strong); border-radius: 0 0 6px 6px;
+}
+.vp-inline-search [hidden], .vp-inline-search[hidden] { display: none; }
+.vp-inline-search > div:not([hidden]) { display: flex; flex-wrap: wrap; gap: 3px; align-items: center; }
+.vp-inline-search > div + div { margin-top: 4px; padding-left: 24px; }
+.vp-inline-search button { min-width: 23px; padding: 4px; }
+.vp-inline-search button[aria-pressed="true"] { color: var(--vp-text); border-color: var(--vp-accent); background: var(--vp-selection); }
+.vp-inline-search span { padding: 0 4px; font-size: 12px; }
+.vp-inline-search textarea {
+  flex: 1; resize: vertical; min-width: 90px; min-height: 26px; max-height: 140px;
+  border: 1px solid var(--vp-border); border-radius: 3px; padding: 4px 6px;
+  background: var(--vp-surface-alt); color: var(--vp-text); font: 12px/16px var(--vp-font-mono);
+}
+.vp-inline-search textarea:focus { outline: 1px solid var(--vp-accent); }
+.vp-find-match { background: #d4931447; outline: 1px solid #e5a23b99; }
+.vp-find-scope { background: var(--vp-info-bg); }
+.vp-jump-line { background: #539ded35; box-shadow: inset 3px 0 var(--vp-accent); }
+.monaco-editor .vp-jump-target { background: #e7a00880; outline: 1.5px solid #f4aa24; }
+.vp-problem-dot::before { content: "●"; font-size: 13px; }
+.vp-problem-level-1 { color: var(--vp-err); }
+.vp-problem-level-2 { color: var(--vp-warn); }
+.vp-problem-level-3 { color: var(--vp-info); }
+.vp-problem-tools { border-bottom: 1px solid var(--vp-border); }
+.vp-problem-tree, .vp-trace-results { padding: 5px 10px; overflow: auto; font-size: 12px; height: calc(100% - 37px); }
+.vp-trace-results { height: 100%; }
+.vp-problem-tree details details { margin-left: 18px; }
+.vp-problem-tree summary { cursor: pointer; font-weight: 600; padding: 3px; }
+.vp-problem-tree button, .vp-trace-results button {
+  display: block; width: 100%; text-align: left; color: var(--vp-text); background: transparent;
+  border: none; padding: 4px 20px; font: 12px/1.45 var(--vp-font-mono); white-space: pre-wrap;
+  overflow-wrap: anywhere; cursor: pointer;
+}
+.vp-problem-tree button:hover, .vp-trace-results button:hover { background: var(--vp-selection); }
+.vp-trace-results button:disabled { opacity: 0.7; cursor: default; }
+.vp-merge-grid {
+  flex: 1; display: grid; min-height: 0; min-width: 0;
+  grid-template-columns: minmax(0,1fr) 42px minmax(0,1.2fr) 42px minmax(0,1fr);
+  grid-template-rows: auto minmax(0,1fr);
+}
+.vp-merge-grid .vp-rejected { color: var(--vp-err); background: var(--vp-err-bg); }
+.vp-dropdown-menu { max-height: calc(100vh - 54px); overflow-y: auto; }
+.vp-shortcuts {
+  display: grid; grid-template-columns: minmax(260px, 1fr) auto; gap: 6px 14px;
+  padding: 12px 18px; width: min(100%, 640px); height: 100%; overflow: auto; align-content: start;
+}
+.vp-shortcuts > :is(p, div) { grid-column: 1 / -1; margin: 0; }
+.vp-shortcuts > div { min-height: 20px; color: var(--vp-info); }
+.vp-shortcuts label { display: flex; align-items: center; justify-content: space-between; }
+.vp-shortcuts input { width: 142px; background: var(--vp-surface-alt); color: var(--vp-text); border: 1px solid var(--vp-border); padding: 5px; }

@@ -15,6 +15,7 @@ This repository enforces strict license boundaries via `deny.toml` (`cargo-deny`
 | `toml` | MIT OR Apache-2.0 | `plugin.toml` manifest parsing |
 | `semver` | MIT OR Apache-2.0 | `engines.vplatform` SemVer constraint validation |
 | `regex` | MIT OR Apache-2.0 | Linear-time workspace search & replacement (`vp-search`) |
+| `encoding_rs` | (MIT OR Apache-2.0) AND BSD-3-Clause | Source file encoding conversion (`vplatform-host`) |
 | `ureq` / `rustls` | MIT OR Apache-2.0 / ISC | Zero-OpenSSL intranet FIM HTTP/TLS client (`vp-fim`) |
 | `wellen` | BSD-3-Clause | Pure-Rust lazy VCD/FST/GHW waveform reader (`vp-wave`) |
 | `libc` | MIT OR Apache-2.0 | Audited Unix FD validation (`fcntl`), PTY, and process-group signaling (`killpg`) |
@@ -25,6 +26,8 @@ This repository enforces strict license boundaries via `deny.toml` (`cargo-deny`
 | Package | License | Usage |
 | :--- | :--- | :--- |
 | `cordis` | MIT | Spatiotemporal composable plugin micro-kernel (`Context`, `Service`, `Fiber`, `ctx.effect`) |
+| `monaco-editor`, `vscode-textmate`, `vscode-oniguruma` | MIT | VEdit, offline syntax highlighting (see bundled `editor-notices.txt` and [grammar notices](packages/plugin-vedit/syntaxes/NOTICE.md)) |
+| `diff` | BSD-3-Clause | Text comparison and three-way merge |
 | `dockview-core` | MIT | Framework-agnostic IDE docking, split views, popout layout manager |
 | `@xterm/xterm` / `@xterm/addon-fit` | MIT | ANSI terminal rendering, keyboard input, and PTY fitting |
 | `esbuild` (dev) | MIT | Fast reproducible frontend ESM bundling |

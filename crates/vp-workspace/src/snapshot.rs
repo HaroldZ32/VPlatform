@@ -30,16 +30,24 @@ const IGNORED_TREE_DIRS: &[&str] = &[
     "sim_build",
 ];
 
-/// Only explicitly configured preferences override the shell defaults.
+/// Read-only migration hints. Existing personal preferences always take priority.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectUi {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub font_size: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vnc_crisp: Option<bool>,
+}
+
+impl ProjectUi {
+    fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
 }
 
 /// Immutable Contract 1 `TargetSnapshot` serialized with exact camelCase keys matching
@@ -63,7 +71,7 @@ pub struct TargetSnapshot {
     pub project_filelists: Vec<String>,
     #[serde(default)]
     pub target_filelists: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "ProjectUi::is_empty")]
     pub project_ui: ProjectUi,
     #[serde(default)]
     pub default_target: String,
@@ -1260,6 +1268,7 @@ fn build_target_snapshot_with_refs(
         project_filelists,
         target_filelists,
         project_ui: ProjectUi {
+            language: configured("ui.language").then(|| ui.language.clone()),
             theme: configured("ui.theme").then(|| ui.theme.clone()),
             font_size: configured("ui.font_size").then_some(ui.font_size),
             vnc_crisp: configured("ui.vnc_crisp").then_some(ui.vnc_crisp),
@@ -1741,13 +1750,16 @@ mod tests {
                 target_filelists: vec![],
                 lib_search_paths: vec![],
                 lib_names: vec![],
-                theme: "shenye".into(),
-                font_size: 13,
-                vnc_crisp: false,
             })
             .unwrap();
         let reopened = WorkspaceSession::open(root, None, BTreeMap::new(), env);
+        assert!(
+            !fs::read_to_string(root.join("vplatform.toml"))
+                .unwrap()
+                .contains("[ui]")
+        );
         for snapshot in [&saved.snapshot, reopened.active_snapshot()] {
+            assert!(snapshot.project_ui.is_empty());
             assert_eq!(snapshot.top_module.as_deref(), Some("top"));
             assert!(snapshot.auto_filelists.is_empty());
             assert_eq!(snapshot.project_filelists, initial.auto_filelists);
@@ -1767,7 +1779,12 @@ mod tests {
         fs::create_dir_all(dir.path().join("vplatform")).expect("create user config directory");
         fs::write(root.join("top.sv"), "module top; leaf u(); endmodule").expect("write top");
         fs::write(root.join("lib/leaf.sv"), "module leaf; endmodule").expect("write library");
-        let env = Env::from_pairs([("XDG_CONFIG_HOME", dir.path().to_string_lossy().as_ref())]);
+        // Keep root discovery inside this fixture even on hosts with a Git checkout
+        // or a project file in an ancestor of the system temporary directory.
+        let env = Env::from_pairs([
+            ("HOME", dir.path().to_str().unwrap()),
+            ("XDG_CONFIG_HOME", dir.path().to_str().unwrap()),
+        ]);
         let mut session = WorkspaceSession::open(&root, None, BTreeMap::new(), env);
         assert!(session.active_snapshot().filelists.is_empty());
 
