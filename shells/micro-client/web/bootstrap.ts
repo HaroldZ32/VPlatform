@@ -1020,6 +1020,8 @@ async function main(): Promise<void> {
         { label: 'Problems', shortcut: 'Ctrl+Shift+M', action: () => focusOrOpenPanel('vp-vedit-problems') },
         { label: 'Trace Drivers', shortcut: shortcut('Alt+Shift+d'), action: () => void ctx.command.executeCommand('editor.drivers') },
         { label: 'Trace Loads', shortcut: shortcut('Alt+Shift+l'), action: () => void ctx.command.executeCommand('editor.loads') },
+        { label: 'Show Driver Tree', action: () => void ctx.command.executeCommand('editor.driverTree') },
+        { label: 'Show Load Tree', action: () => void ctx.command.executeCommand('editor.loadTree') },
         { separator: true },
         edit('Cursors at Line Ends', shortcut('Alt+Shift+i'), 'lineEnds'),
         edit('Select Last Character of Each Line', shortcut('Alt+Shift+end'), 'lastColumn'),
