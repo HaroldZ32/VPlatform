@@ -61,16 +61,24 @@ function classify({ scopes, startIndex, endIndex }: IToken, line: string): strin
   return '';
 }
 
+const lineBudgetMs = 30;
+const startupRetryMs = 250;
+const usedStartupRetry = new WeakSet<IGrammar>();
+
 export function hdlTokens(grammar: IGrammar, initial: StateStack, defines?: readonly string[]) {
   const macros = defines && new Set(defines.map(d => d.split('=', 1)[0]!.trim()));
   return {
     getInitialState: () => new HdlState(initial, macros),
     tokenize(line: string, state: HdlState) {
-      // Lazy regex compilation can consume the first slice even on a short
-      // module header. Retry once from the incoming stack, never a partial one.
-      const scan = () => grammar.tokenizeLine(line, state.stack, 30);
-      let result = scan();
-      if (result.stoppedEarly && line.length <= 1024) result = scan();
+      let result = grammar.tokenizeLine(line, state.stack, lineBudgetMs);
+      if (result.stoppedEarly && line.length <= 1024) {
+        // TextMate measures wall time. Lazy Oniguruma compilation can span
+        // multiple slices on a busy CPU. Share one longer retry across all
+        // documents using this grammar, always from the incoming stack.
+        const budget = usedStartupRetry.has(grammar) ? lineBudgetMs : startupRetryMs;
+        usedStartupRetry.add(grammar);
+        result = grammar.tokenizeLine(line, state.stack, budget);
+      }
       if (result.stoppedEarly) {
         // Don't let a truncated comment or directive change subsequent lines.
         const scopes = state.branch?.active === false ? 'inactive' : '';
