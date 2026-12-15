@@ -121,3 +121,32 @@ for (const language of ['systemverilog', 'verilog']) {
     }
   });
 }
+
+test('a slow cold scan gets one bounded retry per grammar across documents', () => {
+  const limits = [];
+  const grammar = {
+    tokenizeLine(line, stack, limit) {
+      limits.push(limit);
+      assert.equal(stack, tm.INITIAL);
+      // Model a 90 ms compilation without sleeping or relying on runner speed.
+      if (limit < 90) return { tokens: [], stoppedEarly: true, ruleStack: null };
+      return {
+        tokens: [{ startIndex: 0, endIndex: 6, scopes: ['keyword.control'] }],
+        stoppedEarly: false, ruleStack: stack,
+      };
+    },
+  };
+  const tokenize = line => {
+    const provider = hdlTokens(grammar, tm.INITIAL);
+    return provider.tokenize(line, provider.getInitialState()).tokens;
+  };
+  tokenize('x'.repeat(4096));
+  assert.deepEqual(limits.splice(0), [30]);
+  assert.equal(tokenize('module core;')[0].scopes, 'keyword');
+  assert.equal(limits.length, 2);
+  assert.equal(limits[0], 30);
+  assert.ok(limits[1] >= 90 && limits[1] <= 250);
+  limits.length = 0;
+  assert.deepEqual(tokenize('module other;'), [{ startIndex: 0, scopes: '' }]);
+  assert.deepEqual(limits, [30, 30]);
+});
