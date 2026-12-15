@@ -121,12 +121,13 @@ export interface SimVerificationSpec {
 }
 
 export interface ProjectUi {
+  readonly language?: string;
   readonly theme: string;
   readonly fontSize: number;
   readonly vncCrisp: boolean;
 }
 
-export interface ProjectSettings extends ProjectUi {
+export interface ProjectSettings {
   readonly snapshotId: string;
   readonly targetName: string;
   readonly kind: TargetKind;
@@ -151,6 +152,7 @@ export interface TargetSnapshot {
   readonly autoFilelists?: string[];
   readonly projectFilelists?: string[];
   readonly targetFilelists?: string[];
+  /** Read-only defaults for migrating pre-existing preferences into the user's profile. */
   readonly projectUi?: Partial<ProjectUi>;
   readonly defaultTarget?: string;
   readonly targetTopModule?: string;
@@ -352,16 +354,37 @@ export interface HierarchyNodeSummary {
   readonly activeFindings: number;
 }
 
+/** Direct dependencies only. A module definition may elaborate into multiple instances. */
+export interface SignalTraceQuery {
+  readonly moduleName: string;
+  readonly signal: string;
+  readonly instancePath?: string;
+  readonly direction: 'drivers' | 'loads';
+}
+
+export interface SignalTrace {
+  readonly instancePaths: string[];
+  readonly truncated: boolean;
+  readonly edges: Array<{
+    readonly from: string;
+    readonly to: string;
+    readonly kind: string;
+    readonly span?: SourceSpan1Based;
+  }>;
+}
+
 export interface HierarchyProvider {
   readonly id: string;
   readonly priority?: number;
   getTree(rootFilter?: string): Promise<HierarchyNodeSummary[]>;
   resolveSymbol?(query: { span?: SourceSpan1Based; hierPath?: string }): Promise<ObjectAnchor[]>;
+  traceSignal?(query: SignalTraceQuery): Promise<SignalTrace | undefined>;
 }
 
 export interface HierarchyService {
   registerProvider(provider: HierarchyProvider): Dispose;
   getTree(rootFilter?: string): Promise<HierarchyNodeSummary[]>;
+  traceSignal?(query: SignalTraceQuery): Promise<SignalTrace | undefined>;
   getActiveInstance(): ActiveInstanceContext | undefined;
   setActiveInstance(ctx: ActiveInstanceContext): void;
 }

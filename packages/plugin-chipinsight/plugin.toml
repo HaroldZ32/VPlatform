@@ -16,7 +16,7 @@ events = ["*"]
 
 [services]
 provide = []
-consume = ["diagnostics", "waiver", "hierarchy", "layout", "command"]
+consume = ["diagnostics", "waiver", "hierarchy", "layout", "command", "lsp", "editor"]
 
 [web]
 entry = "dist/index.js"

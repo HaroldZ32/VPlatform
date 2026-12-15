@@ -1,4 +1,5 @@
 import { Context } from 'cordis';
+import { createLspRange0Based, type LspRange0Based } from '@vplatform/contracts';
 import type {
   ActiveInstanceContext,
   EvaluatedDiagnostic,
@@ -172,6 +173,8 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
   let clusters: RootCauseCluster[] = [];
   const expandedClusterIds = new Set<string>();
   let hierarchyRaw: HierarchyNodeSummary[] = [];
+  let hierarchyRequest = 0;
+  let hierarchyNotice: string | undefined;
   let hierarchyFilter = '';
   let activeHierPath: string | undefined = ctx.hierarchy.getActiveInstance()?.activeHierPath;
   let selectedWaiverProviderId: string | undefined;
@@ -413,6 +416,36 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
     );
   };
 
+  const openModuleSource = async (node: HierarchyTreeNodeView): Promise<void> => {
+    if (!node.file) return;
+    const editor = ctx.get('editor');
+    if (!editor) {
+      await ctx.command.executeCommand('editor.openFile', node.file);
+      return;
+    }
+    const doc = await editor.openFile(node.file, { focus: true });
+    const lsp = ctx.get('lsp');
+    if (!lsp?.getActiveServer(doc.languageId)) return;
+    type Range = Pick<LspRange0Based, 'start' | 'end'>;
+    const symbols = await lsp.request<unknown, Array<{
+      name: string; kind: number; selectionRange?: Range; range?: Range; location?: { range: Range };
+    }>>(doc.languageId, 'textDocument/documentSymbol', { textDocument: { uri: doc.uri } });
+    const symbol = symbols?.find(s => s.name === node.module && s.kind === 2);
+    const location = symbol?.selectionRange ?? symbol?.location?.range ?? symbol?.range;
+    if (!location || disposed || editor.getDocumentState(doc.uri)?.version !== doc.version) return;
+    // Some servers report a single character or the entire declaration as the range.
+    const start = location.start;
+    const line = editor.getDocumentText(doc.uri)?.split(/\r?\n/, start.line + 1)[start.line];
+    const end = line?.startsWith(node.module, start.character)
+      ? { ...start, character: start.character + node.module.length } : location.end;
+    await editor.openSpan(createLspRange0Based({ uri: doc.uri, start, end }), { focus: true, highlight: true });
+  };
+
+  const openHierarchyNode = (node: HierarchyTreeNodeView): void => {
+    void openModuleSource(node).catch(error =>
+      ctx.get('activity')?.failure('Hierarchy', 'Could not open module source', error));
+  };
+
   const rerenderHierarchy = (): void => {
     if (disposed || !hierarchyContainer) return;
     const roots = buildHierarchyTree(hierarchyRaw, hierarchyFilter);
@@ -420,6 +453,7 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
       hierarchyContainer,
       {
         topModule: ctx.get('workspace')?.getActiveSnapshot()?.topModule,
+        notice: hierarchyNotice,
         filterText: hierarchyFilter,
         activeHierPath,
         roots,
@@ -433,6 +467,7 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
         onSelectNode: (node) => {
           void selectHierarchyNode(node.hierPath, node.module, true);
         },
+        onOpenSource: openHierarchyNode,
         onOpenBlockSchematic: (node) => {
           void ctx.get('schematic')?.openModuleBlock(node.module);
         },
@@ -465,11 +500,7 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
               label: 'Open Module Source File',
               disabled: !node.file,
               tooltip: node.file ? node.file : 'No source file recorded for this module',
-              action: () => {
-                if (node.file) {
-                  void ctx.command.executeCommand('editor.openFile', node.file).catch(() => {});
-                }
-              },
+              action: () => openHierarchyNode(node),
             },
             { separator: true },
             {
@@ -590,18 +621,28 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
     }
   };
 
-  const refreshHierarchy = async (gen: number): Promise<void> => {
+  const refreshHierarchy = async (): Promise<void> => {
+    // Scrolling or filtering Findings must not invalidate a pending tree load.
+    const request = ++hierarchyRequest;
     try {
-      const top = ctx.get('workspace')?.getActiveSnapshot()?.topModule;
-      const next = await ctx.hierarchy.getTree(top);
-      if (!disposed && gen === refreshGen) {
-        hierarchyRaw = next;
+      const top = ctx.get('workspace')?.getActiveSnapshot()?.topModule?.trim();
+      let next = await ctx.hierarchy.getTree(top);
+      let notice: string | undefined;
+      if (top && !next.length && !disposed && request === hierarchyRequest) {
+        next = await ctx.hierarchy.getTree();
+        if (next.length) notice = `Top "${top}" not found. Showing all modules.`;
       }
-    } catch {
-      if (!disposed && gen === refreshGen) {
+      if (!disposed && request === hierarchyRequest) {
+        hierarchyRaw = next;
+        hierarchyNotice = notice;
+      }
+    } catch (error) {
+      if (!disposed && request === hierarchyRequest) {
         hierarchyRaw = [];
+        hierarchyNotice = error instanceof Error ? error.message : String(error);
       }
     }
+    if (!disposed && request === hierarchyRequest) rerenderHierarchy();
   };
 
   const refreshWaivers = async (gen = refreshGen): Promise<void> => {
@@ -639,7 +680,7 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
     await Promise.all([
       loadVisibleFindings(gen),
       refreshClusters(gen),
-      refreshHierarchy(gen),
+      refreshHierarchy(),
       refreshWaivers(gen),
     ]);
     if (!disposed && gen === refreshGen) {
@@ -1230,6 +1271,9 @@ export function apply(ctx: Context, config: ChipInsightPluginConfig = {}): void 
 
   ctx.on('workspace/snapshotChanged', () => {
     scrollTop = 0;
+    hierarchyRaw = [];
+    hierarchyNotice = undefined;
+    hierarchyFilter = '';
     void refreshAll();
   });
 

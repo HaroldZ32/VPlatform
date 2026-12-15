@@ -1,4 +1,5 @@
 import { Context } from 'cordis';
+import { readModuleTree, traceDependencies } from './hierarchy.js';
 import type {
   DaemonHandle,
   DiagnosticPageQuery,
@@ -19,7 +20,6 @@ import {
   mapConeSubgraph,
   mapEvaluatedFinding,
   mapFormalReportToTraceSpecs,
-  mapHierarchyNodes,
   mapRootCauseClusters,
   resolveDiagnosticHierPath,
   type RawFormalJobSnapshot,
@@ -113,6 +113,7 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
   let transportRevision = 0;
   let startPromise: Promise<DaemonHandle | undefined> | undefined;
   let extensions = new Set<string>();
+  let documentHighlights = false;
   let lastRevision = 0;
   let lastSnapshotId = '';
   let lastResolvedTool: ToolResolveResponse | undefined;
@@ -227,7 +228,7 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
       const activeSnap = ctx.workspace.getActiveSnapshot();
       const initRes = await started.request<
         Record<string, unknown>,
-        { capabilities?: { experimental?: { vericoreExtensions?: string[] } } }
+        { capabilities?: { documentHighlightProvider?: boolean | object; experimental?: { vericoreExtensions?: string[] } } }
       >('initialize', {
         processId: null,
         rootUri: activeSnap ? `file://${activeSnap.rootDir}` : null,
@@ -241,6 +242,7 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
 
       const exts = initRes?.capabilities?.experimental?.vericoreExtensions ?? [];
       extensions = new Set(exts);
+      documentHighlights = Boolean(initRes.capabilities?.documentHighlightProvider);
 
       daemonDiagUnsub = started.onNotification<unknown>(
         'textDocument/publishDiagnostics',
@@ -542,7 +544,7 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
     triggerCharacters: ['.', ':'],
     request: async <TParams, TResult>(method: string, params: TParams): Promise<TResult> => {
       const d = await ensureDaemon();
-      if (!d) {
+      if (!d || (method === 'textDocument/documentHighlight' && !documentHighlights)) {
         return undefined as TResult;
       }
       return d.request<TParams, TResult>(method, params);
@@ -571,24 +573,32 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
   });
 
   // 3. HierarchyProvider.
+  const indexedDaemon = async (): Promise<DaemonHandle | undefined> => {
+    const d = await ensureDaemon();
+    await snapshotSync;
+    if (!d || d !== handle || disposed) return undefined;
+    const snapshot = ctx.workspace.getActiveSnapshot();
+    if (snapshot && snapshot.snapshotId !== configuredSnapshotId) {
+      throw new Error('Workspace index unavailable for this target. Check the top module and filelists.');
+    }
+    return d;
+  };
   ctx.hierarchy.registerProvider({
     id: PROVIDER_ID,
     priority: 100,
     getTree: async (rootFilter?: string) => {
-      const d = await ensureDaemon();
-      if (!d) return [];
-      const res = await d.request<
-        { module?: string },
-        {
-          modules?: Array<{
-            module: string;
-            file?: string | null;
-            children?: string[];
-            active_findings?: number;
-          }>;
-        }
-      >('vericore/hierarchy/getTree', rootFilter ? { module: rootFilter } : {});
-      return mapHierarchyNodes(res.modules ?? []);
+      const d = await indexedDaemon();
+      return d ? readModuleTree(d, getSpanPathCtx(), rootFilter?.trim()) : [];
+    },
+    traceSignal: async (query) => {
+      const d = await indexedDaemon();
+      if (!d || !extensions.has('vericore/hierarchy/resolveSymbol')) return undefined;
+      const snapshot = ctx.workspace.getActiveSnapshot();
+      const trace = await traceDependencies(d, query, getSpanPathCtx(), snapshot?.topModule?.trim());
+      if (d !== handle || ctx.workspace.getActiveSnapshot()?.snapshotId !== snapshot?.snapshotId) {
+        throw new Error('Target changed during signal tracing. Retry in the current target.');
+      }
+      return trace;
     },
     resolveSymbol: async (query) => {
       const d = await ensureDaemon();

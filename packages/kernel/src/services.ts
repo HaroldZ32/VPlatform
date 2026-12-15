@@ -34,6 +34,8 @@ import type {
   SchematicGraphChangeMode,
   SchematicNode,
   SchematicService,
+  SignalTrace,
+  SignalTraceQuery,
   SourceMapProvider,
   SourceMapService,
   SourceSpan1Based,
@@ -859,6 +861,15 @@ export class HierarchyKernelService extends Service implements HierarchyService 
       this.ctx.get('activity')?.failure(primary.id, 'Hierarchy failed', err);
       throw err;
     }
+  }
+
+  async traceSignal(query: SignalTraceQuery): Promise<SignalTrace | undefined> {
+    const providers = [...this.providers.values()].sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0));
+    for (const provider of providers) {
+      const result = await provider.traceSignal?.(query);
+      if (result) return result;
+    }
+    return undefined;
   }
 
   getActiveInstance(): ActiveInstanceContext | undefined {
