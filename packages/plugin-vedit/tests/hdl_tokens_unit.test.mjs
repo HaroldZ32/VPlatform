@@ -87,4 +87,37 @@ for (const language of ['systemverilog', 'verilog']) {
     other('`ifdef LOCAL');
     assert.deepEqual(other('wire x;'), [['wire x;', 'inactive']]);
   });
+  test(language + ' retries an interrupted header from its original TextMate state', () => {
+    let calls = 0;
+    const provider = hdlTokens({
+      tokenizeLine(line, stack, limit) {
+        assert.ok(limit > 0);
+        assert.equal(stack, tm.INITIAL);
+        if (++calls === 1) return { ...grammar.tokenizeLine('/*', stack), stoppedEarly: true };
+        return grammar.tokenizeLine(line, stack, limit);
+      },
+    }, tm.INITIAL);
+    const line = 'module core #(parameter Width=8) (input wire clk);';
+    const { tokens } = provider.tokenize(line, provider.getInitialState());
+    assert.equal(calls, 2);
+    assert.equal(tokens.find(t => t.startIndex === line.indexOf('Width'))?.scopes, 'parameter');
+  });
+  test(language + ' bounds retries and discards partial tokens and state on timeout', () => {
+    let calls = 0;
+    const provider = hdlTokens({
+      tokenizeLine(line, stack, limit) {
+        assert.ok(limit > 0);
+        assert.ok(++calls <= 2);
+        return { ...grammar.tokenizeLine('/*', stack), stoppedEarly: true };
+      },
+    }, tm.INITIAL);
+    const state = provider.getInitialState();
+    for (const [line, expected] of [['/* comment */', 2], ['x'.repeat(4096), 1]]) {
+      calls = 0;
+      const { tokens, endState } = provider.tokenize(line, state);
+      assert.equal(calls, expected);
+      assert.equal(endState, state);
+      assert.deepEqual(tokens, [{ startIndex: 0, scopes: '' }]);
+    }
+  });
 }

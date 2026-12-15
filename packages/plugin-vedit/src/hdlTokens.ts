@@ -66,7 +66,16 @@ export function hdlTokens(grammar: IGrammar, initial: StateStack, defines?: read
   return {
     getInitialState: () => new HdlState(initial, macros),
     tokenize(line: string, state: HdlState) {
-      const result = grammar.tokenizeLine(line, state.stack, 30);
+      // Lazy regex compilation can consume the first slice even on a short
+      // module header. Retry once from the incoming stack, never a partial one.
+      const scan = () => grammar.tokenizeLine(line, state.stack, 30);
+      let result = scan();
+      if (result.stoppedEarly && line.length <= 1024) result = scan();
+      if (result.stoppedEarly) {
+        // Don't let a truncated comment or directive change subsequent lines.
+        const scopes = state.branch?.active === false ? 'inactive' : '';
+        return { tokens: [{ startIndex: 0, scopes }], endState: state };
+      }
       const tokens = result.tokens.map(t => ({
         startIndex: t.startIndex, scopes: classify(t, line),
       }));
