@@ -34,6 +34,7 @@ export interface EditorPanelRenderModel {
   readonly highlight?: boolean;
   readonly activeDoc?: EditorDocumentState;
   readonly activeText: string;
+  readonly savedText?: string;
   readonly saveError?: string;
   readonly openDocs: ReadonlyArray<EditorDocumentState>;
   readonly diagnostics: ReadonlyArray<LspDiagnosticItem>;

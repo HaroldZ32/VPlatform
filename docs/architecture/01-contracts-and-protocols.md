@@ -660,6 +660,10 @@ export interface AiHarnessService {
 
 插件可用 `ctx.editor.getActiveDocument?.()` 读取当前文档，并订阅 `editor/activeDocumentChanged` 跟踪切换和关闭。最后一个标签关闭时事件参数为 `undefined`。
 
+### Git 行历史
+
+`host/vcs.blame` 带 `active_file` 绝对路径和从 1 开始的 `line` 时，宿主从文件所在目录定位 Git 工作树，在独立队列中查询包含该行的最多 32 行。返回数组中每项包含 `line`、`short_hash`、`author`、`time`（Unix 秒）和 `subject`。全零短哈希表示未提交，无法查询时返回 `null`。使用 `root` 和仓库相对路径 `path` 的整文件查询保持原有行为。
+
 ### SVN 版本和历史
 
 - `host/vcs.info` 可选 `local_versions: true` 让宿主返回工程目录的 `project_revision` 和可用的 `revision_range`。提供绝对路径 `local_file` 时，`revision` 和 `last_changed_rev` 属于该文件。工作台通过 `vcs/statusChanged.fileRevision` 发布当前文件的路径及两个修订号。

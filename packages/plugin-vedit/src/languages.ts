@@ -43,6 +43,8 @@ function palette() {
     ],
     colors: {
       'editor.background': color('surface-alt'), 'editor.foreground': color('text'),
+      'editorHoverWidget.background': color('surface'), 'editorHoverWidget.foreground': color('text'),
+      'editorHoverWidget.border': color('border-strong'),
       'editor.selectionBackground': color('selection'), 'editorCursor.foreground': color('text'),
       'editorError.foreground': dark ? '#FF5252' : '#D12121',
       'editorWarning.foreground': dark ? '#FFD437' : '#C58C00', 'editorInfo.foreground': color('info'),

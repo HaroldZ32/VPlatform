@@ -205,6 +205,32 @@ fn host_search_vcs_pty_host_clean_and_fim_e2e() {
             .contains("modified locally")
     );
 
+    let lines = send_req(
+        &mut writer,
+        &mut reader,
+        601,
+        "host/vcs.blame",
+        json!({ "active_file": sv_path, "line": 2 }),
+        &mut notifs,
+    );
+    let entries = lines["result"].as_array().expect("line history");
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["short_hash"], "00000000");
+    assert_eq!(entries[1]["line"], 2);
+    assert_eq!(entries[1]["author"], "IC Dev");
+    assert!(entries[1]["time"].as_i64().unwrap() > 0);
+    assert_eq!(entries[1]["subject"], "init alu");
+    assert!(entries[1].get("text").is_none());
+    let invalid = send_req(
+        &mut writer,
+        &mut reader,
+        602,
+        "host/vcs.blame",
+        json!({ "active_file": sv_path, "line": 0 }),
+        &mut notifs,
+    );
+    assert_eq!(invalid["error"]["code"], -32602);
+
     let unconfirmed = send_req(
         &mut writer,
         &mut reader,
