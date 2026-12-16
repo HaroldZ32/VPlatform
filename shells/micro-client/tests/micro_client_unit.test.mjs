@@ -1,14 +1,79 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { resolveAppProtocolPath } from '../src/protocol_security.mjs';
+import { watchRenderer } from '../src/renderer_health.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '../../..');
+
+test('a stalled workbench keeps its session and a crashed renderer offers native recovery', async () => {
+  let title = 'VPlatform';
+  const urls = [];
+  const logs = [];
+  const prompts = [];
+  const win = Object.assign(new EventEmitter(), {
+    webContents: new EventEmitter(),
+    getTitle: () => title,
+    setTitle: value => { title = value; },
+    isDestroyed: () => false,
+    loadURL: url => urls.push(url),
+  });
+  watchRenderer(win, {
+    async showMessageBox(_win, options) {
+      prompts.push(options);
+      return { response: 0 };
+    },
+  }, line => logs.push(line));
+  win.emit('unresponsive');
+  win.emit('unresponsive');
+  assert.match(title, /not responding/);
+  win.emit('responsive');
+  assert.equal(title, 'VPlatform');
+  win.webContents.emit('render-process-gone', {}, { reason: 'clean-exit', exitCode: 0 });
+  assert.deepEqual(prompts, []);
+  assert.deepEqual(urls, []);
+  win.webContents.emit('render-process-gone', {}, { reason: 'oom', exitCode: 9 });
+  await Promise.resolve();
+  assert.match(logs.at(-1), /reason=oom, exitCode=9/);
+  assert.match(prompts[0].message, /memory/);
+  assert.match(prompts[0].detail, /reason=oom, exitCode=9/);
+  assert.deepEqual(urls, ['app://workbench/index.html?editor=basic']);
+});
+
+test('a silent renderer gets one bounded probe and one warning without discarding edits', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  let probes = 0;
+  let answer;
+  const warnings = [];
+  const win = Object.assign(new EventEmitter(), {
+    isDestroyed: () => false,
+    webContents: Object.assign(new EventEmitter(), {
+      getOSProcessId: () => 42,
+      executeJavaScript: () => new Promise(resolve => { probes++; answer = resolve; }),
+    }),
+  });
+  watchRenderer(win, { async showMessageBox(_win, options) { warnings.push(options); } }, () => {});
+  win.webContents.emit('did-finish-load');
+  t.mock.timers.tick(14999);
+  assert.equal(warnings.length, 0);
+  t.mock.timers.tick(30000);
+  assert.equal(probes, 1);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0].detail, /PID 42.*10 seconds/);
+  answer(true);
+  await Promise.resolve();
+  t.mock.timers.tick(5000);
+  assert.equal(probes, 2);
+  win.emit('closed');
+  t.mock.timers.tick(30000);
+  assert.equal(warnings.length, 1);
+});
 
 test('app:// protocol resolver blocks traversal, symlink escape, and unknown plugins', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vp-proto-sec-'));

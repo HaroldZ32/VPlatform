@@ -15,6 +15,7 @@ import { fileURLToPath } from 'node:url';
 import { BrowserWindow, Menu, app, dialog, ipcMain, protocol } from 'electron';
 import { ZeroPortHostBridge } from './host_bridge.mjs';
 import { resolveAppProtocolPath } from './protocol_security.mjs';
+import { basicEditorURL, watchRenderer } from './renderer_health.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -249,9 +250,14 @@ app.whenReady().then(async () => {
       console.error('VP_GUI_SMOKE_FAIL renderer crashed:', JSON.stringify(details));
       void bridge.shutdown().finally(() => app.exit(1));
     });
+  } else {
+    watchRenderer(mainWin, dialog);
   }
 
-  await mainWin.loadURL('app://workbench/index.html');
+  app.on('child-process-gone', (_event, { type, reason, exitCode }) => {
+    if (reason !== 'clean-exit') console.error(`[vplatform-shell] ${type} stopped (reason=${reason}, exitCode=${exitCode})`);
+  });
+  await mainWin.loadURL(process.argv.includes('--basic-editor') ? basicEditorURL : 'app://workbench/index.html');
 
   if (process.env.VP_GUI_SMOKE_TEST === '1') {
     const expectWorkspace = Boolean(

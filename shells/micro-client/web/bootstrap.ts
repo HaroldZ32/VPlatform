@@ -131,7 +131,10 @@ async function main(): Promise<void> {
     catch (error) { ctx.activity.failure(id, 'Built-in plugin activation failed', error); }
   };
   // Mount in spatial order so VEdit establishes the center stage, then left/bottom dock cleanly around it.
-  await mount('VEditEditorService', () => ctx.use(VEditEditorService, { useMonaco: true }));
+  const basicEditor = new URLSearchParams(window.location.search).get('editor') === 'basic';
+  if (basicEditor) document.title += ' — Basic Editor';
+  await mount('VEditEditorService', () => ctx.use(VEditEditorService,
+    basicEditor ? { plainTextOnly: true } : { useMonaco: true }));
   await mount('FimPlugin', () => ctx.use(FimPlugin));
   await mount('WorkspacePlugin', () => ctx.use(WorkspacePlugin));
   await mount('ChipInsightPlugin', () => ctx.use(ChipInsightPlugin));
@@ -201,7 +204,8 @@ async function main(): Promise<void> {
       const statuses = ctx.pluginLoader.listStatuses();
       const activeCount = statuses.filter((s) => s.state === 'active').length;
       const degradedCount = statuses.filter((s) => s.state === 'degraded').length;
-      pluginsEl.textContent = `Plugins: ${statuses.length} discovered, ${activeCount} active, ${degradedCount} degraded`;
+      pluginsEl.textContent = basicEditor ? 'Basic Editor · External plugins off' :
+        `Plugins: ${statuses.length} discovered, ${activeCount} active, ${degradedCount} degraded`;
     }
     renderWelcomeState?.();
   };
@@ -1698,7 +1702,8 @@ async function main(): Promise<void> {
             file: skipped.path, start_line: 1, start_col: 1, end_line: 1, end_col: 1,
           }) : undefined });
       }
-      ctx.pluginLoader.registerDiscovered(report.active);
+      // Recovery must also work when opening the file triggers a flood of diagnostics.
+      if (!basicEditor) ctx.pluginLoader.registerDiscovered(report.active);
       await ctx.pluginLoader.activateForEvent('onProfile:rtl-dev');
       for (const doc of ctx.get('editor')?.getOpenDocuments() ?? []) {
         await activateLanguagePlugins(doc.languageId);

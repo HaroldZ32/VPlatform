@@ -337,6 +337,7 @@ test('VEdit enforces CJK UTF-8 -> UTF-16 0-offset jump, 50ms large-file debounce
 
 test('renderFallbackEditorPanel preserves textarea DOM identity and avoids resetting value during typing', () => {
   class MockElement {
+    classList = { add: name => { this.className += ' ' + name; } };
     constructor(tagName) {
       this.tagName = tagName.toUpperCase();
       this.className = '';
@@ -535,6 +536,20 @@ test('renderFallbackEditorPanel preserves textarea DOM identity and avoids reset
     assert.equal(renderedHtml(), `${highlightSourceToHtml(editedSource, docA.languageId)}\n`);
     assert.equal(overlay.children[0], unchangedBlock);
     assert.equal(unchangedBlock.htmlWrites, unchangedWrites);
+
+    const basic = new MockElement('div');
+    let edited;
+    renderFallbackEditorPanel(basic, {
+      activeDoc: highlighted, activeText: source, openDocs: [highlighted], diagnostics: [], decorations: [],
+    }, { ...callbacks, plainTextOnly: true, onEditDoc: (_uri, text) => { edited = text; } });
+    const plain = findByTag(basic, 'TEXTAREA');
+    assert.equal(plain.value, source);
+    assert.match(plain.className, /vp-vedit-plain/);
+    assert.equal(findByTag(basic, 'PRE'), undefined);
+    assert.equal(plain.parentNode.parentNode.children.length, 1, 'no per-line gutter in recovery mode');
+    plain.value = editedSource;
+    plain.dispatchEvent('input');
+    assert.equal(edited, editedSource);
   } finally {
     globalThis.document = prevDocument;
   }
