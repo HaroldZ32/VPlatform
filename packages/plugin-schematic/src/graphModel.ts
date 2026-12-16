@@ -43,7 +43,11 @@ export function detectCombLoops(
 ): CombLoopReport {
   const nodesById = new Map(nodes.map((n) => [n.id, n]));
   const knownNodeIds = new Set(nodesById.keys());
-  const isSeqBoundary = (nodeId: string): boolean => nodesById.get(nodeId)?.kind === 'seq_flop';
+  // A cycle through a folded group can involve unrelated member signals.
+  const isBoundary = (nodeId: string): boolean => {
+    const node = nodesById.get(nodeId);
+    return node?.kind === 'seq_flop' || Boolean(node?.groupSize);
+  };
 
   const combNodes = nodes.filter((n) => n.kind !== 'seq_flop');
   const adj = new Map<string, Array<{ to: string; edgeId: string }>>();
@@ -56,7 +60,7 @@ export function detectCombLoops(
     const dst = parsePortRef(e.to, knownNodeIds).nodeId;
     if (!knownNodeIds.has(src) || !knownNodeIds.has(dst)) continue;
     resolvedEdges.push({ id: e.id, from: src, to: dst, explicitLoop: Boolean(e.is_loop_edge) });
-    if (!isSeqBoundary(src) && !isSeqBoundary(dst)) {
+    if (!isBoundary(src) && !isBoundary(dst)) {
       adj.get(src)!.push({ to: dst, edgeId: e.id });
     }
   }
@@ -195,7 +199,7 @@ export function resolveLiveValueForEdge(
   nodesById: ReadonlyMap<string, SchematicNode>,
   valuesByHierPath: ReadonlyMap<string, string>,
 ): string | undefined {
-  if (valuesByHierPath.size === 0) return edge.liveValue;
+  if (edge.bundleSize || valuesByHierPath.size === 0) return edge.liveValue;
   const known = new Set(nodesById.keys());
   const srcNode = nodesById.get(parsePortRef(edge.from, known).nodeId);
   const dstNode = nodesById.get(parsePortRef(edge.to, known).nodeId);
@@ -258,7 +262,7 @@ export function filterGlobalClockResetEdges(
         ? srcNode.ports.find((p) => p.id === srcRef.portId || p.name === srcRef.portId)
         : undefined;
 
-    const role = dstPort?.role ?? srcPort?.role;
+    const role = edge.role ?? dstPort?.role ?? srcPort?.role;
     const isGlobalClkRst = role === 'clk' || role === 'rst';
 
     if (dstNode && role === 'clk' && !dstNode.clockDomain && !inferredClockDomains.has(dstNode.id)) {

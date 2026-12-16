@@ -255,16 +255,38 @@ export interface HierarchyNodeSummary {
   readonly activeFindings: number;
 }
 
+export interface SignalTraceQuery {
+  readonly moduleName: string;
+  readonly signal: string;
+  readonly instancePath?: string;
+  readonly direction: 'drivers' | 'loads';
+  readonly mode?: 'navigate' | 'tree'; // 默认直接连接，navigate 跳过纯连线，tree 保留中间节点
+}
+
+export interface SignalTrace {
+  readonly instancePaths: string[];
+  readonly truncated: boolean;
+  readonly graph?: ConeSubgraph;
+  readonly edges: Array<{
+    readonly from: string;
+    readonly to: string;
+    readonly kind: string;
+    readonly span?: SourceSpan1Based;
+  }>;
+}
+
 export interface HierarchyProvider {
   readonly id: string;
   readonly priority?: number;
   getTree(rootFilter?: string): Promise<HierarchyNodeSummary[]>;
   resolveSymbol?(query: { span?: SourceSpan1Based; hierPath?: string }): Promise<ObjectAnchor[]>;
+  traceSignal?(query: SignalTraceQuery): Promise<SignalTrace | undefined>;
 }
 
 export interface HierarchyService {
   registerProvider(provider: HierarchyProvider): Dispose;
   getTree(rootFilter?: string): Promise<HierarchyNodeSummary[]>;
+  traceSignal?(query: SignalTraceQuery): Promise<SignalTrace | undefined>;
   getActiveInstance(): ActiveInstanceContext | undefined;
   setActiveInstance(ctx: ActiveInstanceContext): void;
 }
@@ -459,10 +481,19 @@ export type SchematicNodeKind =
   | 'bus_bundle'
   | 'net_tie';
 
+export interface ModuleView {
+  readonly expanded: readonly string[];
+  readonly focus?: string;
+}
+
 export interface SchematicNode {
+  readonly groupSize?: number;
+  readonly parentGroup?: string;
+  readonly moduleName?: string;
   readonly id: string;
   readonly kind: SchematicNodeKind;
   readonly label: string;
+  readonly detail?: string;
   readonly hier_path: string;
   readonly span?: SourceSpan1Based;    // 双向锚点: node_id <-> 源码（若命中 ctx.sourcemap 自动解锁跳上游源码）
   readonly highlight?: 'none' | 'root_cause' | 'loop_member' | 'clock_domain' | 'x_source';
@@ -472,6 +503,8 @@ export interface SchematicNode {
 }
 
 export interface SchematicEdge {
+  readonly role?: 'clk' | 'rst';
+  readonly bundleSize?: number;
   readonly id: string;
   readonly from: string;
   readonly to: string;
@@ -482,8 +515,12 @@ export interface SchematicEdge {
 }
 
 export interface ConeSubgraph {
+  readonly moduleView?: ModuleView;
+  readonly moduleName?: string;
+  readonly instancePath?: string;
   readonly providerId: string;
   readonly revision: number;
+  readonly title?: string;
   readonly diagnostic_id?: string;
   readonly rule_id?: string;
   readonly nodes: SchematicNode[];
@@ -492,7 +529,7 @@ export interface ConeSubgraph {
 
 export interface SchematicDataProvider {
   readonly id: string;
-  getModuleBlockGraph?(moduleName: string): Promise<ConeSubgraph>;      // Stage-A: 模块接口与穿透图
+  getModuleBlockGraph?(moduleName: string, instancePath?: string, view?: ModuleView): Promise<ConeSubgraph>;      // Stage-A: 模块接口与穿透图
   getConeForDiagnostic?(diagnosticId: string): Promise<ConeSubgraph>;   // Stage-B: 最小故障逻辑锥
   traceFanIn?(anchor: ObjectAnchor, opts: { stopAt: 'seq' | 'port' | 'module'; maxDepth: number }): Promise<ConeSubgraph>;
   traceFanOut?(anchor: ObjectAnchor, opts: { stopAt: 'seq' | 'port' | 'module'; maxDepth: number }): Promise<ConeSubgraph>;
@@ -503,11 +540,13 @@ export interface SchematicService {
   registerDataProvider(provider: SchematicDataProvider): Dispose;
   renderSubgraph(graph: ConeSubgraph): Promise<void>;
   openConeForDiagnostic(providerId: string, diagnosticId: string): Promise<void>;
-  openModuleBlock(moduleName: string): Promise<void>;
+  openModuleBlock(moduleName: string, instancePath?: string, view?: ModuleView): Promise<ConeSubgraph | undefined>;
   annotateLiveValues(timePs: bigint, valuesByHierPath: ReadonlyMap<string, string>): void;
 }
 ```
 
+* **模块原理图** 在当前实例内展示端口、逻辑和直接子实例。图的 `moduleName` 与 `instancePath` 分别记录模块定义名和实际实例路径，刷新时沿用。子实例节点的 `moduleName` 指向其模块定义，`hier_path` 用于进入对应实例。连线端点可以用 `节点 ID:引脚 ID` 指定引脚。仅有接口摘要时，显示可确认的端口和穿透关系。
+* **分组导航** 通过可选的 `ModuleView` 传递已展开组的 ID 和查找目标。返回的 `focus` 是定位节点的 ID。组使用 `groupSize` 标明成员数，`parentGroup` 指向可收起的上级组，子组 ID 使用父 ID 加 `/` 前缀。视图切换发布 `module-view` 事件，替换当前图并保留未变节点的布局锚点。定位和返回概览时重新布局。聚合边的 `bundleSize` 为已确认的连接数，不参与单线波形标注，折叠组不参与组合环推断。
 * **布局与渲染规约**：WebWorker `elkjs`（`elk.layered` 正交布线、`FIXED_ORDER` 端口侧边约束、增量展开锚定既有节点坐标防跳变、宽总线折叠与全局时钟复位贴标打断）+ 高分屏 Canvas2D + `rbush` 空间索引 + `VNC Crisp Mode` 静止 0 重绘。
 
 ---

@@ -2,6 +2,7 @@ import type { Context } from 'cordis';
 import type {} from '@vplatform/contracts';
 import type {
   ConeSubgraph,
+  ModuleView,
   ObjectAnchor,
   SchematicChangeReason,
   SchematicGraphChangeMode,
@@ -129,7 +130,7 @@ export function apply(ctx: Context, config: SchematicPluginConfig = {}): void {
   let activeGraph: ConeSubgraph | undefined;
   let activeConeQuery:
     | { readonly kind: 'diagnostic'; readonly providerId: string; readonly diagnosticId: string }
-    | { readonly kind: 'module'; readonly providerId: string; readonly moduleName: string }
+    | { readonly kind: 'module'; readonly providerId: string; readonly moduleName: string; readonly instancePath?: string }
     | undefined;
   let currentLayout: SchematicLayoutResult | undefined;
   let anchors = new Map<string, NodeAnchorCoord>();
@@ -165,6 +166,7 @@ export function apply(ctx: Context, config: SchematicPluginConfig = {}): void {
       `${currentLayout.edges.length} edges`,
       `layout ${currentLayout.layoutDurationMs}ms`,
     ];
+    if (activeGraph?.title) parts.unshift(activeGraph.title);
     if (currentLayout.loopEdgeCount > 0) {
       parts.push(`CombLoop: ${currentLayout.loopNodeCount}n/${currentLayout.loopEdgeCount}e`);
     }
@@ -183,8 +185,13 @@ export function apply(ctx: Context, config: SchematicPluginConfig = {}): void {
     return parts.join(' | ');
   };
 
-  const ensurePanelOpen = (): void => {
-    if (disposed || panelOpened) return;
+  const updateGroups = (node = controller.getSelectedNode()) => {
+    const view = activeGraph?.moduleView;
+    mountedDom?.updateGroups(Boolean(view), Boolean(view?.expanded.length), node);
+  };
+
+  const ensurePanelOpen = (focus = false): void => {
+    if (disposed || (panelOpened && !focus)) return;
     panelOpened = true;
     ctx.layout.openPanel({
       id: 'vp-schematic-canvas',
@@ -218,7 +225,7 @@ export function apply(ctx: Context, config: SchematicPluginConfig = {}): void {
     opts?: { readonly preserveAnchors?: boolean },
   ): Promise<SchematicLayoutResult | undefined> => {
     if (disposed) return undefined;
-    ensurePanelOpen();
+    ensurePanelOpen(mode === 'replace' && !opts?.preserveAnchors && (reason === 'direct' || reason === 'module-block'));
     controller.setVncCrispMode(ctx.layout.isVncCrispMode());
 
     const gen = ++layoutGen;
@@ -238,18 +245,21 @@ export function apply(ctx: Context, config: SchematicPluginConfig = {}): void {
         providerId: graph.providerId,
         diagnosticId: graph.diagnostic_id,
       };
-    } else if (reason === 'module-block' && graph.nodes.length > 0) {
+    } else if ((reason === 'module-block' || reason === 'module-view') && (graph.moduleName || graph.nodes.length > 0)) {
       activeConeQuery = {
         kind: 'module',
         providerId: graph.providerId,
-        moduleName: graph.nodes[0]!.label,
+        moduleName: graph.moduleName ?? graph.nodes[0]!.label,
+        instancePath: graph.instancePath,
       };
-    } else if (reason === 'path') {
+    } else if (reason === 'path' || (reason === 'direct' && mode === 'replace')) {
       activeConeQuery = undefined;
     }
 
+    const previousGroups = activeGraph?.moduleView?.expanded ?? [];
     const rawResult = await layoutRunner.compute(graph, {
       anchors: useAnchors,
+      layerGap: graph.nodes.some(node => node.detail) ? 48 : undefined,
       hideGlobalClockResetWires,
       liveValues,
     });
@@ -263,6 +273,14 @@ export function apply(ctx: Context, config: SchematicPluginConfig = {}): void {
     anchors = new Map(result.nodes.map((n) => [n.id, { x: n.x, y: n.y }]));
     controller.setLiveTimestamp(liveTimePs, false);
     controller.setLayout(result, { autoFit: mode === 'replace' && !preserveAnchors });
+    if (reason === 'module-view') {
+      const expanded = graph.moduleView?.expanded.filter(key => !previousGroups.includes(key)).at(-1);
+      const members = expanded ? result.nodes.filter(n => n.node.parentGroup === expanded) : [];
+      const focus = graph.moduleView?.focus ?? members[Math.floor(members.length / 2)]?.id;
+      if (focus) controller.revealNode(focus);
+      else controller.fitToView();
+    }
+    updateGroups();
     mountedDom?.updateStatusBar(formatStatusText());
     return result;
   };
@@ -286,7 +304,7 @@ export function apply(ctx: Context, config: SchematicPluginConfig = {}): void {
   };
 
   const anchorOfNode = (node: LayoutNode): ObjectAnchor => {
-    const modName = node.node.hier_path.split('.')[0] || node.node.label;
+    const modName = node.node.moduleName ?? activeGraph?.moduleName ?? (node.node.hier_path.split('.')[0] || node.node.label);
     return {
       hier_path: node.node.hier_path,
       module_name: modName,
@@ -310,11 +328,14 @@ export function apply(ctx: Context, config: SchematicPluginConfig = {}): void {
     // Sync active hierarchy instance context when hierarchy service is mounted.
     const hierarchy = ctx.get('hierarchy');
     if (hierarchy && activeGraph) {
+      // VEdit appends the next traced signal to this instance path.
+      const node = targetNode.node;
+      const isInstance = node.kind === 'module_box' || node.kind === 'blackbox_cell';
       hierarchy.setActiveInstance({
         providerId: activeGraph.providerId,
         revision: activeGraph.revision,
-        activeHierPath: targetNode.node.hier_path,
-        moduleName: targetNode.node.label,
+        activeHierPath: isInstance ? node.hier_path : activeGraph.instancePath ?? node.hier_path,
+        moduleName: node.moduleName ?? activeGraph.moduleName ?? node.label,
         resolvedParams: {},
       });
     }
@@ -356,6 +377,28 @@ export function apply(ctx: Context, config: SchematicPluginConfig = {}): void {
     };
   };
 
+  const changeView = async (view: ModuleView): Promise<ConeSubgraph | undefined> => {
+    const base = activeGraph;
+    if (!base?.moduleName || !base.moduleView) return undefined;
+    mountedDom?.updateStatusBar('Loading module connections…');
+    try {
+      const graph = await ctx.schematic.openModuleBlock(base.moduleName, base.instancePath, view);
+      if (graph) await lastApplyPromise;
+      return graph;
+    } catch (error) {
+      if (activeGraph === base) mountedDom?.updateStatusBar(error instanceof Error ? error.message : String(error));
+      return undefined;
+    }
+  };
+
+  const expandGroup = (node: LayoutNode) =>
+    changeView({ expanded: [...(activeGraph?.moduleView?.expanded ?? []), node.id] });
+  const foldGroup = (node?: LayoutNode) => {
+    const expanded = activeGraph?.moduleView?.expanded ?? [];
+    const key = node?.node.parentGroup ?? expanded.at(-1);
+    return changeView({ expanded: expanded.filter(id => id !== key && !id.startsWith(key + '/')) });
+  };
+
   const expandDirection = async (
     direction: 'in' | 'out',
     nodeOrId?: LayoutNode | string,
@@ -366,6 +409,29 @@ export function apply(ctx: Context, config: SchematicPluginConfig = {}): void {
         ? currentLayout?.nodes.find((n) => n.id === nodeOrId)
         : (nodeOrId ?? controller.getSelectedNode());
     if (!targetNode) return undefined;
+    if (activeGraph?.moduleView && currentLayout) {
+      // Traverse visible wires up to the nearest folded frontier. Never pass
+      // synthetic group IDs to a signal cone provider.
+      const seen = new Set([targetNode.id]);
+      let frontier = new Set(seen);
+      for (let level = 0; level < (opts?.maxDepth ?? 3) && frontier.size; level++) {
+        const next = new Set<string>();
+        for (const edge of currentLayout.edges) {
+          const here = direction === 'in' ? edge.toNodeId : edge.fromNodeId;
+          const there = direction === 'in' ? edge.fromNodeId : edge.toNodeId;
+          if (frontier.has(here) && !seen.has(there)) {
+            next.add(there);
+            seen.add(there);
+          }
+        }
+        const groups = currentLayout.nodes.filter(n => n.node.groupSize && next.has(n.id));
+        if (groups.length) {
+          return changeView({ expanded: [...activeGraph.moduleView.expanded, ...groups.map(n => n.id)] });
+        }
+        frontier = next;
+      }
+      if (targetNode.node.groupSize) return expandGroup(targetNode);
+    }
     const anchor = anchorOfNode(targetNode);
     return direction === 'in'
       ? ctx.schematic.traceFanIn(anchor, opts)
@@ -376,11 +442,26 @@ export function apply(ctx: Context, config: SchematicPluginConfig = {}): void {
   ctx.layout.registerPanelComponent('schematic-canvas', (container) => {
     mountedDom?.dispose();
     mountedDom = mountSchematicDom(container, controller, {
-      onSelectNode: () => {
-        mountedDom?.updateStatusBar(formatStatusText());
+      onExpandGroup: node => { void expandGroup(node); },
+      onCollapseGroup: node => { void foldGroup(node); },
+      onOverview: () => { void changeView({ expanded: [] }); },
+      onFind: focus => { void changeView({ expanded: activeGraph?.moduleView?.expanded ?? [], focus }); },
+      onSelectEdge: edge => {
+        updateGroups();
+        mountedDom?.updateStatusBar(edge?.edge.signal ?? formatStatusText());
+      },
+      onSelectNode: node => {
+        updateGroups(node);
+        if (node?.node.groupSize) {
+          mountedDom?.updateStatusBar([node.node.label, node.node.detail, 'Double-click to expand'].join(' · '));
+          return;
+        }
+        mountedDom?.updateStatusBar(node?.node.detail
+          ? [node.node.hier_path, node.node.detail].join(' · ') : formatStatusText());
       },
       onActivateNode: (node, preferUpstream) => {
-        void jumpToNodeSource(node, { preferUpstream });
+        if (node.node.groupSize) void expandGroup(node);
+        else void jumpToNodeSource(node, { preferUpstream });
       },
       onExpandFanIn: (node) => {
         void expandDirection('in', node);
@@ -407,7 +488,26 @@ export function apply(ctx: Context, config: SchematicPluginConfig = {}): void {
         };
         if (hit?.kind === 'node' && hit.node) {
           const node = hit.node;
+          const fold = node.node.parentGroup ? [{
+            label: 'Fold Enclosing Group', action: () => void foldGroup(node),
+          }] : [];
+          if (node.node.groupSize) {
+            menu.show(pos, [
+              { label: 'Expand Group', action: () => void expandGroup(node) },
+              { label: 'Expand Fan-In', action: () => void expandDirection('in', node) },
+              { label: 'Expand Fan-Out', action: () => void expandDirection('out', node) },
+              ...fold,
+              { label: 'Module Overview', action: () => void changeView({ expanded: [] }) },
+            ]);
+            return;
+          }
+          const childModule = node.node.moduleName;
           menu.show(pos, [
+            ...fold,
+            ...(childModule ? [{
+              label: 'Open Module Schematic · ' + childModule,
+              action: () => void ctx.schematic.openModuleBlock(childModule, node.node.hier_path),
+            }] : []),
             { label: 'Expand Fan-In', action: () => void expandDirection('in', node) },
             { label: 'Expand Fan-Out', action: () => void expandDirection('out', node) },
             { separator: true },
@@ -438,6 +538,7 @@ export function apply(ctx: Context, config: SchematicPluginConfig = {}): void {
       },
     });
     mountedDom.updateStatusBar(formatStatusText());
+    updateGroups();
     return () => {
       mountedDom?.dispose();
       mountedDom = undefined;
@@ -457,7 +558,8 @@ export function apply(ctx: Context, config: SchematicPluginConfig = {}): void {
     if (ev.mode === 'replace' && !preserveAnchors) {
       revisionRefreshGen += 1;
     }
-    lastApplyPromise = applyGraph(ev.graph, ev.mode, ev.reason, { preserveAnchors });
+    const incremental = ev.reason === 'module-view' && !ev.graph.moduleView?.focus && !!ev.graph.moduleView?.expanded.length;
+    lastApplyPromise = applyGraph(ev.graph, ev.mode, ev.reason, { preserveAnchors: preserveAnchors || incremental });
   });
 
   ctx.on('schematic/graphCleared', () => {
@@ -471,6 +573,7 @@ export function apply(ctx: Context, config: SchematicPluginConfig = {}): void {
     revisionStale = false;
     controller.setRevisionStale(false);
     controller.setLayout(undefined);
+    updateGroups();
     mountedDom?.updateStatusBar(formatStatusText());
   });
 
@@ -500,7 +603,8 @@ export function apply(ctx: Context, config: SchematicPluginConfig = {}): void {
       query.kind === 'diagnostic' && provider.getConeForDiagnostic
         ? provider.getConeForDiagnostic(query.diagnosticId)
         : query.kind === 'module' && provider.getModuleBlockGraph
-          ? provider.getModuleBlockGraph(query.moduleName)
+          ? provider.getModuleBlockGraph(query.moduleName, query.instancePath, activeGraph.moduleView
+              ? { expanded: activeGraph.moduleView.expanded } : undefined)
           : undefined;
     if (!fetchPromise) return;
 
@@ -528,7 +632,8 @@ export function apply(ctx: Context, config: SchematicPluginConfig = {}): void {
         // preserving exact 0-px anchors for surviving nodes.
         preserveAnchorsOnNextReplace = true;
         try {
-          ctx.schematic.renderSubgraph(refreshed, {
+          ctx.schematic.renderSubgraph(query.kind === 'module'
+            ? { ...refreshed, moduleName: query.moduleName, instancePath: query.instancePath } : refreshed, {
             mode: 'replace',
             reason: query.kind === 'diagnostic' ? 'diagnostic-cone' : 'module-block',
           });
@@ -551,7 +656,7 @@ export function apply(ctx: Context, config: SchematicPluginConfig = {}): void {
   }
   const preExistingGraph = ctx.schematic.getActiveGraph();
   if (preExistingGraph) {
-    lastApplyPromise = applyGraph(preExistingGraph, 'replace', 'direct');
+    lastApplyPromise = applyGraph(preExistingGraph, 'replace', preExistingGraph.moduleName ? 'module-block' : 'direct');
   }
 
   // Register neutral commands.

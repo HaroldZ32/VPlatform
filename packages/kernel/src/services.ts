@@ -34,6 +34,7 @@ import type {
   SchematicDataProvider,
   SchematicEdge,
   SchematicGraphChangeMode,
+  ModuleView,
   SchematicNode,
   SchematicService,
   SettingsPage,
@@ -1094,6 +1095,10 @@ function mergeConeSubgraphSnapshots(
 
   return {
     providerId: incoming.providerId || base.providerId,
+    moduleView: base.moduleView ?? incoming.moduleView,
+    moduleName: base.moduleName ?? incoming.moduleName,
+    instancePath: base.instancePath ?? incoming.instancePath,
+    title: base.title ?? incoming.title,
     revision: Math.max(base.revision, incoming.revision),
     diagnostic_id: base.diagnostic_id ?? incoming.diagnostic_id,
     rule_id: base.rule_id ?? incoming.rule_id,
@@ -1186,21 +1191,23 @@ export class SchematicKernelService extends Service implements SchematicService 
     return this.activeGraph;
   }
 
-  async openModuleBlock(moduleName: string): Promise<ConeSubgraph | undefined> {
+  async openModuleBlock(moduleName: string, instancePath?: string, view?: ModuleView): Promise<ConeSubgraph | undefined> {
     const p = this.resolveProvider(undefined, (prov) => Boolean(prov.getModuleBlockGraph));
     if (!p?.getModuleBlockGraph) return undefined;
     const gen = ++this.loadGen;
-    const graph = await p.getModuleBlockGraph(moduleName);
+    const graph = await p.getModuleBlockGraph(moduleName, instancePath, view);
     if (gen !== this.loadGen) return undefined;
     this.activeGraph = {
       ...graph,
+      moduleName,
+      instancePath: graph.instancePath ?? instancePath,
       nodes: [...graph.nodes],
       edges: [...graph.edges],
     };
     this.ctx[Context.root].emit('schematic/graphChanged', {
       graph: this.activeGraph,
       mode: 'replace',
-      reason: 'module-block',
+      reason: view ? 'module-view' : 'module-block',
     });
     return this.activeGraph;
   }
@@ -1711,7 +1718,7 @@ export class ContextMenuKernelService extends Service implements ContextMenuServ
     this.activeMenus.push(rootMenu);
     this.positionMenu(rootMenu, pos.x, pos.y);
 
-    const onMouseDown = (ev: Event) => {
+    const hideIfOutside = (ev: Event) => {
       const target = ev.target as Node | null;
       if (target && this.activeMenus.some((m) => m.contains(target))) return;
       this.hide();
@@ -1742,24 +1749,30 @@ export class ContextMenuKernelService extends Service implements ContextMenuServ
         popped?.remove();
       }
     };
-    const onScrollOrResize = (ev: Event) => {
-      const target = ev.target as Node | null;
-      if (target && this.activeMenus.some((m) => m.contains(target))) return;
-      this.hide();
+    const onScroll = (ev: Event) => {
+      // Editors scroll a hidden textarea to align the caret without moving the viewport.
+      if (ev.target instanceof HTMLTextAreaElement && window.getComputedStyle(ev.target).overflow === 'hidden') {
+        return;
+      }
+      hideIfOutside(ev);
     };
+    const onWindowChange = () => this.hide();
 
-    document.addEventListener('mousedown', onMouseDown, true);
+    document.addEventListener('mousedown', hideIfOutside, true);
+    // Virtualized views can consume the wheel without producing a DOM scroll event.
+    document.addEventListener('wheel', hideIfOutside, { capture: true, passive: true });
     document.addEventListener('keydown', onKeyDown, true);
-    window.addEventListener('resize', onScrollOrResize);
-    window.addEventListener('blur', onScrollOrResize);
-    document.addEventListener('scroll', onScrollOrResize, true);
+    window.addEventListener('resize', onWindowChange);
+    window.addEventListener('blur', onWindowChange);
+    document.addEventListener('scroll', onScroll, true);
 
     this.detachListeners = () => {
-      document.removeEventListener('mousedown', onMouseDown, true);
+      document.removeEventListener('mousedown', hideIfOutside, true);
+      document.removeEventListener('wheel', hideIfOutside, true);
       document.removeEventListener('keydown', onKeyDown, true);
-      window.removeEventListener('resize', onScrollOrResize);
-      window.removeEventListener('blur', onScrollOrResize);
-      document.removeEventListener('scroll', onScrollOrResize, true);
+      window.removeEventListener('resize', onWindowChange);
+      window.removeEventListener('blur', onWindowChange);
+      document.removeEventListener('scroll', onScroll, true);
     };
   }
 

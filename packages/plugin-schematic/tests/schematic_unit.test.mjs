@@ -421,6 +421,15 @@ test('SchematicPlugin integrates ctx.schematic, ctx.sourcemap upstream jump, liv
     }
   }
 
+  class MockHierarchy extends Service {
+    constructor(c) {
+      super(c, 'hierarchy');
+    }
+    setActiveInstance(instance) {
+      this.active = instance;
+    }
+  }
+
   const genSpan = createSourceSpan1Based({
     file: '/proj/build/Alu.sv',
     start_line: 42,
@@ -452,10 +461,23 @@ test('SchematicPlugin integrates ctx.schematic, ctx.sourcemap upstream jump, liv
   await ctx.use(MockLayout);
   await ctx.use(MockSchematic);
   await ctx.use(MockEditor);
+  await ctx.use(MockHierarchy);
   await ctx.use(MockSourceMap);
 
+  const moduleRequests = [];
   ctx.schematic.registerDataProvider({
     id: 'mock-provider',
+    getModuleBlockGraph: async (moduleName, instancePath) => {
+      moduleRequests.push([moduleName, instancePath]);
+      return {
+        providerId: 'mock-provider', revision: moduleRequests.length, moduleName, instancePath: 'top.u_alu',
+        nodes: [
+          { id: 'in', kind: 'port_feedthrough', label: 'a', hier_path: 'top.u_alu.a', span: genSpan },
+          { id: 'op', kind: 'comb_op', label: 'sum', hier_path: 'top.u_alu.sum', span: genSpan },
+          { id: 'reg', kind: 'module_box', label: 'r · reg8', moduleName: 'reg8', hier_path: 'top.u_alu.r', span: genSpan },
+        ], edges: [],
+      };
+    },
     getConeForDiagnostic: async (diagId) => ({
       providerId: 'mock-provider',
       revision: 1,
@@ -531,6 +553,7 @@ test('SchematicPlugin integrates ctx.schematic, ctx.sourcemap upstream jump, liv
   });
   assert.equal(rtlJump.usedUpstream, false);
   assert.equal(openedSpans[1].file, '/proj/build/Alu.sv');
+  assert.equal(ctx.hierarchy.active.activeHierPath, 'soc_top.u_alu', 'diagnostic cones retain the node path');
 
   // 6. Analysis revision drift flags cone as stale non-intrusively.
   ctx.emit('analysis/revisionChanged', {
@@ -543,6 +566,23 @@ test('SchematicPlugin integrates ctx.schematic, ctx.sourcemap upstream jump, liv
   });
   const staleState = await ctx.command.executeCommand('schematic.getState');
   assert.equal(staleState.revisionStale, true);
+
+  // A module refresh must use its definition and instance, even when the first node is a port.
+  await ctx.command.executeCommand('schematic.openModuleBlock', 'alu');
+  for (const id of ['in', 'op']) {
+    await ctx.command.executeCommand('schematic.jumpToNodeSource', id, { preferUpstream: false });
+    assert.equal(ctx.hierarchy.active.moduleName, 'alu');
+    assert.equal(ctx.hierarchy.active.activeHierPath, 'top.u_alu', 'the next trace must start at the instance');
+  }
+  await ctx.command.executeCommand('schematic.jumpToNodeSource', 'reg', { preferUpstream: false });
+  assert.equal(ctx.hierarchy.active.moduleName, 'reg8');
+  assert.equal(ctx.hierarchy.active.activeHierPath, 'top.u_alu.r');
+  const panelOpens = ctx.layout.listPanels().length;
+  ctx.emit('analysis/revisionChanged', { providerId: 'mock-provider', revision: 2 });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(moduleRequests, [['alu', undefined], ['alu', 'top.u_alu']]);
+  assert.equal(ctx.layout.listPanels().length, panelOpens, 'background refresh must not steal focus');
+  assert.equal((await ctx.command.executeCommand('schematic.getState')).activeGraph.revision, 2);
 
   // 7. Clean LIFO disposal removes commands cleanly.
   await fork.dispose();
@@ -984,4 +1024,46 @@ test('Regression: revision refresh syncs SchematicService activeGraph (for fan-i
 
   await fork.dispose();
   await ctx.fiber.dispose();
+});
+
+test('a signal tree fits the mounted panel, renders expressions and preserves manual zoom', () => {
+  const { ctx, texts } = createMockCanvas2D();
+  const controller = new SchematicCanvasController({ ctx2d: ctx, width: 500, height: 400 });
+  const graph = buildSyntheticCone(8);
+  graph.nodes = graph.nodes.map(n => ({ ...n, ports: [], detail: 'y = a & b' }));
+  controller.setLayout(computeSchematicLayout(graph), { autoFit: true });
+  const initial = controller.getViewport();
+  controller.attachContext(ctx, 1100, 600);
+  assert.ok(controller.getViewport().scale > initial.scale);
+  controller.paintNow();
+  assert.ok(texts.includes('y = a & b'));
+  controller.zoomAt(1.25);
+  const manual = controller.getViewport();
+  controller.attachContext(ctx, 800, 480);
+  assert.deepEqual(controller.getViewport(), manual);
+  controller.dispose();
+});
+
+test('folded parallel paths do not invent loops or live values and controls can be restored', () => {
+  const graph = {
+    providerId: 'demo', revision: 1, moduleName: 'top',
+    nodes: [
+      { id: 'clk', hier_path: 'top.clk', label: 'clk', kind: 'port_feedthrough' },
+      { id: 'rst', hier_path: 'top.rst', label: 'rst', kind: 'port_feedthrough' },
+      { id: 'a', hier_path: 'top', label: '+ Registers', groupSize: 12, kind: 'bus_bundle' },
+      { id: 'b', hier_path: 'top', label: '+ Logic', groupSize: 12, kind: 'bus_bundle' },
+    ],
+    edges: [
+      { id: 'clock', from: 'clk', to: 'a', width: 1, role: 'clk', signal: 'clk' },
+      { id: 'reset', from: 'rst', to: 'a', width: 1, role: 'rst', signal: 'rst' },
+      { id: 'ab', from: 'a', to: 'b', width: 8, bundleSize: 3, signal: 'out' },
+      { id: 'ba', from: 'b', to: 'a', width: 8, signal: 'feedback' },
+    ],
+  };
+  const layout = computeSchematicLayout(graph, { liveValues: new Map([['out', '1']]) });
+  assert.equal(layout.loopEdgeCount, 0);
+  assert.equal(layout.detachedClockResetEdgeCount, 2);
+  assert.equal(layout.nodes.find(n => n.id === 'a').resetDomain, 'rst');
+  assert.equal(layout.edges.find(e => e.id === 'ab').liveValue, undefined);
+  assert.equal(computeSchematicLayout(graph, { hideGlobalClockResetWires: false }).edges.length, 4);
 });

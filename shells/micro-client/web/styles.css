@@ -2650,6 +2650,24 @@ body,
   background: var(--vp-surface-alt);
 }
 
+.vp-schematic-groups:not([hidden]) {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-left: 6px;
+  border-left: 1px solid var(--vp-border);
+}
+
+.vp-schematic-find {
+  width: 145px;
+  background: var(--vp-surface);
+  color: var(--vp-text);
+  border: 1px solid var(--vp-border);
+  border-radius: 5px;
+  padding: 4px 6px;
+}
+
 .vp-schematic-stage,
 .vp-waveform-stage {
   position: relative;

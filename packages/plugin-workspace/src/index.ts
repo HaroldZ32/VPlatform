@@ -11,6 +11,7 @@ import type {
   WorkspaceFilesListing,
 } from '@vplatform/contracts';
 import {
+  clearFilesFilterInContainer,
   collapseAllFilesInContainer,
   disposeFilesScaffold,
   flattenVisibleFilesTree,
@@ -107,6 +108,7 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
   let projectContainer: HTMLElement | undefined;
   let lastSyncedSnapshotId: string | undefined;
   let lastListingRootDir: string | undefined;
+  let filesReady = Promise.resolve();
   let disposed = false;
 
   const stopHotReloadTimer = (): void => {
@@ -150,7 +152,7 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
     }
     const rootChanged = lastListingRootDir !== snap.rootDir;
     const expandedToRefresh =
-      clearLazyCache && !rootChanged ? getExpandedDirsInContainer(filesContainer) : [];
+      clearLazyCache && !rootChanged ? getExpandedDirsInContainer(filesContainer, snap.rootDir) : [];
     if (rootChanged) {
       latestListing = undefined;
       loadedDirs = new Map<string, WorkspaceFileNode[]>();
@@ -416,7 +418,7 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
     });
   };
 
-  const revealFileInTree = async (filePath: string): Promise<void> => {
+  const revealFileInTree = async (filePath: string, expandFolder = false): Promise<void> => {
     const snap = ctx.workspace.getActiveSnapshot();
     if (!snap || !filePath) return;
     ctx.layout.openPanel({
@@ -430,15 +432,18 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
     if (filePath.startsWith(`${root}/`)) {
       const relParts = filePath.slice(root.length + 1).split('/');
       let cur = root;
-      for (let i = 0; i < relParts.length - 1; i += 1) {
-        cur = `${cur}/${relParts[i]}`;
+      if (!expandFolder) relParts.pop();
+      for (const part of relParts) {
+        cur = `${cur}/${part}`;
         ancestors.push(cur);
         if (!loadedDirs.has(cur) && ctx.workspace.listDir) {
           try {
             const listing = await ctx.workspace.listDir(cur);
+            if (disposed || snap.snapshotId !== currentTree()?.snapshotId) return;
             loadedDirs.set(cur, listing.entries);
           } catch {
             // Stop descending if directory cannot be read.
+            break;
           }
         }
       }
@@ -854,6 +859,7 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
       listed = true;
       rerenderFilesPanel();
     });
+    filesReady = listing;
     const diagnostics = refreshDiagnostics().then(() => {
       if (listed) rerenderFilesPanel();
     });
@@ -870,12 +876,26 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
       if (typeof rootDir !== 'string' || rootDir.trim().length === 0) {
         throw new Error('workspace.open requires a non-empty rootDir string');
       }
+      const previous = ctx.workspace.getActiveSnapshot()?.snapshotId;
       const res = await ctx.workspace.openWorkspace(
         rootDir,
         options as { targetName?: string; variables?: Record<string, string> } | undefined,
       );
       if (lastSyncedSnapshotId !== res.snapshot.snapshotId) {
         await syncAll(true);
+      } else if (previous === res.snapshot.snapshotId) {
+        // Opening the same project again does not emit snapshotChanged. Files
+        // outside its filelists may still have been added or removed.
+        filesReady = refreshListing(true).then(rerenderFilesPanel);
+      }
+      await filesReady;
+      if (disposed || currentTree()?.snapshotId !== res.snapshot.snapshotId) return res;
+      clearFilesFilterInContainer(filesContainer);
+      const selected = rootDir.trim().replace(/\/+$/, '');
+      const root = res.snapshot.rootDir.replace(/\/+$/, '');
+      if (selected.startsWith(root + '/') && !selected.endsWith('/vplatform.toml')) {
+        // Project discovery can resolve a parent of the folder chosen in the dialog.
+        await revealFileInTree(selected, true);
       }
       return res;
     },
@@ -1081,8 +1101,16 @@ export function apply(ctx: Context, config: WorkspacePluginConfig = {}): void {
   if (transport) {
     ctx.effect(() => transport.onNotification<Pick<TargetSnapshot, 'snapshotId' | 'rootDir'>>(
       'workspace/opening', (root) => {
+        // A request reply and the notification stream can arrive in either order.
+        // Once committed, this root must never revert to its expired preview.
+        if (root.rootDir === ctx.workspace.getActiveSnapshot()?.rootDir) return;
         preview = root;
-        void refreshListing().then(rerenderFilesPanel);
+        const browse = () => {
+          if (!disposed && preview === root) void refreshListing().then(rerenderFilesPanel);
+        };
+        // Fast opens usually have a final snapshot before the next paint.
+        if (typeof requestAnimationFrame === 'function') requestAnimationFrame(browse);
+        else browse();
       },
     ));
     ctx.effect(() => transport.onNotification('host/transport.closed', () => {

@@ -617,6 +617,52 @@ test('ContextMenuKernelService manages menu lifecycle, headers, submenus, and di
   }
 });
 
+test('context menus survive hidden input scrolling but close on visible scroll or window changes', async () => {
+  const kernel = await createWorkbenchKernel({ transport: new InMemoryHostTransport() });
+  class TextArea {}
+  const listeners = new Map();
+  const menu = {
+    style: {}, append() {}, setAttribute() {}, remove() {}, addEventListener() {},
+    getBoundingClientRect: () => ({ width: 100, height: 100 }),
+    contains: target => target === menu,
+  };
+  const dom = {
+    addEventListener: (type, handler) => listeners.set(type, handler),
+    removeEventListener: type => listeners.delete(type),
+  };
+  globalThis.document = { ...dom, body: { append() {} }, querySelectorAll: () => [], createElement: () => menu };
+  globalThis.window = { ...dom, innerWidth: 800, innerHeight: 600, getComputedStyle: el => el.style };
+  globalThis.HTMLTextAreaElement = TextArea;
+  try {
+    const service = kernel.contextMenu;
+    const show = () => service.show({ x: 20, y: 30 }, [{ label: 'Copy' }]);
+    const input = new TextArea();
+    input.style = { overflow: 'hidden' };
+    show();
+    listeners.get('scroll')({ target: input });
+    assert.equal(service.isOpen(), true, 'caret alignment in the hidden editor input');
+    listeners.get('wheel')({ target: menu });
+    listeners.get('scroll')({ target: menu });
+    assert.equal(service.isOpen(), true, 'scrolling within a long menu');
+    input.style.overflow = 'auto';
+    listeners.get('scroll')({ target: input });
+    assert.equal(service.isOpen(), false, 'scrolling a visible textarea');
+    for (const [type, target] of [
+      ['scroll', document], ['wheel', document], ['mousedown', document], ['blur', window], ['resize', window],
+    ]) {
+      show();
+      listeners.get(type)({ target });
+      assert.equal(service.isOpen(), false, type);
+      assert.equal(listeners.size, 0);
+    }
+  } finally {
+    await kernel.fiber.dispose();
+    delete globalThis.HTMLTextAreaElement;
+    delete globalThis.window;
+    delete globalThis.document;
+  }
+});
+
 test('signal trace requests use provider priority and distinguish unsupported from empty results', async () => {
   const ctx = await createWorkbenchKernel({ transport: new InMemoryHostTransport() });
   const query = { moduleName: 'leaf', direction: 'loads', signal: 'data' };

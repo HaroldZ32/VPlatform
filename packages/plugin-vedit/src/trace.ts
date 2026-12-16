@@ -1,6 +1,7 @@
 import type { Context } from 'cordis';
 import {
   createLspRange0Based,
+  type ConeSubgraph,
   type LspPosition0Based,
   type LspRange0Based,
   type SourceSpan1Based,
@@ -9,6 +10,8 @@ import {
 interface TraceList {
   label: string;
   results: Array<{ label: string; span?: SourceSpan1Based | LspRange0Based }>;
+  jump?: SourceSpan1Based | LspRange0Based;
+  graph?: ConeSubgraph;
 }
 
 interface Highlight {
@@ -50,6 +53,7 @@ export async function traceSignal(
   pos: LspPosition0Based,
   direction: 'drivers' | 'loads',
   moduleName?: string,
+  mode?: 'navigate' | 'tree',
 ): Promise<TraceList> {
   const signal = signalAt(doc.text, pos, doc.languageId === 'vhdl');
   if (!signal) return { label: 'Place the cursor on a signal.', results: [] };
@@ -62,18 +66,28 @@ export async function traceSignal(
     const instancePath = active?.moduleName === moduleName && active.activeHierPath.includes('.') &&
       !active.activeHierPath.startsWith(moduleName + '.')
       ? active.activeHierPath : undefined;
-    const trace = await hierarchy.traceSignal({ moduleName, signal, direction, instancePath });
+    const trace = await hierarchy.traceSignal({ moduleName, signal, direction, instancePath, ...(mode && { mode }) });
     if (trace) {
       const { edges, instancePaths, truncated } = trace;
       const scope = instancePaths.length === 1 ? instancePaths[0] : moduleName;
+      // One assignment can have many operands. Keep distinct elaborated targets separate.
+      const sites = new Set<string>();
+      const results = edges.flatMap(({ from, to, kind, span }) => {
+        if (mode === 'navigate' && span) {
+          const key = JSON.stringify([to, span.file, span.start_line, span.start_col, span.end_line, span.end_col]);
+          if (sites.has(key)) return [];
+          sites.add(key);
+        }
+        return [{ label: `${from} → ${to} · ${kind}`, span }];
+      });
+      const unit = mode === 'navigate' ? 'location' : 'edge';
       const summary = !instancePaths.length ? 'Signal not resolved in the current hierarchy'
-        : `${edges.length} direct edges · ${instancePaths.length} instance(s)`;
+        : `${results.length} ${unit}${results.length === 1 ? '' : 's'} · ${instancePaths.length} instance${instancePaths.length === 1 ? '' : 's'}`;
       return {
         label: `${title} · ${scope}.${signal} · ${summary}${truncated ? ' (partial)' : ''}`,
-        results: edges.map(edge => ({
-          label: `${edge.from} → ${edge.to} · ${edge.kind}`,
-          span: edge.span,
-        })),
+        results, graph: trace.graph,
+        jump: mode === 'navigate' && !truncated && instancePaths.length === 1 && results.length === 1
+          ? results[0]?.span : undefined,
       };
     }
   }
@@ -89,12 +103,13 @@ export async function traceSignal(
     const matches = highlights?.filter(item => item.kind === (direction === 'drivers' ? 3 : 2));
     if (matches?.length) {
       const kind = direction === 'drivers' ? 'writes' : 'reads';
+      const results = matches.map(({ range }) => ({
+        label: `${signal} · ${range.start.line + 1}:${range.start.character + 1}`,
+        span: createLspRange0Based({ uri: doc.uri, start: range.start, end: range.end }),
+      }));
       return {
         label: `${signal} · Local ${kind} (LSP only)`,
-        results: matches.map(({ range }) => ({
-          label: `${signal} · ${range.start.line + 1}:${range.start.character + 1}`,
-          span: createLspRange0Based({ uri: doc.uri, start: range.start, end: range.end }),
-        })),
+        results, jump: mode === 'navigate' && results.length === 1 ? results[0]?.span : undefined,
       };
     }
   }

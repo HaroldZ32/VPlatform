@@ -2,6 +2,7 @@ import { BUILD, LINT, POLICY, RELOAD, STATUS, runJob, type FindingCounts } from 
 import { runtime, type PolicyResponse, type Runtime } from './policy.js';
 import { mountPolicySettings } from './settings.js';
 import { Context } from 'cordis';
+import { moduleGraph } from './moduleGraph.js';
 import { readModuleTree, traceDependencies } from './hierarchy.js';
 import type {
   DaemonHandle,
@@ -629,6 +630,8 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
     }
     return d;
   };
+  const readSource = async (file: string) => ctx.get('editor')?.getDocumentText(file) ??
+    (await ctx.transport.request<{ path: string }, { text: string }>('host/fs.readText', { path: file })).text;
   ctx.hierarchy.registerProvider({
     id: PROVIDER_ID,
     priority: 100,
@@ -640,7 +643,8 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
       const d = await indexedDaemon();
       if (!d || !extensions.has('vericore/hierarchy/resolveSymbol')) return undefined;
       const snapshot = ctx.workspace.getActiveSnapshot();
-      const trace = await traceDependencies(d, query, getSpanPathCtx(), snapshot?.topModule?.trim());
+      const trace = await traceDependencies(d, query, getSpanPathCtx(), snapshot?.topModule?.trim(), lastRevision,
+        readSource);
       if (d !== handle || ctx.workspace.getActiveSnapshot()?.snapshotId !== snapshot?.snapshotId) {
         throw new Error('Target changed during signal tracing. Retry in the current target.');
       }
@@ -927,42 +931,18 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
   // 6. SchematicDataProvider (Stage-A module block + Stage-B cone of influence).
   ctx.schematic.registerDataProvider({
     id: PROVIDER_ID,
-    getModuleBlockGraph: async (moduleName: string) => {
+    getModuleBlockGraph: async (moduleName, instancePath, view) => {
       const d = await indexedDaemon();
       if (!d) {
         return { providerId: PROVIDER_ID, revision: lastRevision, nodes: [], edges: [] };
       }
-      if (extensions.has('vericore/analysis/getConeOfInfluence')) {
-        const cone = await d.request<Record<string, unknown>, Record<string, unknown>>(
-          'vericore/analysis/getConeOfInfluence',
-          { hier_path: moduleName, direction: 'both', max_depth: 2, max_nodes: 60 },
-        );
-        return mapConeSubgraph(cone as never, lastRevision, undefined, getSpanPathCtx());
+      const snapshot = ctx.workspace.getActiveSnapshot();
+      const graph = await moduleGraph(d, moduleName, snapshot?.topModule, lastRevision, getSpanPathCtx(),
+        extensions, readSource, instancePath, view);
+      if (d !== handle || ctx.workspace.getActiveSnapshot()?.snapshotId !== snapshot?.snapshotId) {
+        throw new Error('Target changed while opening the module schematic.');
       }
-      const tree = await d.request<
-        { module: string },
-        { modules?: Array<{ module: string; children?: string[] }> }
-      >('vericore/hierarchy/getTree', { module: moduleName });
-      const mods = tree.modules ?? [];
-      return {
-        providerId: PROVIDER_ID,
-        revision: lastRevision,
-        nodes: mods.map((m) => ({
-          id: m.module,
-          kind: 'module_box' as const,
-          label: m.module,
-          hier_path: m.module,
-        })),
-        edges: mods.flatMap((m) =>
-          (m.children ?? []).map((ch, idx) => ({
-            id: `${m.module}->${ch}:${idx}`,
-            from: m.module,
-            to: ch,
-            signal: ch,
-            width: 1,
-          })),
-        ),
-      };
+      return graph;
     },
     getConeForDiagnostic: async (diagnosticId: string) => {
       const d = await indexedDaemon();

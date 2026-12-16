@@ -361,17 +361,20 @@ export interface HierarchyNodeSummary {
   readonly activeFindings: number;
 }
 
-/** Direct dependencies only. A module definition may elaborate into multiple instances. */
+/** A module definition may elaborate into multiple instances. */
 export interface SignalTraceQuery {
   readonly moduleName: string;
   readonly signal: string;
   readonly instancePath?: string;
   readonly direction: 'drivers' | 'loads';
+  /** Omit for direct edges. Navigate follows wires to logic, tree retains intermediate nets. */
+  readonly mode?: 'navigate' | 'tree';
 }
 
 export interface SignalTrace {
   readonly instancePaths: string[];
   readonly truncated: boolean;
+  readonly graph?: ConeSubgraph;
   readonly edges: Array<{
     readonly from: string;
     readonly to: string;
@@ -657,10 +660,19 @@ export type SchematicNodeKind =
   | 'bus_bundle'
   | 'net_tie';
 
+export interface ModuleView {
+  readonly expanded: readonly string[];
+  readonly focus?: string;
+}
+
 export interface SchematicNode {
+  readonly groupSize?: number;
+  readonly parentGroup?: string;
+  readonly moduleName?: string;
   readonly id: string;
   readonly kind: SchematicNodeKind;
   readonly label: string;
+  readonly detail?: string;
   readonly hier_path: string;
   readonly span?: SourceSpan1Based;
   readonly highlight?: 'none' | 'root_cause' | 'loop_member' | 'clock_domain' | 'x_source';
@@ -676,6 +688,8 @@ export interface SchematicNode {
 }
 
 export interface SchematicEdge {
+  readonly role?: 'clk' | 'rst';
+  readonly bundleSize?: number;
   readonly id: string;
   readonly from: string;
   readonly to: string;
@@ -686,8 +700,12 @@ export interface SchematicEdge {
 }
 
 export interface ConeSubgraph {
+  readonly moduleView?: ModuleView;
+  readonly moduleName?: string;
+  readonly instancePath?: string;
   readonly providerId: string;
   readonly revision: number;
+  readonly title?: string;
   readonly diagnostic_id?: string;
   readonly rule_id?: string;
   readonly nodes: SchematicNode[];
@@ -696,7 +714,7 @@ export interface ConeSubgraph {
 
 export interface SchematicDataProvider {
   readonly id: string;
-  getModuleBlockGraph?(moduleName: string): Promise<ConeSubgraph>;
+  getModuleBlockGraph?(moduleName: string, instancePath?: string, view?: ModuleView): Promise<ConeSubgraph>;
   getConeForDiagnostic?(diagnosticId: string): Promise<ConeSubgraph>;
   traceFanIn?(
     anchor: ObjectAnchor,
@@ -714,6 +732,7 @@ export type SchematicGraphChangeMode = 'replace' | 'merge';
 export type SchematicChangeReason =
   | 'diagnostic-cone'
   | 'module-block'
+  | 'module-view'
   | 'fan-in'
   | 'fan-out'
   | 'path'
@@ -727,7 +746,7 @@ export interface SchematicService {
     opts?: { mode?: SchematicGraphChangeMode; reason?: SchematicChangeReason },
   ): void;
   openConeForDiagnostic(providerId: string, diagnosticId: string): Promise<ConeSubgraph | undefined>;
-  openModuleBlock(moduleName: string): Promise<ConeSubgraph | undefined>;
+  openModuleBlock(moduleName: string, instancePath?: string, view?: ModuleView): Promise<ConeSubgraph | undefined>;
   traceFanIn(
     anchor: ObjectAnchor,
     opts?: { stopAt?: 'seq' | 'port' | 'module'; maxDepth?: number; providerId?: string },

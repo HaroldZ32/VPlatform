@@ -1128,6 +1128,8 @@ export class VEditEditorService extends Service implements EditorService {
       { sectionHeader: 'Language Server' },
       { label: 'Trace Drivers', shortcut: shortcut('Alt+Shift+d'), action: () => void this.trace('drivers', cursorPos) },
       { label: 'Trace Loads', shortcut: shortcut('Alt+Shift+l'), action: () => void this.trace('loads', cursorPos) },
+      { label: 'Show Driver Tree', action: () => void this.trace('drivers', cursorPos, 'tree') },
+      { label: 'Show Load Tree', action: () => void this.trace('loads', cursorPos, 'tree') },
       {
         label: 'Go to Definition',
         shortcut: shortcut('f12'),
@@ -1432,25 +1434,35 @@ export class VEditEditorService extends Service implements EditorService {
     this.renderResults();
   }
 
-  private async trace(direction: 'drivers' | 'loads', pos?: {line: number; character: number}) {
+  private async trace(direction: 'drivers' | 'loads', pos?: {line: number; character: number},
+    mode: 'navigate' | 'tree' = 'navigate') {
     const doc = this.activeUri ? this.docs.get(this.activeUri) : undefined;
-    const target = pos ?? this.cursorRange()?.start;
+    const origin = this.cursorRange()?.start;
+    const target = pos ?? origin;
     if (!doc || !target) return;
     const generation = ++this.traceGeneration;
     const version = doc.version;
     this.flushPendingDidChange(doc);
-    this.showResults({ label: 'Tracing ' + direction + '…', results: [] });
+    const current = () => !this.disposed && generation === this.traceGeneration && doc.uri === this.activeUri;
     try {
-      const result = await traceSignal(this.ctx, doc, target, direction, this.moduleAt(doc, target.line)?.name);
-      if (generation !== this.traceGeneration) return;
+      const result = await traceSignal(this.ctx, doc, target, direction, this.moduleAt(doc, target.line)?.name, mode);
+      if (!current()) return;
       if (version !== doc.version || this.docs.get(doc.uri) !== doc) {
         this.showResults({ label: 'Source changed. Trace again.', results: [] });
         return;
       }
-      this.showResults(result);
+      const cursor = this.cursorRange()?.start;
+      if (cursor?.line !== origin?.line || cursor?.character !== origin?.character) return;
+      if (result.jump) {
+        await this.openSpan(result.jump);
+      } else if (result.graph && this.ctx.command.listCommands().some(cmd => cmd.id === 'schematic.renderSubgraph')) {
+        await this.ctx.command.executeCommand('schematic.renderSubgraph', result.graph);
+      } else {
+        this.showResults(result);
+      }
       return result;
     } catch (err) {
-      if (generation === this.traceGeneration) this.showResults({ label: String(err), results: [] });
+      if (current()) this.showResults({ label: String(err), results: [] });
     }
   }
 
@@ -1558,6 +1570,8 @@ export class VEditEditorService extends Service implements EditorService {
     add('splitDown', 'Split Editor Down', () => this.split('bottom'));
     add('drivers', 'Trace Drivers', () => this.trace('drivers'), 'Alt+Shift+D');
     add('loads', 'Trace Loads', () => this.trace('loads'), 'Alt+Shift+L');
+    add('driverTree', 'Show Driver Tree', () => this.trace('drivers', undefined, 'tree'));
+    add('loadTree', 'Show Load Tree', () => this.trace('loads', undefined, 'tree'));
     add('problems', 'Show Problems', () => ctx.layout.openPanel(problemPanel), 'Ctrl+Shift+M');
     add('back', 'Go Back', () => this.navigateHistory(this.back, this.forward), 'Alt+Left');
     add('forward', 'Go Forward', () => this.navigateHistory(this.forward, this.back), 'Alt+Right');

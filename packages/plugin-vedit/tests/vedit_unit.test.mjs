@@ -1205,3 +1205,53 @@ test('split views share dirty documents and publish actual focus changes, includ
   assert.deepEqual(changes, ['/a.sv', '/b.sv', '/a.sv', '/b.sv', undefined]);
   await root.fiber.dispose();
 });
+
+test('quick tracing skips the results panel, records history and never steals focus from a newer request', async t => {
+  const env = createMockKernelForEditor(new Map([
+    ['/proj/top.sv', 'module top; wire a; endmodule'],
+    ['/proj/leaf.sv', 'module leaf;\nassign y = ~a;\nendmodule'],
+  ]));
+  const { root } = env;
+  t.after(() => root.fiber.dispose());
+  await env.init();
+  const span = createSourceSpan1Based({ file: '/proj/leaf.sv', start_line: 2, start_col: 8, end_line: 2, end_col: 14 });
+  const edge = { from: 'top.u.a', to: 'top.u.y', kind: 'CombAssign', span };
+  const single = { edges: [edge], instancePaths: ['top'], truncated: false };
+  let response = single;
+  const requests = [];
+  await root.use(class extends Service {
+    constructor(ctx) { super(ctx, 'hierarchy'); }
+    getActiveInstance() {}
+    traceSignal(q) { requests.push(q); return response; }
+  });
+  await root.use(VEditEditorService, { openPanelOnStart: false });
+  const start = { line: 0, character: 17 };
+  await root.editor.openSpan(createLspRange0Based({ uri: 'file:///proj/top.sv', start, end: start }));
+  const run = name => root.command.executeCommand('editor.' + name);
+  await run('loads');
+  assert.equal(requests[0].mode, 'navigate');
+  assert.equal(root.editor.getActiveDocument().path, '/proj/leaf.sv');
+  assert.deepEqual(root.editor.getActiveDocument().activeRange.start, { line: 1, character: 7 });
+  assert.equal(env.panels.has('vp-vedit-results'), false);
+  await run('back');
+  assert.equal(root.editor.getActiveDocument().path, '/proj/top.sv');
+  assert.deepEqual(root.editor.getActiveDocument().activeRange.start, start);
+
+  let release;
+  response = new Promise(resolve => { release = resolve; });
+  const pending = run('drivers');
+  const graph = { title: 'Load Tree', nodes: [], edges: [] };
+  response = { ...single, graph };
+  let shown;
+  root.command.registerCommand({ id: 'schematic.renderSubgraph', handler: g => { shown = g; } });
+  await run('loadTree');
+  assert.equal(requests.at(-1).mode, 'tree');
+  assert.deepEqual(shown, graph);
+  release(single);
+  await pending;
+  assert.equal(root.editor.getActiveDocument().path, '/proj/top.sv');
+  response = { ...single, edges: [edge, { ...edge, to: 'top.u.other' }] };
+  await run('loads');
+  assert.equal(env.panels.has('vp-vedit-results'), true);
+  assert.equal(root.editor.getActiveDocument().path, '/proj/top.sv');
+});

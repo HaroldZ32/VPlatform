@@ -53,3 +53,25 @@ test('standard LSP fallback distinguishes reads from writes and ignores untyped 
   }
   assert.equal((await traceSignal({ get: () => undefined }, doc, pos, 'drivers')).results.length, 0);
 });
+
+test('quick trace jumps only to a unique, complete source site and leaves trees intact', async () => {
+  const span = { file: '/logic.sv', start_line: 9, start_col: 10, end_line: 9, end_col: 21 };
+  const edge = { from: 'top.a', to: 'top.y', kind: 'CombAssign', span };
+  const response = { instancePaths: ['top'], edges: [edge, { ...edge, from: 'top.b' }], truncated: false };
+  const hierarchy = { getActiveInstance: () => undefined, traceSignal: () => response };
+  const ctx = { get: key => key === 'hierarchy' ? hierarchy : undefined };
+  const trace = mode => traceSignal(ctx, doc, { line: 0, character: 17 }, 'drivers', 'top', mode);
+  assert.equal((await trace('navigate')).jump, span, 'two operands of one expression');
+  assert.equal((await trace('tree')).jump, undefined);
+  assert.equal((await trace('tree')).results.length, 2);
+  response.truncated = true;
+  assert.equal((await trace('navigate')).jump, undefined);
+  response.truncated = false;
+  response.instancePaths.push('other');
+  assert.equal((await trace('navigate')).jump, undefined);
+  response.instancePaths.pop();
+  response.edges.push({ ...edge, span: { ...span, start_line: 12 } });
+  assert.equal((await trace('navigate')).jump, undefined);
+  response.edges = [edge, { ...edge, span: undefined }];
+  assert.equal((await trace('navigate')).jump, undefined);
+});
