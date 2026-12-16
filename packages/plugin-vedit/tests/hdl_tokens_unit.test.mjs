@@ -5,6 +5,7 @@ import test from 'node:test';
 import tm from 'vscode-textmate';
 import onig from 'vscode-oniguruma';
 import { hdlTokens } from '../dist/hdlTokens.js';
+import { HdlMacros } from '../dist/hdlMacros.js';
 
 const resolve = createRequire(import.meta.url).resolve;
 await onig.loadWASM(await readFile(resolve('vscode-oniguruma/release/onig.wasm')));
@@ -121,6 +122,33 @@ for (const language of ['systemverilog', 'verilog']) {
     }
   });
 }
+
+test('generated macro headers retain independent snapshots without copying the whole table', () => {
+  const snapshots = [new HdlMacros()];
+  const key = i => 'REG_' + String(i).padStart(5, '0');
+  for (let i = 0; i < 4000; i++) snapshots.push(snapshots.at(-1).set(key(i), true));
+  const nodes = new Set();
+  function count(node) {
+    if (!node || nodes.has(node)) return;
+    nodes.add(node);
+    count(node.left);
+    count(node.right);
+  }
+  for (const [i, table] of snapshots.entries()) {
+    assert.equal(table.has(key(i)), false);
+    if (i) assert.equal(table.has(key(i - 1)), true);
+    count(table.root);
+  }
+  // Every retained snapshot together should cost O(n log n) nodes.
+  assert.ok(nodes.size >= 4000 && nodes.size < 4000 * 16);
+  const all = snapshots.at(-1);
+  const without = all.set(key(1000), false);
+  assert.equal(without.has(key(1000)), false);
+  assert.equal(all.has(key(1000)), true);
+  assert.equal(without.set(key(1000), false), without);
+  assert.equal(without.set(key(1000), true).has(key(1000)), true);
+  for (let i = 0; i < 4000; i++) assert.equal(all.has(key(i)), true);
+});
 
 test('a slow cold scan gets one bounded retry per grammar across documents', () => {
   const limits = [];
