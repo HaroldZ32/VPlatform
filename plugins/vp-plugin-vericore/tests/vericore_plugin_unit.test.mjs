@@ -728,6 +728,11 @@ test('vp-plugin-vericore bridges LSP, diagnostics, waiver, hierarchy, schematic,
   await new Promise((r) => setImmediate(r));
 
   assert.ok(env.daemonCalls.some((c) => c.method === 'initialize'));
+  const completion = env.daemonCalls.find(c => c.method === 'initialize').params.capabilities.textDocument.completion;
+  assert.equal(completion.contextSupport, true);
+  assert.equal(completion.completionItem.snippetSupport, true);
+  assert.equal(completion.completionItem.insertReplaceSupport, true);
+  assert.ok(completion.completionList.itemDefaults.includes('editRange'));
   assert.ok(env.daemonCalls.some((c) => c.method === 'vericore/workspace/configure'));
   assert.ok(env.daemonCalls.some((c) => c.method === 'vericore/workspace/buildIndex'));
 

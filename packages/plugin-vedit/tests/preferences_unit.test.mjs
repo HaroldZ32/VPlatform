@@ -8,6 +8,8 @@ test('VEdit validates stored values and only forwards editor options', () => {
   assert.deepEqual(parsePreferences({ tabSize: 0, insertSpaces: 'no', cursorStyle: 'unknown',
     wordWrapColumn: 1.5, fontSize: 99, readOnly: true }), defaults);
   assert.equal(editorOptions(14).fontSize, 14);
+  assert.deepEqual(editorOptions(14).quickSuggestions, { other: true, comments: false, strings: false });
+  assert.equal(editorOptions(14).suggestOnTriggerCharacters, true);
   savePreferences({ minimap: true, wordWrap: 'bounded', ruler: 120, fontSize: 16, quickSuggestions: false });
   const options = editorOptions(14);
   assert.equal(options.minimap.enabled, true);
