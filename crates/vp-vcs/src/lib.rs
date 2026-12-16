@@ -1730,40 +1730,121 @@ fn parse_svn_log_filtered(
     Ok(matched.into_iter().skip(offset).take(limit + 1).collect())
 }
 
+/// Compact editor response. An all-zero hash denotes a working-tree edit.
+#[derive(Debug, Serialize)]
+pub struct LineCommit {
+    pub line: usize,
+    pub short_hash: String,
+    pub author: String,
+    pub time: i64,
+    pub subject: String,
+}
+
+/// Git supports bounded line queries. Never fall back to a whole-file annotation
+/// (or a remote SVN operation) on an editor hover.
+pub fn git_line_history(
+    file: &Path,
+    line: usize,
+    runner: &impl CommandRunner,
+) -> Option<Vec<LineCommit>> {
+    const WINDOW: usize = 32;
+    if line == 0
+        || !file.is_absolute()
+        || file
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        || !file.symlink_metadata().ok()?.is_file()
+    {
+        return None;
+    }
+    let (Backend::Git, Some(root)) = detect(file.parent()?) else {
+        return None;
+    };
+    let path = file.strip_prefix(&root).ok()?.to_str()?;
+    validate_rel_path(path).ok()?;
+    let first = (line - 1) / WINDOW * WINDOW + 1;
+    let out = runner
+        .run(
+            "git",
+            &root,
+            &[
+                "blame".into(),
+                "--line-porcelain".into(),
+                "-L".into(),
+                format!("{first},+{WINDOW}"),
+                "--".into(),
+                path.into(),
+            ],
+        )
+        .ok()?;
+    if !out.success {
+        return None;
+    }
+    Some(
+        git_blame_records(&out.stdout)
+            .take(WINDOW)
+            .enumerate()
+            .map(|(i, r)| LineCommit {
+                line: first + i,
+                short_hash: r.hash.chars().take(8).collect(),
+                author: r.author.chars().take(128).collect(),
+                time: r.time,
+                subject: r.subject.chars().take(512).collect(),
+            })
+            .collect(),
+    )
+}
+
+// --line-porcelain repeats metadata for every line. Keep it borrowed so
+// editor queries can discard source text and the panel can discard subjects.
+#[derive(Default)]
+struct GitBlameRecord<'a> {
+    hash: &'a str,
+    author: &'a str,
+    time: i64,
+    subject: &'a str,
+    text: &'a str,
+}
+
+fn git_blame_records(text: &str) -> impl Iterator<Item = GitBlameRecord<'_>> {
+    let mut record = GitBlameRecord::default();
+    text.lines().filter_map(move |raw| {
+        if let Some(code) = raw.strip_prefix('\t') {
+            record.text = code;
+            return Some(std::mem::take(&mut record));
+        } else if let Some(author) = raw.strip_prefix("author ") {
+            record.author = author;
+        } else if let Some(ts) = raw.strip_prefix("author-time ") {
+            record.time = ts.trim().parse().unwrap_or(0);
+        } else if let Some(subject) = raw.strip_prefix("summary ") {
+            record.subject = subject;
+        } else if let Some((hash, _)) = raw.split_once(' ')
+            && matches!(hash.len(), 40 | 64)
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            record.hash = hash;
+        }
+        None
+    })
+}
+
 #[must_use]
 pub fn parse_git_blame(text: &str) -> (Vec<BlameLine>, bool) {
-    let mut lines = Vec::new();
-    let mut cur_hash = String::new();
-    let mut cur_author = String::new();
-    let mut cur_time: i64 = 0;
-    let mut line_no = 0usize;
-    let mut truncated = false;
-
-    for raw in text.lines() {
-        if let Some(code_line) = raw.strip_prefix('\t') {
-            line_no += 1;
-            if lines.len() >= MAX_BLAME_LINES {
-                truncated = true;
-                break;
-            }
-            let short_hash = cur_hash.chars().take(8).collect();
-            lines.push(BlameLine {
-                line: line_no,
-                hash: cur_hash.clone(),
-                short_hash,
-                author: cur_author.clone(),
-                time: cur_time,
-                text: code_line.to_string(),
-            });
-        } else if let Some(author) = raw.strip_prefix("author ") {
-            cur_author = author.to_string();
-        } else if let Some(ts) = raw.strip_prefix("author-time ") {
-            cur_time = ts.trim().parse::<i64>().unwrap_or(0);
-        } else if raw.len() >= 40 && raw.bytes().take(40).all(|b| b.is_ascii_hexdigit()) {
-            cur_hash = raw[..40].to_string();
-        }
-    }
-    (lines, truncated)
+    let mut records = git_blame_records(text);
+    let lines = records
+        .by_ref()
+        .take(MAX_BLAME_LINES)
+        .enumerate()
+        .map(|(idx, record)| BlameLine {
+            line: idx + 1,
+            hash: record.hash.to_owned(),
+            short_hash: record.hash.chars().take(8).collect(),
+            author: record.author.to_owned(),
+            time: record.time,
+            text: record.text.to_owned(),
+        })
+        .collect();
+    (lines, records.next().is_some())
 }
 
 #[must_use]
@@ -1817,6 +1898,54 @@ mod tests {
     use std::process::Command;
     use tempfile::TempDir;
     use write::{GIT_WRITE_ALLOWED, SVN_WRITE_ALLOWED, SystemWriteRunner, WriteOp};
+
+    #[test]
+    fn editor_history_bounds_git_queries_and_never_runs_svn() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let file = root.join("rtl/top level.sv");
+        std::fs::create_dir(root.join("rtl")).unwrap();
+        std::fs::write(&file, "test").unwrap();
+        let runner = RecordingRunner::new();
+        std::fs::create_dir(root.join(".svn")).unwrap();
+        assert!(git_line_history(&file, 1, &runner).is_none());
+        std::fs::create_dir(root.join(".git")).unwrap();
+        assert!(git_line_history(&file, 0, &runner).is_none());
+        assert!(git_line_history(&root.join("rtl/../rtl/top level.sv"), 1, &runner).is_none());
+        assert!(runner.invocations().is_empty());
+
+        let records = format!(
+            "{} 3 20001 1\nauthor 林 A\nauthor-time 123\nsummary 时钟修复\n\tcode\n{} 4 20002 1\nauthor B\nauthor-time 456\nsummary other\n\tmore\n",
+            "a".repeat(64),
+            "b".repeat(40)
+        );
+        runner.answer("git", "blame", true, &records, "");
+        let lines = git_line_history(&file, 20_002, &runner).unwrap();
+        assert_eq!(lines[0].line, 20_001);
+        assert_eq!(lines[0].author, "林 A");
+        assert_eq!(lines[0].time, 123);
+        assert_eq!(lines[0].subject, "时钟修复");
+        assert_eq!(lines[1].short_hash, "bbbbbbbb");
+        assert_eq!(lines[1].subject, "other");
+        let calls = runner.invocations();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].working_tree, root);
+        assert_eq!(
+            calls[0].args,
+            [
+                "blame",
+                "--line-porcelain",
+                "-L",
+                "20001,+32",
+                "--",
+                "rtl/top level.sv"
+            ]
+        );
+        let (panel, truncated) = parse_git_blame(&records);
+        assert!(!truncated);
+        assert_eq!(panel[0].hash.len(), 64);
+        assert_eq!(panel[1].text, "more");
+    }
 
     #[test]
     fn svn_history_pages_sparse_revisions_with_dates_and_subjects() {

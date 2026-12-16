@@ -1247,6 +1247,7 @@ impl HostServer {
             let status = vp_vcs::status_with(
                 path.parent().unwrap_or(&path),
                 &HostCleanVcsRunner {
+                    line_processes: None,
                     env_snap: &self.env_snap,
                 },
             );
@@ -1489,6 +1490,7 @@ impl HostServer {
     fn dispatch_vcs(&mut self, id: Option<Value>, method: &str, params: Value) -> Option<Value> {
         let lane = match method {
             "host/vcs.write" => "write",
+            "host/vcs.blame" if params.get("active_file").is_some() => "line",
             "host/vcs.info" if params.get("local_file").is_some() => "file",
             "host/vcs.status"
                 if params["check_remote"] == true || params["checkRemote"] == true =>
@@ -1500,6 +1502,7 @@ impl HostServer {
             _ => "history",
         };
         let request = VcsRequest {
+            line_processes: (lane == "line").then(|| Arc::clone(&self.processes)),
             root: self.resolve_root_param(&params),
             env_snap: self.env_snap.clone(),
             id: id.clone(),
@@ -1508,7 +1511,11 @@ impl HostServer {
         };
         if !self.vcs_workers.contains_key(lane) {
             let (sender, receiver) =
-                mpsc::sync_channel::<VcsRequest>(if lane == "write" { 1 } else { 32 });
+                mpsc::sync_channel::<VcsRequest>(if matches!(lane, "write" | "line") {
+                    1
+                } else {
+                    32
+                });
             let sink = Arc::clone(&self.notify_sink);
             let closing = Arc::clone(&self.shutting_down);
             let worker = thread::Builder::new()
@@ -1545,6 +1552,7 @@ impl HostServer {
 }
 
 struct VcsRequest {
+    line_processes: Option<Arc<ProcessGroups>>,
     root: Result<PathBuf, (i32, String)>,
     env_snap: HostEnvSnapshot,
     id: Option<Value>,
@@ -1582,6 +1590,7 @@ impl VcsRequest {
 
     fn vcs_runner(&self) -> HostCleanVcsRunner<'_> {
         HostCleanVcsRunner {
+            line_processes: self.line_processes.as_deref(),
             env_snap: &self.env_snap,
         }
     }
@@ -1750,6 +1759,27 @@ impl VcsRequest {
     }
 
     fn on_vcs_blame(&self, params: &Value) -> Result<Value, (i32, String)> {
+        if let Some(active) = params.get("active_file") {
+            let file = active
+                .as_str()
+                .ok_or_else(|| (-32602, "Invalid active_file".into()))?;
+            let path = Path::new(file);
+            let line = params["line"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|n| *n > 0 && path.is_absolute())
+                .ok_or_else(|| {
+                    (
+                        -32602,
+                        "Expected an absolute file and a one-based line".into(),
+                    )
+                })?;
+            return Ok(json!(vp_vcs::git_line_history(
+                path,
+                line,
+                &self.vcs_runner()
+            )));
+        }
         let root = self.root.clone()?;
         let path = params
             .get("path")
@@ -2304,6 +2334,7 @@ fn parse_u64_flexible(val: Option<&Value>, field: &str) -> Result<u64, (i32, Str
 
 /// Runs VCS commands strictly inside `HostCleanEnv` so host `git`/`svn` never see bundled glibc.
 struct HostCleanVcsRunner<'a> {
+    line_processes: Option<&'a ProcessGroups>,
     env_snap: &'a HostEnvSnapshot,
 }
 
@@ -2331,6 +2362,16 @@ impl CommandRunner for HostCleanVcsRunner<'_> {
             &extra_env,
         );
         cmd.current_dir(working_tree);
+        if let Some(processes) = self.line_processes {
+            let bytes = processes
+                .read_bounded(&mut cmd, 8 * 1024 * 1024, Duration::from_secs(5))
+                .map_err(|e| e.to_string())?;
+            return Ok(CommandOutput {
+                success: true,
+                stdout: self.decode_stdout(program, args, &bytes)?,
+                stderr: String::new(),
+            });
+        }
         let out = cmd
             .output()
             .map_err(|e| format!("cannot run {program}: {e}"))?;

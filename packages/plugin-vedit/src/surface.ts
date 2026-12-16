@@ -4,6 +4,7 @@ import { monaco as m, options, fontSize, grammarReady, setWorkspaceDefines } fro
 import { applyIndentation, editorOptions, preferences, savePreferences } from './preferences.js';
 import { boundKey } from './shortcuts.js';
 import { registerCompletions } from './completion.js';
+import { registerLineHistory } from './lineHistory.js';
 import { createSearch } from './find.js';
 import type { EditorPanelCallbacks, EditorPanelRenderModel } from './renderer.js';
 
@@ -21,7 +22,13 @@ export function createSurface(ctx: Context, container: HTMLElement, callbacks: E
   const status = document.createElement('div');
   status.className = 'vp-editor-status';
   const location = document.createElement('span');
+  // Dockview panels form a containing block for fixed elements. Keep Monaco's
+  // viewport-positioned hover next to its anchor even in a split editor.
+  const widgets = document.createElement('div');
+  widgets.className = 'monaco-editor';
+  document.body.append(widgets);
   const editor = m.editor.create(area, {
+    overflowWidgetsDomNode: widgets,
     ...options(), ...editorOptions(fontSize()), contextmenu: false, model: null, glyphMargin: true,
     multiCursorModifier: 'alt', renderValidationDecorations: 'on', inlineSuggest: { enabled: true },
   });
@@ -224,9 +231,10 @@ export function createSurface(ctx: Context, container: HTMLElement, callbacks: E
     return true;
   }
   const suggestions = registerCompletions(m.languages, ctx, editor, () => !!active?.focused, callbacks.onCompletion);
+  const history = registerLineHistory(m.languages, ctx, editor, () => active);
   const hover = m.languages.registerHoverProvider('*', {
     async provideHover(model, pos, token) {
-      if (!active?.focused || model !== editor.getModel() || !ctx.lsp.getActiveServer(model.getLanguageId())) return;
+      if (!active?.focused || model !== editor.getModel() || !ctx.get('lsp')?.getActiveServer(model.getLanguageId())) return;
       const response = await ctx.command.executeCommand<{ contents?: unknown }>('editor.hover',
         { line: pos.lineNumber - 1, character: pos.column - 1 }).catch(() => undefined);
       if (token.isCancellationRequested || !response?.contents) return;
@@ -314,7 +322,8 @@ export function createSurface(ctx: Context, container: HTMLElement, callbacks: E
     applyPreferences() { editor.updateOptions(editorOptions(fontSize())); },
     insert(text: string) { editor.focus(); editor.trigger('vedit', 'type', { text }); },
     dispose() {
-      off(); suggestions.dispose(); hover.dispose(); inline.dispose(); editor.dispose();
+      off(); suggestions.dispose(); history.dispose(); hover.dispose(); inline.dispose(); editor.dispose();
+      widgets.remove();
       area.removeEventListener('contextmenu', contextMenu, true);
     },
   };

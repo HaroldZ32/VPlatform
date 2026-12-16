@@ -60,6 +60,88 @@ impl ProcessGroups {
         }))
     }
 
+    /// Read a background query without letting a stalled tool or a huge response
+    /// monopolize its worker. Keep the group registered for concurrent host shutdown.
+    pub(crate) fn read_bounded(
+        &self,
+        command: &mut Command,
+        limit: u64,
+        timeout: Duration,
+    ) -> io::Result<Vec<u8>> {
+        use std::io::Read;
+        use std::os::unix::process::CommandExt;
+        use std::process::Stdio;
+        use std::sync::mpsc;
+
+        command
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let group = self.spawn(command, None)?;
+        let deadline = Instant::now() + timeout;
+        let result = (|| {
+            let stdout = group
+                .child
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .stdout
+                .take()
+                .ok_or_else(|| io::Error::other("missing query stdout"))?;
+            let (tx, rx) = mpsc::channel();
+            thread::Builder::new()
+                .name("vp-query-output".into())
+                .spawn(move || {
+                    let mut bytes = Vec::new();
+                    let read = stdout.take(limit + 1).read_to_end(&mut bytes);
+                    let _ = tx.send(read.map(|_| bytes));
+                })?;
+            let bytes = rx
+                .recv_timeout(timeout)
+                .map_err(|_| io::ErrorKind::TimedOut)??;
+            if bytes.len() as u64 > limit {
+                return Err(io::Error::other("query output too large"));
+            }
+            loop {
+                // Reap and deregister under the shutdown lock so shutdown can
+                // never signal a recycled process group id.
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if group.is_retired() {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                if let Some(status) = group
+                    .child
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .try_wait()?
+                {
+                    state.entries.remove(&group.key);
+                    group.retired.store(true, Ordering::Release);
+                    return if status.success() {
+                        Ok(bytes)
+                    } else {
+                        Err(io::Error::other("query failed"))
+                    };
+                }
+                drop(state);
+                if Instant::now() >= deadline {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        })();
+        if result.is_err() {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.entries.remove(&group.key).is_some() {
+                group.terminate(Duration::ZERO);
+                group.retired.store(true, Ordering::Release);
+                drop(state);
+                group.reap_until(Instant::now() + Duration::from_millis(100));
+            }
+        }
+        result
+    }
+
     pub(crate) fn shutdown(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.closed = true;
@@ -183,5 +265,29 @@ impl ManagedChild for ManagedWaveChild {
         if let Err(error) = child.wait() {
             eprintln!("could not reap waveform backend process: {error}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_query_enforces_timeout_and_output_limit_and_releases_groups() {
+        let groups = ProcessGroups::default();
+        let query = |script: &str, timeout| {
+            groups.read_bounded(Command::new("sh").args(["-c", script]), 4, timeout)
+        };
+        let normal = Duration::from_secs(2);
+        assert_eq!(query("printf data", normal).unwrap(), b"data");
+        assert!(query("printf extra", normal).is_err());
+        assert!(query("exit 1", normal).is_err());
+        assert_eq!(
+            query("sleep 10", Duration::from_millis(60))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert!(groups.state.lock().unwrap().entries.is_empty());
     }
 }

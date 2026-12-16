@@ -959,6 +959,7 @@ export class VEditEditorService extends Service implements EditorService {
       {
         activeDoc: activeDoc ? this.toState(activeDoc) : undefined,
         activeText: activeDoc?.text ?? '',
+        savedText: activeDoc?.savedText,
         encoding: activeDoc?.encoding,
         highlight: activeDoc?.highlight,
         focused: group === this.groups.current,
