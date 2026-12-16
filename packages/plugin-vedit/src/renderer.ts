@@ -2,6 +2,7 @@ import type {
   EditorDecorationSpec,
   EditorDocumentState,
   LspDiagnosticItem,
+  LspPosition0Based,
   PatchPreviewRequest,
 } from '@vplatform/contracts';
 import { preferences } from './preferences.js';
@@ -61,6 +62,7 @@ export interface EditorPanelCallbacks {
   onSaveDoc(uri: string): void;
   onCloseDoc(uri: string): void;
   onJumpUpstream(): void;
+  onCompletion?(position: LspPosition0Based, context: { triggerKind: number; triggerCharacter?: string }): Promise<unknown>;
   onInlineCompletion?(prefix: string, suffix: string): Promise<string | undefined>;
   onCompletionError?(error: unknown): void;
   onFormatDoc?(): void;

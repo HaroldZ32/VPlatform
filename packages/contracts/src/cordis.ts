@@ -88,6 +88,7 @@ declare module 'cordis' {
       isDirty: boolean;
     }): void;
     'lsp/serverRegistered'(ev: { id: string; languageIds: string[] }): void;
+    'lsp/serverUnregistered'(ev: { id: string; languageIds: string[] }): void;
     'waveform/cursorChanged'(ev: { timePs: bigint; timescale: string }): void;
     'schematic/graphChanged'(ev: {
       graph: ConeSubgraph;

@@ -1270,3 +1270,52 @@ test('quick tracing skips the results panel, records history and never steals fo
   assert.equal(env.panels.has('vp-vedit-results'), true);
   assert.equal(root.editor.getActiveDocument().path, '/proj/top.sv');
 });
+
+test('LSP completion flushes unsaved text first and rejects stale document or server replies', async t => {
+  const files = new Map([['/proj/a.sv', 'module a;'], ['/proj/b.py', 'b']]);
+  const env = createMockKernelForEditor(files);
+  await env.init();
+  t.after(() => env.root.fiber.dispose());
+  await env.root.use(VEditEditorService, { largeFileLineThreshold: 1, defaultLargeFileDebounceMs: 1000 });
+  const { editor, command, lsp } = env.root;
+  const { uri } = await editor.openFile('/proj/a.sv');
+  const position = { line: 1, character: '/*中😀*/ a.'.length };
+  const complete = context => command.executeCommand('editor.completion', position, context);
+  assert.equal(await complete(), undefined);
+
+  const calls = [];
+  let reply = [{ label: 'port' }];
+  const server = {
+    id: 'sv', languageIds: ['systemverilog'], triggerCharacters: ['.'],
+    request(method, params) { calls.push({ method, params }); return Promise.resolve(reply); },
+    notify(method, params) { calls.push({ method, params }); },
+  };
+  const off = lsp.registerLanguageServer(server);
+  env.root.emit('lsp/serverRegistered', server);
+  const text = 'module a;\n/*中😀*/ a.';
+  editor.updateBuffer(uri, text);
+  assert.deepEqual(calls.map(c => c.method), ['textDocument/didOpen']);
+  const context = { triggerKind: 2, triggerCharacter: '.' };
+  assert.deepEqual(await complete(context), reply);
+  assert.deepEqual(calls.slice(1), [
+    { method: 'textDocument/didChange', params: { textDocument: { uri, version: 2 }, contentChanges: [{ text }] } },
+    { method: 'textDocument/completion', params: { textDocument: { uri }, position, context } },
+  ]);
+  await complete();
+  assert.deepEqual(calls.at(-1).params.context, { triggerKind: 1 });
+
+  for (const change of [
+    () => editor.updateBuffer(uri, text + 'p'),
+    () => editor.openFile('/proj/b.py'),
+    () => { off(); env.root.emit('lsp/serverUnregistered', server); },
+  ]) {
+    await editor.openFile(uri);
+    const pending = Promise.withResolvers();
+    reply = pending.promise;
+    const result = complete();
+    assert.equal(calls.at(-1).method, 'textDocument/completion');
+    await change();
+    pending.resolve([{ label: 'obsolete' }]);
+    assert.equal(await result, undefined);
+  }
+});

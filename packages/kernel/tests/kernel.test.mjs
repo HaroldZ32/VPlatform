@@ -163,7 +163,10 @@ test('Cordis kernel mounts external plugin, wires all neutral services, and LIFO
   assert.equal(failure.span.file, '/tmp/plugins/vp-ext-broken/plugin.toml');
 
   // 3. Unmounting plugin unwinds 100% of registered effects via Cordis Fiber LIFO disposal.
+  const removed = [];
+  ctx.on('lsp/serverUnregistered', event => removed.push(event));
   await ctx.pluginLoader.unmountPlugin('vp-ext-synth');
+  assert.deepEqual(removed, [{ id: 'synth-hdl-lsp', languageIds: ['systemverilog', 'verilog'] }]);
   assert.equal(ctx.lsp.getActiveServer('systemverilog'), undefined);
   assert.equal(ctx.diagnostics.listProviders().length, 0);
   assert.equal(ctx.waiver.listProviders().length, 0);

@@ -269,7 +269,18 @@ export function apply(ctx: Context, config: VeriCorePluginConfig = {}): void {
       >('initialize', {
         processId: null,
         rootUri: activeSnap ? `file://${activeSnap.rootDir}` : null,
-        capabilities: {},
+        capabilities: {
+          textDocument: {
+            completion: {
+              contextSupport: true,
+              completionItem: {
+                snippetSupport: true, insertReplaceSupport: true, commitCharactersSupport: true,
+                documentationFormat: ['markdown', 'plaintext'],
+              },
+              completionList: { itemDefaults: ['editRange', 'insertTextFormat', 'commitCharacters'] },
+            },
+          },
+        },
       });
       if (!isCurrent() || isDead()) return undefined;
       started.notify('initialized', {});

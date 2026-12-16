@@ -201,7 +201,7 @@ export interface WorkspaceService {
 
 ### 2.1 引擎中立双坐标系与 CJK 编码换算防呆
 
-底层编译器/解析器通常产出 **1-based 行号与 UTF-8 字节/字符列**，而标准 LSP 3.17 与 Monaco 使用 **0-based 行号与 UTF-16 码元列**。`@vplatform/contracts` 使用中立 Branded Types 强制区分并统一处理含中文注释行的列偏移换算：
+底层编译器/解析器通常产出 **1-based 行号与 UTF-8 字节/字符列**。平台使用 **0-based 行号与 UTF-16 码元列** 传递 LSP 位置。Monaco 使用从 1 开始的行号与 UTF-16 码元列。`@vplatform/contracts` 使用中立 Branded Types 强制区分并统一处理含中文注释行的列偏移换算：
 
 ```ts
 /** 通用 EDA 后端坐标（1-based 行，UTF-8 列） */
@@ -214,7 +214,7 @@ export interface SourceSpan1Based {
   readonly end_col: number;    // >= start_col (if same line)
 }
 
-/** 标准 LSP 3.17 / Monaco 编辑器坐标（0-based 行，UTF-16 code-unit 列） */
+/** 标准 LSP 3.17 坐标（0-based 行，UTF-16 code-unit 列） */
 export interface LspRange0Based {
   readonly __coordBrand: 'lsp-0based-utf16';
   readonly uri: string;
@@ -301,18 +301,23 @@ export interface LspServerRegistration {
   readonly id: string;                 // e.g. "vericore-sv-lsp" | "metals-scala" | "ruff-python"
   readonly languageIds: string[];      // e.g. ["systemverilog", "verilog"] | ["scala"] | ["python"]
   readonly priority?: number;          // 同语言多个服务时高优先级胜出
-  readonly daemon: DaemonHandle;       // 复用 Contract 0 受管守护进程
-  readonly largeFileDebounceMs?: number; // >5,000 行默认 50-80ms 合并防抖，遇 triggerChars 立即 Flush
+  readonly request: <TParams, TResult>(method: string, params: TParams) => Promise<TResult>;
+  readonly notify: <TParams>(method: string, params: TParams) => void;
+  readonly onNotification?: <TParams>(method: string, handler: (params: TParams) => void) => Dispose;
+  readonly largeFileDebounceMs?: number; // 大文件默认 50ms 合并防抖，补全请求前立即同步
   readonly triggerCharacters?: string[]; // e.g. [".", ":"]
 }
 
 export interface LspRouterService {
   registerLanguageServer(reg: LspServerRegistration): Dispose;
   getActiveServer(languageId: string): LspServerRegistration | undefined;
+  listServers(): ReadonlyArray<LspServerRegistration>;
   request<TParams, TResult>(languageId: string, method: string, params: TParams): Promise<TResult | undefined>;
   notify<TParams>(languageId: string, method: string, params: TParams): void;
 }
 ```
+
+服务注册和卸载后，路由分别发出 `lsp/serverRegistered` 和 `lsp/serverUnregistered`，事件包含 `id` 和 `languageIds`。VEdit 为当前语言的活动服务注册 Monaco 补全提供方。服务切换时会同步已打开的文档并更新触发字符。标准编辑器通过 `textDocument/completion` 发送文档 URI、从 0 开始的 UTF-16 位置和触发上下文，接受候选数组、`CompletionList` 或 `null`。Monaco 的行号和列号从 1 开始，转换在编辑器边界完成。
 
 ### 2.4 跨层源码映射契约（预留钩子 3：`SourceMapService` / `ctx.sourcemap`）
 

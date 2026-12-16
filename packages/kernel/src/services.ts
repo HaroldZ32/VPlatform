@@ -768,6 +768,10 @@ export class LspRouterKernelService extends Service implements LspRouterService 
           }
           this.serverUnsubscribers.delete(reg.id);
         }
+        this.ctx[Context.root].emit('lsp/serverUnregistered', {
+          id: reg.id,
+          languageIds: reg.languageIds,
+        });
       }
     });
   }

@@ -3,6 +3,7 @@ import type { LspRange0Based, LspDiagnosticItem } from '@vplatform/contracts';
 import { monaco as m, options, fontSize, grammarReady, setWorkspaceDefines } from './languages.js';
 import { applyIndentation, editorOptions, preferences, savePreferences } from './preferences.js';
 import { boundKey } from './shortcuts.js';
+import { registerCompletions } from './completion.js';
 import { createSearch } from './find.js';
 import type { EditorPanelCallbacks, EditorPanelRenderModel } from './renderer.js';
 
@@ -222,28 +223,7 @@ export function createSurface(ctx: Context, container: HTMLElement, callbacks: E
     action('editor.action.inlineSuggest.trigger');
     return true;
   }
-  type Completion = { label: string; insertText?: string; insertTextFormat?: number; detail?: string; kind?: number };
-  const kinds = m.languages.CompletionItemKind;
-  const completionKinds: Record<number, m.languages.CompletionItemKind> = {
-    5: kinds.Field, 6: kinds.Variable, 7: kinds.Class, 9: kinds.Module, 14: kinds.Keyword, 21: kinds.Constant,
-  };
-  const suggestions = m.languages.registerCompletionItemProvider('*', {
-    triggerCharacters: ['.', ':'],
-    async provideCompletionItems(model, pos, _context, token) {
-      if (!active?.focused || model !== editor.getModel() || !ctx.lsp.getActiveServer(model.getLanguageId())) return;
-      const response = await ctx.command.executeCommand<Completion[] | { items: Completion[] }>('editor.completion',
-        { line: pos.lineNumber - 1, character: pos.column - 1 }).catch(() => undefined);
-      const items = Array.isArray(response) ? response : response?.items;
-      if (token.isCancellationRequested || !Array.isArray(items) || editor.getModel() !== model) return;
-      const word = model.getWordUntilPosition(pos);
-      return { suggestions: items.map(item => ({
-        label: item.label, detail: item.detail, insertText: item.insertText ?? item.label,
-        insertTextRules: item.insertTextFormat === 2 ? m.languages.CompletionItemInsertTextRule.InsertAsSnippet : undefined,
-        kind: completionKinds[item.kind ?? 0] ?? kinds.Text,
-        range: new m.Range(pos.lineNumber, word.startColumn, pos.lineNumber, pos.column),
-      })) };
-    },
-  });
+  const suggestions = registerCompletions(m.languages, ctx, editor, () => !!active?.focused, callbacks.onCompletion);
   const hover = m.languages.registerHoverProvider('*', {
     async provideHover(model, pos, token) {
       if (!active?.focused || model !== editor.getModel() || !ctx.lsp.getActiveServer(model.getLanguageId())) return;

@@ -14,6 +14,7 @@ import {
   type LspDiagnosticItem,
   type LspPublishDiagnosticsParams,
   type LspRange0Based,
+  type LspServerRegistration,
   type PatchPreviewRequest,
   type SourceSpan1Based,
 } from '@vplatform/contracts';
@@ -88,6 +89,7 @@ interface InternalDoc {
   activeRange?: LspRange0Based;
   debounceTimer?: ReturnType<typeof setTimeout>;
   pendingLspSync: boolean;
+  server?: LspServerRegistration;
 }
 
 const utf8Encoder = new TextEncoder();
@@ -121,7 +123,7 @@ export const inject = ['transport', 'lsp', 'layout', 'command', 'diagnostics', '
  * Engine-neutral Cordis `EditorService` implementation (`packages/plugin-vedit`).
  *
  * - Routes LSP lifecycle (`didOpen`, adaptive-debounced `didChange`, `didSave`, `didClose`,
- *   `definition`, `hover`, `formatting`) strictly through neutral `ctx.lsp`.
+ *   `completion`, `definition`, `hover`, `formatting`) strictly through neutral `ctx.lsp`.
  * - Enforces exact CJK/emoji UTF-8 <-> UTF-16 column conversion via `@vplatform/contracts`.
  * - Works seamlessly with zero LSP servers installed (graceful degradation).
  */
@@ -233,23 +235,15 @@ export class VEditEditorService extends Service implements EditorService {
       if (this.docs.size || this.problems) void this.refreshActiveDocumentDiagnosticsFromProviders();
     });
 
-    // When a language server activates lazily AFTER documents are already open, sync `didOpen`.
-    ctx.on('lsp/serverRegistered', ({ languageIds }) => {
+    // A lazy or newly promoted server needs the current unsaved buffer before completion.
+    const syncServer = ({ languageIds }: { languageIds: string[] }) => {
       if (this.disposed) return;
-      const activeLsp = ctx.get('lsp');
-      if (!activeLsp) return;
       for (const doc of this.docs.values()) {
-        if (!languageIds.includes(doc.languageId)) continue;
-        activeLsp.notify(doc.languageId, 'textDocument/didOpen', {
-          textDocument: {
-            uri: doc.uri,
-            languageId: doc.languageId,
-            version: doc.version,
-            text: doc.text,
-          },
-        });
+        if (languageIds.includes(doc.languageId)) this.syncServer(doc);
       }
-    });
+    };
+    ctx.on('lsp/serverRegistered', syncServer);
+    ctx.on('lsp/serverUnregistered', syncServer);
 
     ctx.on('workspace/snapshotChanged', () => {
       this.diagnosticGeneration++;
@@ -323,6 +317,18 @@ export class VEditEditorService extends Service implements EditorService {
     );
   }
 
+  private syncServer(doc: InternalDoc) {
+    const lsp = this.ctx.get('lsp');
+    const server = lsp?.getActiveServer(doc.languageId);
+    if (doc.server === server) return;
+    doc.server = server;
+    if (!server) return;
+    doc.pendingLspSync = false;
+    lsp?.notify(doc.languageId, 'textDocument/didOpen', {
+      textDocument: { uri: doc.uri, languageId: doc.languageId, version: doc.version, text: doc.text },
+    });
+  }
+
   private flushPendingDidChange(doc: InternalDoc): void {
     if (doc.debounceTimer) {
       clearTimeout(doc.debounceTimer);
@@ -335,6 +341,22 @@ export class VEditEditorService extends Service implements EditorService {
       textDocument: { uri: doc.uri, version: doc.version },
       contentChanges: [{ text: doc.text }],
     });
+  }
+
+  private async requestCompletion(position: unknown, context: unknown = { triggerKind: 1 }) {
+    const doc = this.activeUri && this.docs.get(this.activeUri);
+    const lsp = this.ctx.get('lsp');
+    if (!doc || !lsp) return;
+    const server = lsp.getActiveServer(doc.languageId);
+    if (!server) return;
+    const version = doc.version;
+    this.flushPendingDidChange(doc);
+    const response = await lsp.request(doc.languageId, 'textDocument/completion', {
+      textDocument: { uri: doc.uri }, position, context,
+    });
+    if (this.disposed || this.activeUri !== doc.uri || this.docs.get(doc.uri) !== doc ||
+        doc.version !== version || lsp.getActiveServer(doc.languageId) !== server) return;
+    return response;
   }
 
   async openFile(filePath: string, opts?: { focus?: boolean }): Promise<EditorDocumentState> {
@@ -376,15 +398,7 @@ export class VEditEditorService extends Service implements EditorService {
       this.focusEditorPanel();
     }
 
-    const lsp = this.ctx.get('lsp');
-    lsp?.notify(doc.languageId, 'textDocument/didOpen', {
-      textDocument: {
-        uri: doc.uri,
-        languageId: doc.languageId,
-        version: doc.version,
-        text: doc.text,
-      },
-    });
+    this.syncServer(doc);
 
     const state = this.toState(doc);
     this.ctx[Context.root].emit('editor/documentOpened', state);
@@ -975,6 +989,7 @@ export class VEditEditorService extends Service implements EditorService {
         onCloseDoc: (uri) => {
           this.closeTab(group, uri);
         },
+        onCompletion: (position, context) => this.requestCompletion(position, context),
         onInlineCompletion: async (prefix, suffix) => {
           const doc = group.active && this.docs.get(group.active);
           if (!doc || !this.completionProvider) return undefined;
@@ -1129,6 +1144,8 @@ export class VEditEditorService extends Service implements EditorService {
       { label: 'Cursors at Line Ends', shortcut: shortcut('Alt+Shift+i'), action: () => this.surface?.action('lineEnds') },
       { label: 'Select Last Character of Each Line', shortcut: shortcut('Alt+Shift+end'), action: () => this.surface?.action('lastColumn') },
       { sectionHeader: 'Language Server' },
+      ...(this.surface ? [{ label: 'Trigger Suggest', shortcut: 'Ctrl+Space',
+        action: () => this.surface?.action('editor.action.triggerSuggest') }] : []),
       { label: 'Trace Drivers', shortcut: shortcut('Alt+Shift+d'), action: () => void this.trace('drivers', cursorPos) },
       { label: 'Trace Loads', shortcut: shortcut('Alt+Shift+l'), action: () => void this.trace('loads', cursorPos) },
       { label: 'Show Driver Tree', action: () => void this.trace('drivers', cursorPos, 'tree') },
@@ -1589,14 +1606,10 @@ export class VEditEditorService extends Service implements EditorService {
       return this.openComparison({ title: 'Compare files', leftPath: a.path, path: b.path,
         left: { title: a.path, text: a.text }, right: { title: b.path, text: b.text } });
     });
-    add('completion', 'Language Server Completions', (pos: unknown) => {
-      const doc = this.activeUri ? this.docs.get(this.activeUri) : undefined;
-      if (!doc || !pos) return;
-      this.flushPendingDidChange(doc);
-      return ctx.get('lsp')?.request(doc.languageId, 'textDocument/completion', {
-        textDocument: { uri: doc.uri }, position: pos,
-      });
-    });
+    add('completion', 'Trigger Suggest', (pos, context) => {
+      if (pos) return this.requestCompletion(pos, context);
+      this.surface?.action('editor.action.triggerSuggest');
+    }, 'Ctrl+Space');
     add('edit', 'Edit', id => {
       if (typeof id === 'string') this.surface?.action(id);
     });
