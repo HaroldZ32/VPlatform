@@ -53,6 +53,7 @@ export interface EditorContextMenuInfo {
 
 export interface EditorPanelCallbacks {
   surface?: ReturnType<typeof import('./surface.js').createSurface>;
+  readonly plainTextOnly?: boolean;
   onDrag?(uri?: string): void;
   onSplit?(): void;
   onSelectDoc(uri: string): void;
@@ -492,8 +493,14 @@ function ensureScaffold(
   textarea.setAttribute?.('autocorrect', 'off');
   textarea.setAttribute?.('wrap', 'off');
 
-  codeStage.append(highlightPre, textarea);
-  editorBody.append(gutter, codeStage);
+  if (callbacks.plainTextOnly) {
+    textarea.classList.add('vp-vedit-plain');
+    codeStage.append(textarea);
+    editorBody.append(codeStage);
+  } else {
+    codeStage.append(highlightPre, textarea);
+    editorBody.append(gutter, codeStage);
+  }
 
   const diagSection = document.createElement('div');
   diagSection.className = 'vp-vedit-diag-tray';
@@ -531,7 +538,7 @@ function ensureScaffold(
     diffSlot,
     saveStatus,
     inlineCompletion: createInlineCompletion(textarea, highlightPre, async (prefix, suffix) =>
-      scaffold.callbacks.onInlineCompletion?.(prefix, suffix)),
+      scaffold.callbacks.plainTextOnly ? undefined : scaffold.callbacks.onInlineCompletion?.(prefix, suffix)),
     gutter,
     highlightPre,
     highlight: createHighlightOverlay(highlightPre),
@@ -626,7 +633,7 @@ function ensureScaffold(
   textarea.addEventListener('input', () => {
     scaffold.inlineCompletion.cancel();
     const text = textarea.value;
-    scaffold.highlight.update(text, scaffold.activeLang);
+    if (!scaffold.callbacks.plainTextOnly) scaffold.highlight.update(text, scaffold.activeLang);
     updateCursorStatus(text);
     if (scaffold.activeUri) scaffold.callbacks.onEditDoc(scaffold.activeUri, text);
   });
@@ -899,9 +906,11 @@ export function renderFallbackEditorPanel(
 
   const diagnosticsChanged = s.diagnostics !== model.diagnostics &&
     (s.diagnostics?.length !== 0 || model.diagnostics.length !== 0);
-  s.highlight.update(model.activeText, active.languageId);
-  syncGutter(s, active.lineCount, model.diagnostics, ln, diagnosticsChanged);
-  s.inlineCompletion.render();
+  if (!callbacks.plainTextOnly) {
+    s.highlight.update(model.activeText, active.languageId);
+    syncGutter(s, active.lineCount, model.diagnostics, ln, diagnosticsChanged);
+    s.inlineCompletion.render();
+  }
   const cursor = computeCursorLineCol(s.textarea.value, s.textarea.selectionStart ?? 0);
   const cursorLabel = `Ln ${cursor.line}, Col ${cursor.col}`;
   if (s.posInfo.textContent !== cursorLabel) s.posInfo.textContent = cursorLabel;

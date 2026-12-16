@@ -55,6 +55,8 @@ export interface FileBufferIO {
 
 export interface VEditPluginConfig {
   readonly useMonaco?: boolean;
+  /** Recovery mode uses a native textarea without a second copy of the source in the DOM. */
+  readonly plainTextOnly?: boolean;
   /** Line threshold above which `didChange` notifications are debounced (default: 2000). */
   readonly largeFileLineThreshold?: number;
   /** Byte threshold above which `didChange` notifications are debounced (default: 131072 = 128 KiB). */
@@ -890,7 +892,7 @@ export class VEditEditorService extends Service implements EditorService {
       this.dragging = undefined;
       this.rerender();
     }, true);
-    if (this.cfg.useMonaco) {
+    if (this.cfg.useMonaco && !this.cfg.plainTextOnly) {
       void import('./surface.js').then(({ createSurface }) => {
         if (this.disposed || group.element !== el || !group.callbacks) return;
         group.surface = createSurface(this.ctx, el, group.callbacks, () => this.refreshProblems(), this.models);
@@ -956,6 +958,7 @@ export class VEditEditorService extends Service implements EditorService {
         surface: group.surface,
         onDrag: uri => { this.dragging = uri ? { group, uri } : undefined; },
         onSplit: () => this.split('right', group.active),
+        plainTextOnly: this.cfg.plainTextOnly,
         onSelectDoc: (uri) => {
           this.groups.current = group;
           group.active = uri;

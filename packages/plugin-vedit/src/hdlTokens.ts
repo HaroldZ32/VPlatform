@@ -1,4 +1,5 @@
 import type { IGrammar, IToken, StateStack } from 'vscode-textmate';
+import { HdlMacros } from './hdlMacros.js';
 import { SV_KEYWORDS, SV_TYPES } from './syntaxHighlight.js';
 
 interface Branch {
@@ -12,7 +13,7 @@ interface Branch {
 class HdlState {
   constructor(
     readonly stack: StateStack,
-    readonly macros?: ReadonlySet<string>,
+    readonly macros?: HdlMacros,
     readonly branch?: Branch,
     readonly suspended?: StateStack,
     readonly continuation = false,
@@ -66,7 +67,7 @@ const startupRetryMs = 250;
 const usedStartupRetry = new WeakSet<IGrammar>();
 
 export function hdlTokens(grammar: IGrammar, initial: StateStack, defines?: readonly string[]) {
-  const macros = defines && new Set(defines.map(d => d.split('=', 1)[0]!.trim()));
+  const macros = defines?.reduce((table, d) => table.set(d.split('=', 1)[0]!.trim(), true), new HdlMacros());
   return {
     getInitialState: () => new HdlState(initial, macros),
     tokenize(line: string, state: HdlState) {
@@ -111,12 +112,9 @@ export function hdlTokens(grammar: IGrammar, initial: StateStack, defines?: read
         } else if (inactive) {
           tokens.splice(0, tokens.length, { startIndex: 0, scopes: 'inactive' });
         } else if (condition === 'undefineall') {
-          macros = new Set();
+          macros = new HdlMacros();
         } else if (name && (condition === 'define' || condition === 'undef')) {
-          const updated = new Set(macros);
-          if (condition === 'define') updated.add(name);
-          else updated.delete(name);
-          macros = updated;
+          macros = macros.set(name, condition === 'define');
         }
         // Malformed or incomplete syntax in excluded code must not leak out.
         if (!inactive && branch?.active === false) suspended = state.stack;
